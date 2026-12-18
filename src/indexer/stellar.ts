@@ -2,6 +2,7 @@ import type { Pool, PoolClient } from 'pg';
 import { Contract, xdr } from '@stellar/stellar-sdk';
 import { decodeEvent, decodeTopic, DecodedEvent, EventDecodeError } from './decode';
 import { applyEvent, reapplyOrphans } from './handlers';
+import { defaultProjectionRegistry, ProjectionRegistry } from './projections';
 import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent } from './rpc';
 import { logger } from '../utils/logger';
 import { runWithContext } from '../utils/context';
@@ -63,6 +64,8 @@ export type IndexerDependencies = {
   rpc: EventSource;
   config: IndexerConfig;
   onCidApplied?: (cid: string) => void | Promise<void>;
+  /** Projection registry; defaults to the composition-root registry. */
+  projections?: ProjectionRegistry;
 };
 
 export type PageResult = {
@@ -691,7 +694,8 @@ export function parseEventId(id: string): {
 async function storeEvent(
   client: PoolClient,
   contractId: string,
-  event: RawEvent
+  event: RawEvent,
+  projections: ProjectionRegistry
 ): Promise<'applied' | 'ignored' | 'rejected' | 'orphaned' | 'duplicate'> {
   let topic = '';
   let decoded: DecodedEvent | null = null;
@@ -734,59 +738,30 @@ async function storeEvent(
       eventIndex,
     ]
   );
-  return new Set(rows.map((row) => row.id));
-}
 
-  if (inserted.rowCount === 0) return { outcome: 'duplicate', tags: [] };
+  if (inserted.rowCount === 0) return 'duplicate';
   if (!decoded) {
     if (error) logger.warn('Rejected malformed contract event', { id: event.id, topic, error });
-    return { outcome: status as 'ignored' | 'rejected', tags: [] };
+    return status as 'ignored' | 'rejected';
   }
 
   await client.query('SAVEPOINT apply_event');
   try {
-    await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
-    await enqueueOutbox(client, event, decoded);
+    // The handler fans out to every registered projection in deterministic
+    // order; no projection-specific logic lives in this file.
+    await applyEvent(client, decoded, new Date(event.ledgerClosedAt), projections);
     await client.query('RELEASE SAVEPOINT apply_event');
-    return { outcome: 'applied', tags: cacheTagsFor(decoded) };
+    return 'applied';
   } catch (err) {
     if (!isDeterministicDbError(err)) throw err;
     await client.query('ROLLBACK TO SAVEPOINT apply_event');
     const message = err instanceof Error ? err.message : String(err);
     await client.query(
-      network
-        ? "UPDATE contract_events SET status = 'rejected', error = $3 WHERE network = $1 AND id = $2"
-        : "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
-      network ? [network, event.id, message] : [event.id, message]
+      "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
+      [event.id, message]
     );
     logger.warn('Rejected contract event the database refused', { id: event.id, topic, error: message });
-    return { outcome: 'rejected', tags: [] };
-  }
-}
-
-/**
- * Insert one outbox row per subscriber for an applied event. Runs inside the
- * page transaction, so a rolled-back page leaves no rows and a committed page
- * always has them (crash-safe delivery on restart). ON CONFLICT keeps replays
- * idempotent.
- */
-async function enqueueOutbox(client: PoolClient, event: RawEvent, decoded: DecodedEvent): Promise<void> {
-  const payload = JSON.stringify({
-    id: event.id,
-    ledger: event.ledger,
-    ledgerClosedAt: event.ledgerClosedAt,
-    txHash: event.txHash,
-    contractId: event.contractId,
-    topic: decodeTopic(event) ?? '',
-    event: decoded,
-  });
-  for (const subscriber of OUTBOX_SUBSCRIBERS) {
-    await client.query(
-      `INSERT INTO outbox (idempotency_key, event_id, subscriber, payload)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (idempotency_key) DO NOTHING`,
-      [outboxIdempotencyKey(event.id, subscriber), event.id, subscriber, payload]
-    );
+    return 'rejected';
   }
 }
 
@@ -795,17 +770,27 @@ async function enqueueOutbox(client: PoolClient, event: RawEvent, decoded: Decod
  * Events already stored (same RPC event id) are skipped, so replaying a page
  * after a crash or a manual cursor rewind is safe.
  */
-export async function processPage(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+export async function processPage(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  projections: ProjectionRegistry = defaultProjectionRegistry()
+): Promise<PageResult> {
   return runWithContext({ pageId: page.cursor, cursor: page.cursor }, () =>
-    processPageInContext(db, contractId, page)
+    processPageInContext(db, contractId, page, projections)
   );
 }
 
-async function processPageInContext(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+async function processPageInContext(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  projections: ProjectionRegistry
+): Promise<PageResult> {
   const result: PageResult = { applied: 0, ignored: 0, rejected: 0, duplicates: 0 };
   const affectedKeys = new Set<string>();
   const client = await db.connect();
-  const appliedCids = new Set<string>();
+  let broken = false;
 
   try {
     await client.query('BEGIN');
@@ -819,17 +804,7 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
     const expectedVersion = Number(rows[0]?.value ?? 0) || 0;
     for (const event of page.events) {
       if (event.contractId !== contractId) continue;
-      const outcome = await storeEvent(client, contractId, event);
-      if (outcome === 'applied') {
-        try {
-          const decoded = decodeEvent(event);
-          if (decoded && (decoded.topic === 'port_mint' || decoded.topic === 'port_upd')) {
-            appliedCids.add(decoded.ipfsCid);
-          }
-        } catch {
-          // The event is already handled by storeEvent; malformed events are recorded as rejected.
-        }
-      }
+      const outcome = await storeEvent(client, contractId, event, projections);
       if (outcome === 'duplicate') result.duplicates++;
       else result[outcome]++;
       if (outcome === 'applied') {
@@ -858,18 +833,6 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       buildIndexedNotification(lastLedger, affectedKeys),
     ]);
     await client.query('COMMIT');
-    if (onCidApplied) {
-      for (const cid of appliedCids) {
-        try {
-          await onCidApplied(cid);
-        } catch (err) {
-          logger.warn('Immediate IPFS reconciliation failed', {
-            cid,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
     return result;
   } catch (err) {
     broken = true;
@@ -1109,7 +1072,7 @@ export async function pollOnce(deps: IndexerDependencies): Promise<{ events: num
   // the page is empty (e.g. a caught-up poll at the chain tip).
   await ensurePartitions(deps.db, Math.max(scannedLedger(page), page.latestLedger));
 
-  const result = await processPage(deps.db, deps.config.contractId, page);
+  const result = await processPage(deps.db, deps.config.contractId, page, deps.projections);
   assertRejectionRate(result, deps.config);
   if (page.events.length > 0) {
     logger.info('Indexed events', {

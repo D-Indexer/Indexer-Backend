@@ -7,6 +7,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { Pool } from 'pg';
 import { migrate } from '../db/migrate';
+import { defaultRegistry } from '../indexer/projections';
 import { GetEventsResult } from '../indexer/rpc';
 import { processPage, readState } from '../indexer/stellar';
 import { addr, ADMIN, makeEvent, OWNER, str, TESTNET_CONTRACT, testnetEvents, u32 } from './eventFixtures';
@@ -43,7 +44,7 @@ describeDb('indexer against Postgres', () => {
 
   beforeEach(async () => {
     await pool.query(
-      'TRUNCATE contract_events, folders, templates, portfolios, admins, admin_changes, indexer_state'
+      'TRUNCATE contract_events, folders, templates, portfolios, admins, admin_changes, indexer_state, projection_state'
     );
   });
 
@@ -211,6 +212,35 @@ describeDb('indexer against Postgres', () => {
     await pool.query('ALTER TABLE folders ADD COLUMN cid TEXT');
     await expect(migrate(pool)).rejects.toThrow(/Legacy schema detected/);
     await pool.query('ALTER TABLE folders DROP COLUMN cid');
+  });
+
+  it('rebuilds a single projection from contract_events without touching the others', async () => {
+    await processPage(pool, TESTNET_CONTRACT, page());
+
+    // Wipe one projection's tables and leave a marker row in another projection's table.
+    await pool.query('TRUNCATE templates, folders, portfolios');
+    await pool.query(
+      'INSERT INTO admins (address, added_by, added_event_id) VALUES ($1, NULL, NULL)',
+      ['GDWRL5Y2H6N2SD3ZDODU7XST543GZO5AAVGVD3HPK4ZPCCFL4CBKKSWL']
+    );
+
+    const adminsBefore = await pool.query('SELECT * FROM admins ORDER BY address');
+    const changesBefore = await pool.query('SELECT * FROM admin_changes ORDER BY ledger, id');
+
+    await defaultRegistry.rebuild(pool, 'core');
+
+    expect(await count('templates')).toBe(3);
+    expect(await count('folders')).toBe(1);
+    expect(await count('portfolios')).toBe(2);
+    expect((await pool.query('SELECT * FROM admins ORDER BY address')).rows).toEqual(adminsBefore.rows);
+    expect((await pool.query('SELECT * FROM admin_changes ORDER BY ledger, id')).rows).toEqual(
+      changesBefore.rows
+    );
+
+    const state = await pool.query(
+      "SELECT status, last_event_id FROM projection_state WHERE name = 'core'"
+    );
+    expect(state.rows[0]).toMatchObject({ status: 'ok' });
   });
 
   describe('domain invariant CHECK constraints', () => {

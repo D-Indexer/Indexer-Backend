@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { HttpError } from '../http/errors';
+import { HttpError, toHttpProblem } from '../http/errors';
 import { logger } from '../utils/logger';
 import { errorReporter } from '../utils/errorReporter';
 
@@ -27,13 +27,18 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
   // #187 – Map pg pool acquisition timeouts to 503 instead of 500.
   const isPoolTimeout = err instanceof Error && err.message.toLowerCase().includes(POOL_TIMEOUT_MSG);
 
-  const statusCode = isPoolTimeout ? 503 : err instanceof HttpError ? err.statusCode : 500;
-  const expose = isPoolTimeout ? true : err instanceof HttpError ? err.expose : false;
-  const message = isPoolTimeout
-    ? 'Service temporarily overloaded — database pool exhausted. Please retry shortly.'
-    : expose && err instanceof Error
-      ? err.message
-      : 'Internal server error';
+  const problem = isPoolTimeout
+    ? {
+        statusCode: 503,
+        message: 'Service temporarily overloaded — database pool exhausted. Please retry shortly.',
+        expose: true,
+        details: undefined as unknown,
+      }
+    : toHttpProblem(err);
+
+  const statusCode = problem.statusCode;
+  // Internal messages must never reach clients on 5xx responses.
+  const message = statusCode >= 500 ? problem.message : problem.expose ? problem.message : 'Internal server error';
 
   logger.error('Request failed', {
     statusCode,
@@ -62,7 +67,7 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
 
   res.status(statusCode).json({
     error: message,
-    ...(err instanceof HttpError && err.details !== undefined ? { details: err.details } : {}),
+    ...(problem.details !== undefined ? { details: problem.details } : {}),
     requestId: _req.id,
   });
 }

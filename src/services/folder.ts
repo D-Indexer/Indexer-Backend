@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
 import { Folder } from '../types';
 import { CursorOrder, ListCursor, encodeCursor } from '../http/cursor';
+import { domainError } from '../http/errors';
 
 type FolderRow = {
   owner: string;
@@ -78,6 +79,9 @@ export async function listFolders(options: {
   const where: string[] = ['NOT EXISTS (SELECT 1 FROM hidden_folders h WHERE h.owner = f.owner)'];
 
   if (cursor) {
+    if (Number.isNaN(Date.parse(cursor.at))) {
+      throw domainError('Invalid', 'Invalid cursor timestamp', { field: 'cursor' });
+    }
     params.push(cursor.at, cursor.owner);
     where.push(`(f.${order}, f.owner) > ($1::timestamptz, $2)`);
   }
@@ -156,10 +160,16 @@ export async function checkNameAvailability(name: string): Promise<NameAvailabil
   }
 
   // Check availability in DB and fetch indexer cursor in parallel
-  const [folderResult, stateResult] = await Promise.all([
-    pool.query('SELECT 1 FROM folders WHERE lower(name) = $1 LIMIT 1', [normalized]),
-    pool.query<{ value: string }>(`SELECT value FROM indexer_state WHERE key = 'lastLedger'`),
-  ]);
+  let folderResult;
+  let stateResult;
+  try {
+    [folderResult, stateResult] = await Promise.all([
+      pool.query('SELECT 1 FROM folders WHERE lower(name) = $1 LIMIT 1', [normalized]),
+      pool.query<{ value: string }>(`SELECT value FROM indexer_state WHERE key = 'lastLedger'`),
+    ]);
+  } catch (err) {
+    throw domainError('Unavailable', 'Folder availability lookup failed', { cause: err });
+  }
 
   const available = folderResult.rowCount === 0;
   const indexedLedger = stateResult.rows[0] ? Number(stateResult.rows[0].value) : null;

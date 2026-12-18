@@ -23,7 +23,15 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write . && eslint --fix .",
-    "check": "npm run typecheck && npm run lint && npm test",
+    "test:unit": "jest --runInBand --testPathIgnorePatterns='(db|ipfs|fuzz)'",
+    "test:db": "jest --runInBand src/__tests__/db",
+    "test:ipfs": "jest --runInBand src/__tests__/ipfs",
+    "test:fuzz": "jest --runInBand src/__tests__/fuzz",
+    "docs:config": "tsx scripts/check-config-docs.ts",
+    "docs:routes": "tsx scripts/check-route-docs.ts",
+    "docker:build": "docker build -t d-indexer-backend:ci .",
+    "check:fast": "npm run typecheck && npm run lint && npm run test:unit",
+    "check": "bash scripts/check.sh",
     "db:migrate": "tsx src/db/migrate.ts"
   },
   "dependencies": {

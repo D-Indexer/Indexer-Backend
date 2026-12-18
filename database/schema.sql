@@ -237,6 +237,24 @@ CREATE TABLE IF NOT EXISTS indexer_state (
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Marks the provenance of the indexed dataset: 'testnet' for real chain data,
+-- 'synthetic' for databases populated by `folderctl dev seed`. The API and
+-- `folderctl doctor` surface this so seeded stacks are never mistaken for real.
+ALTER TABLE indexer_state
+  ADD COLUMN IF NOT EXISTS dataset TEXT NOT NULL DEFAULT 'testnet';
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'indexer_state_dataset_check'
+  ) THEN
+    ALTER TABLE indexer_state
+      ADD CONSTRAINT indexer_state_dataset_check
+      CHECK (dataset IN ('testnet', 'synthetic'));
+  END IF;
+END
+$$;
+
 -- Runtime feature flags for incident response. Read by the API and indexer
 -- with a short cache TTL; changes are audited via updated_by / updated_at /
 -- note. Rows are upserted by the `flags set` CLI command.
