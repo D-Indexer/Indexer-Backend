@@ -57,6 +57,14 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Check markdown links
+        # Fails CI on broken relative/absolute links in docs/ (including docs/adr/
+        # and docs/architecture.md). See ADR-0001 and issue #426.
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --no-progress --offline --include-fragments 'docs/**/*.md' 'README.md'
+          fail: true
+
       - name: Check generated config docs
         run: |
           npm run docs:config

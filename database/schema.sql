@@ -266,3 +266,129 @@ DROP TRIGGER IF EXISTS trg_feature_flags_changed ON feature_flags;
 CREATE TRIGGER trg_feature_flags_changed
   AFTER INSERT OR UPDATE OR DELETE ON feature_flags
   FOR EACH ROW EXECUTE FUNCTION notify_feature_flags_changed();
+
+-- ---------------------------------------------------------------------------
+-- Off-chain personal data (issue #427)
+--
+-- Data map of every table/sink that can hold personal data. The privacy CLI
+-- (`folderctl privacy export|erase --subject <ip|account|email>`) walks this
+-- inventory; keep it in sync with src/cli/privacy.ts and docs/operations.md.
+--
+--   request_logs        ip, account, path, user_agent        (expires_at)
+--   upload_records      uploader_ip, uploader_account, filename (expires_at)
+--   quota_records       account, ip                          (expires_at)
+--   abuse_records       account, ip, detail
+--   api_keys            contact_email, account
+--   webhook_subscribers url, contact_email, account
+--
+-- Erasure deletes or pseudonymises matching rows and records an audit entry
+-- that never contains the erased values themselves.
+-- ---------------------------------------------------------------------------
+
+-- HTTP request logs. IP-bearing rows expire automatically after the
+-- configured retention period (PRIVACY_IP_RETENTION_DAYS).
+CREATE TABLE IF NOT EXISTS request_logs (
+  id           BIGSERIAL PRIMARY KEY,
+  ip           TEXT,
+  account      TEXT,
+  method       TEXT,
+  path         TEXT,
+  status       INTEGER,
+  user_agent   TEXT,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at   TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_request_logs_ip ON request_logs (ip) WHERE ip IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_request_logs_account ON request_logs (account) WHERE account IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_request_logs_expires_at ON request_logs (expires_at) WHERE expires_at IS NOT NULL;
+
+-- Upload records: uploader IP or account plus the original filename.
+CREATE TABLE IF NOT EXISTS upload_records (
+  id                BIGSERIAL PRIMARY KEY,
+  uploader_ip       TEXT,
+  uploader_account  TEXT,
+  filename          TEXT,
+  cid               TEXT,
+  size_bytes        BIGINT,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at        TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_upload_records_ip ON upload_records (uploader_ip) WHERE uploader_ip IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_upload_records_account ON upload_records (uploader_account) WHERE uploader_account IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_upload_records_expires_at ON upload_records (expires_at) WHERE expires_at IS NOT NULL;
+
+-- Per-subject quota accounting, keyed by account and/or IP.
+CREATE TABLE IF NOT EXISTS quota_records (
+  id           BIGSERIAL PRIMARY KEY,
+  account      TEXT,
+  ip           TEXT,
+  window_start TIMESTAMPTZ NOT NULL,
+  used         BIGINT NOT NULL DEFAULT 0,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at   TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_quota_records_account ON quota_records (account) WHERE account IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_quota_records_ip ON quota_records (ip) WHERE ip IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_quota_records_expires_at ON quota_records (expires_at) WHERE expires_at IS NOT NULL;
+
+-- Abuse / rate-limit records. `detail` is free-form and may embed personal data.
+CREATE TABLE IF NOT EXISTS abuse_records (
+  id           BIGSERIAL PRIMARY KEY,
+  account      TEXT,
+  ip           TEXT,
+  reason       TEXT,
+  detail       TEXT,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at   TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_abuse_records_account ON abuse_records (account) WHERE account IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_abuse_records_ip ON abuse_records (ip) WHERE ip IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_abuse_records_expires_at ON abuse_records (expires_at) WHERE expires_at IS NOT NULL;
+
+-- API keys carry contact details for the key owner.
+CREATE TABLE IF NOT EXISTS api_keys (
+  id             BIGSERIAL PRIMARY KEY,
+  key_hash       TEXT UNIQUE NOT NULL,
+  account        TEXT,
+  contact_email  TEXT,
+  label          TEXT,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  revoked_at     TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_account ON api_keys (account) WHERE account IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_api_keys_contact_email ON api_keys (contact_email) WHERE contact_email IS NOT NULL;
+
+-- Webhook subscribers: delivery URL plus contact details.
+CREATE TABLE IF NOT EXISTS webhook_subscribers (
+  id             BIGSERIAL PRIMARY KEY,
+  account        TEXT,
+  contact_email  TEXT,
+  url            TEXT NOT NULL,
+  secret         TEXT,
+  active         BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_subscribers_account ON webhook_subscribers (account) WHERE account IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_webhook_subscribers_contact_email ON webhook_subscribers (contact_email) WHERE contact_email IS NOT NULL;
+
+-- Audit trail for privacy export/erase actions. `subject_hash` is a salted
+-- hash of the subject so the audit log itself never stores the erased value.
+-- `tables_touched` maps table name -> affected row count.
+CREATE TABLE IF NOT EXISTS privacy_audit (
+  id             BIGSERIAL PRIMARY KEY,
+  subject_hash   TEXT NOT NULL,
+  action         TEXT NOT NULL CHECK (action IN ('export', 'erase', 'expire')),
+  tables_touched JSONB NOT NULL DEFAULT '{}'::jsonb,
+  counts         JSONB NOT NULL DEFAULT '{}'::jsonb,
+  actor          TEXT,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_privacy_audit_subject_hash ON privacy_audit (subject_hash, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_privacy_audit_created_at ON privacy_audit (created_at DESC);
