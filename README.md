@@ -64,6 +64,15 @@ Details in [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 
+The full documentation is published as a versioned site at
+[d-indexer.github.io/Indexer-Backend](https://d-indexer.github.io/Indexer-Backend/), including an
+interactive API reference generated from the OpenAPI spec plus the generated configuration and
+CLI references.
+
+Each release tag gets its own docs version, so you can read the docs that match the API version
+you run against. The `latest` version tracks `main`; older versions stay available from the
+version selector on the site.
+
 - [Architecture](docs/architecture.md): components, event mapping, indexing guarantees, data model
 - [API](docs/api.md): every endpoint with examples and error codes
 - [Configuration](docs/configuration.md): environment variables and testnet values

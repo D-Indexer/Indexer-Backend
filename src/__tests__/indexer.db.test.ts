@@ -282,6 +282,37 @@ describeDb('indexer against Postgres', () => {
     });
   });
 
+  describe('portfolio_cards projection', () => {
+    it('matches the joined view after replay and rebuild', async () => {
+      await processPage(pool, TESTNET_CONTRACT, page());
+      await pool.query('SELECT rebuild_portfolio_cards()');
+
+      const { rows: cards } = await pool.query(
+        'SELECT * FROM portfolio_cards ORDER BY owner'
+      );
+      const { rows: joined } = await pool.query(
+        `SELECT f.owner,
+                f.name AS folder_name,
+                f.template_id,
+                p.ipfs_cid,
+                t.metadata_uri,
+                t.creator,
+                COALESCE(m.visible, true) AS visible
+           FROM folders f
+           JOIN portfolios p USING (owner)
+           LEFT JOIN templates t ON t.id = f.template_id
+           LEFT JOIN moderation_state m ON m.owner = f.owner
+          ORDER BY f.owner`
+      );
+
+      expect(cards.length).toBe(joined.length);
+      expect(cards.length).toBeGreaterThan(0);
+      for (let i = 0; i < joined.length; i++) {
+        expect(cards[i]).toMatchObject(joined[i]);
+      }
+    });
+  });
+
   describe('abuse-control tables', () => {
     it('creates upload_usage and content_blocklist', async () => {
       const { rows } = await pool.query(

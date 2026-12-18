@@ -1,9 +1,8 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import type { Pool, PoolClient } from 'pg';
+import { getWebhookDispatcher } from '../http/dispatchers.js';
 
 /**
  * Outbox row shape consumed by the webhook sink.
@@ -37,6 +36,11 @@ export interface WebhookSinkOptions {
   now?: () => number;
   /** Injectable id generator (for tests). Defaults to randomUUID. */
   generateId?: () => string;
+  /**
+   * Injectable HTTP sender (for tests). Defaults to the isolated webhook
+   * dispatcher, which enforces a strict per-host connection cap.
+   */
+  send?: (options: SendOptions) => Promise<SendResult>;
 }
 
 export interface DeliveryResult {
@@ -269,7 +273,7 @@ export async function resolveSafeTarget(
   return resolved;
 }
 
-interface SendOptions {
+export interface SendOptions {
   url: URL;
   target: ResolvedTarget;
   body: string;
@@ -277,64 +281,47 @@ interface SendOptions {
   timeoutMs: number;
 }
 
-interface SendResult {
+export interface SendResult {
   statusCode: number;
 }
 
 /**
  * Send an HTTP(S) request to a pre-resolved IP address, setting the Host
  * header to the original hostname to prevent DNS rebinding.
+ *
+ * Uses the isolated webhook dispatcher so that slow receivers can never
+ * occupy connections needed by RPC or Kubo clients.
  */
 function sendRequest(options: SendOptions): Promise<SendResult> {
   const { url, target, body, headers, timeoutMs } = options;
   const isHttps = url.protocol === 'https:';
-  const requestFn = isHttps ? httpsRequest : httpRequest;
-
   const port = url.port ? Number(url.port) : isHttps ? 443 : 80;
   const hostHeader = url.port ? `${url.hostname}:${url.port}` : url.hostname;
 
-  return new Promise<SendResult>((resolve, reject) => {
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      fn();
-    };
+  const dispatcher = getWebhookDispatcher();
 
-    const req = requestFn(
-      {
-        protocol: url.protocol,
-        host: target.address,
-        family: target.family,
-        port,
-        method: 'POST',
-        path: `${url.pathname}${url.search}`,
-        headers: {
-          ...headers,
-          Host: hostHeader,
-          'Content-Length': Buffer.byteLength(body).toString(),
-        },
-        // For HTTPS, the SNI/servername must match the original hostname.
-        ...(isHttps ? { servername: url.hostname } : {}),
+  return dispatcher
+    .request({
+      origin: `${url.protocol}//${target.address}:${port}`,
+      path: `${url.pathname}${url.search}`,
+      method: 'POST',
+      headers: {
+        ...headers,
+        Host: hostHeader,
+        'Content-Length': Buffer.byteLength(body).toString(),
       },
-      (res) => {
-        const statusCode = res.statusCode ?? 0;
-        // Drain the response body.
-        res.resume();
-        res.on('end', () => finish(() => resolve({ statusCode })));
-        res.on('error', (err) => finish(() => reject(err)));
-      },
-    );
-
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+      body,
+      headersTimeout: timeoutMs,
+      bodyTimeout: timeoutMs,
+      // For HTTPS, the SNI/servername must match the original hostname.
+      ...(isHttps ? { servername: url.hostname } : {}),
+    })
+    .then(async (res) => {
+      const statusCode = res.statusCode;
+      // Drain the response body so the connection can be reused.
+      await res.body?.dump();
+      return { statusCode };
     });
-
-    req.on('error', (err) => finish(() => reject(err)));
-
-    req.write(body);
-    req.end();
-  });
 }
 
 function normalizeTopics(topics: unknown): string[] {
@@ -386,6 +373,7 @@ export function createWebhookSink(
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const now = options.now ?? Date.now;
   const generateId = options.generateId ?? randomUUID;
+  const send = options.send ?? sendRequest;
   const resolveHost =
     options.resolveHost ??
     (async (hostname: string) => {
@@ -484,7 +472,7 @@ export function createWebhookSink(
       const url = new URL(sub.url);
       const target = await resolveSafeTarget(url, resolveHost);
 
-      const result = await sendRequest({
+      const result = await send({
         url,
         target,
         body,

@@ -5,6 +5,11 @@ import { createFolderService, type FolderService } from './services/folder.servi
 import { createPortfolioService, type PortfolioService } from './services/portfolio.service';
 import { createTemplateService, type TemplateService } from './services/template.service';
 import { createIpfsService, type IpfsService } from './services/ipfs';
+import {
+  createDispatchers,
+  type Dispatchers,
+  type DispatcherMetricsSnapshot,
+} from './http/dispatchers';
 
 /**
  * The composition root.
@@ -24,6 +29,11 @@ export interface Container {
   portfolioService: PortfolioService;
   templateService: TemplateService;
   ipfsService: IpfsService;
+  dispatchers: Dispatchers;
+  /** Snapshot of per-upstream connection pool metrics for health/observability. */
+  dispatcherMetrics: () => DispatcherMetricsSnapshot;
+  /** Closes all HTTP dispatchers (and the DB pool) on shutdown. */
+  close: () => Promise<void>;
 }
 
 /**
@@ -57,15 +67,30 @@ export function createContainer(source: NodeJS.ProcessEnv = process.env): Contai
     max: env.DB_POOL_MAX,
   });
 
+  const dispatchers = createDispatchers(env);
+
   const rpc = createRpcClient({
     url: env.RPC_URL,
     timeoutMs: env.RPC_TIMEOUT_MS,
+    dispatcher: dispatchers.rpc,
   });
 
   const folderService = createFolderService({ db: pool });
   const portfolioService = createPortfolioService({ db: pool, rpc });
   const templateService = createTemplateService({ db: pool });
-  const ipfsService = createIpfsService({ url: env.IPFS_URL });
+  const ipfsService = createIpfsService({
+    url: env.IPFS_URL,
+    dispatcher: dispatchers.kubo,
+  });
+
+  const dispatcherMetrics = (): DispatcherMetricsSnapshot => dispatchers.metrics();
+
+  const close = async (): Promise<void> => {
+    await Promise.allSettled([
+      dispatchers.close(),
+      pool.end(),
+    ]);
+  };
 
   return {
     env,
@@ -75,6 +100,9 @@ export function createContainer(source: NodeJS.ProcessEnv = process.env): Contai
     portfolioService,
     templateService,
     ipfsService,
+    dispatchers,
+    dispatcherMetrics,
+    close,
   };
 }
 

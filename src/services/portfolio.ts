@@ -15,6 +15,29 @@ type PortfolioRow = {
 export const GET_PORTFOLIO_SQL =
   'SELECT owner, template_id, ipfs_cid, minted_at, updated_at FROM portfolios WHERE owner = $1';
 
+export const GET_PORTFOLIO_CARD_SQL =
+  'SELECT owner, template_id, ipfs_cid, minted_at, updated_at, version FROM portfolio_cards WHERE owner = $1';
+
+export const LIST_PORTFOLIO_CARDS_SQL =
+  'SELECT owner, template_id, ipfs_cid, minted_at, updated_at, version FROM portfolio_cards ORDER BY owner LIMIT $1 OFFSET $2';
+
+export const REBUILD_PORTFOLIO_CARDS_SQL = `
+INSERT INTO portfolio_cards (owner, template_id, ipfs_cid, minted_at, updated_at, version)
+SELECT p.owner, p.template_id, p.ipfs_cid, p.minted_at, p.updated_at, COALESCE(v.version, 0)
+FROM portfolios p
+LEFT JOIN portfolio_versions v ON v.owner = p.owner
+ON CONFLICT (owner) DO UPDATE SET
+  template_id = EXCLUDED.template_id,
+  ipfs_cid = EXCLUDED.ipfs_cid,
+  minted_at = EXCLUDED.minted_at,
+  updated_at = EXCLUDED.updated_at,
+  version = EXCLUDED.version
+`;
+
+type PortfolioCardRow = PortfolioRow & { version: string | number };
+
+export type PortfolioCard = Portfolio & { version: number };
+
 function mapPortfolio(row: PortfolioRow): Portfolio {
   return {
     tokenId: Number(row.token_id),
@@ -71,11 +94,41 @@ function decodeVersionCursor(cursor: string): number {
   }
 }
 
+function mapPortfolioCard(row: PortfolioCardRow): PortfolioCard {
+  return {
+    ...mapPortfolio(row),
+    version: Number(row.version),
+  };
+}
+
+export function portfolioCardEtag(card: PortfolioCard): string {
+  return `"portfolio-${card.owner}-v${card.version}"`;
+}
+
 export async function getPortfolio(owner: string): Promise<Portfolio | null> {
-  const { rows } = await pool.query<PortfolioRow>(
-    'SELECT token_id, owner, template_id, ipfs_cid, minted_at, updated_at FROM portfolios WHERE owner = $1',
-    [owner]
-  );
+  const { rows } = await pool.query<PortfolioCardRow>(GET_PORTFOLIO_CARD_SQL, [owner]);
   const row = rows[0];
-  return row ? mapPortfolio(row) : null;
+  return row ? mapPortfolioCard(row) : null;
+}
+
+export async function getPortfolioCard(owner: string): Promise<PortfolioCard | null> {
+  const { rows } = await pool.query<PortfolioCardRow>(GET_PORTFOLIO_CARD_SQL, [owner]);
+  const row = rows[0];
+  return row ? mapPortfolioCard(row) : null;
+}
+
+export async function listPortfolioCards(
+  limit?: number,
+  offset = 0
+): Promise<PortfolioCard[]> {
+  const { rows } = await pool.query<PortfolioCardRow>(LIST_PORTFOLIO_CARDS_SQL, [
+    normaliseLimit(limit),
+    Math.max(0, Math.floor(offset)),
+  ]);
+  return rows.map(mapPortfolioCard);
+}
+
+export async function rebuildPortfolioCards(): Promise<number> {
+  const result = await pool.query(REBUILD_PORTFOLIO_CARDS_SQL);
+  return result.rowCount ?? 0;
 }

@@ -1,4 +1,4 @@
-import { decodeEvent, EventDecodeError } from '../indexer/decode';
+import { decodeEvent, EventDecodeError, parseLedgerClosedAt } from '../indexer/decode';
 import { addr, ADMIN, makeEvent, OWNER, str, testnetEvents, u32 } from './eventFixtures';
 
 const TRANSFER_FLAG = 'INDEXER_PORTFOLIO_TRANSFERS';
@@ -142,5 +142,45 @@ describe('decodeEvent', () => {
     expect(() => decodeEvent({ ...makeEvent('init', [addr(ADMIN)]), value: 'not-xdr' })).toThrow(
       EventDecodeError
     );
+  });
+});
+
+describe('parseLedgerClosedAt', () => {
+  it('parses RFC 3339 UTC timestamps with a Z suffix', () => {
+    expect(parseLedgerClosedAt('2024-01-02T03:04:05Z').toISOString()).toBe('2024-01-02T03:04:05.000Z');
+    expect(parseLedgerClosedAt('2024-01-02T03:04:05.123Z').toISOString()).toBe(
+      '2024-01-02T03:04:05.123Z'
+    );
+  });
+
+  it('parses RFC 3339 timestamps with numeric offsets and normalizes to UTC', () => {
+    expect(parseLedgerClosedAt('2024-01-02T03:04:05+00:00').toISOString()).toBe(
+      '2024-01-02T03:04:05.000Z'
+    );
+    expect(parseLedgerClosedAt('2024-01-02T05:04:05+02:00').toISOString()).toBe(
+      '2024-01-02T03:04:05.000Z'
+    );
+    expect(parseLedgerClosedAt('2024-01-01T22:04:05-05:00').toISOString()).toBe(
+      '2024-01-02T03:04:05.000Z'
+    );
+  });
+
+  it('rejects timezone-less timestamps instead of parsing them as local time', () => {
+    expect(() => parseLedgerClosedAt('2024-01-02T03:04:05')).toThrow(EventDecodeError);
+    expect(() => parseLedgerClosedAt('2024-01-02T03:04:05.123')).toThrow(EventDecodeError);
+    expect(() => parseLedgerClosedAt('2024-01-02 03:04:05')).toThrow(EventDecodeError);
+  });
+
+  it('rejects non-RFC 3339 formats', () => {
+    expect(() => parseLedgerClosedAt('2024-01-02')).toThrow(EventDecodeError);
+    expect(() => parseLedgerClosedAt('Jan 2 2024 03:04:05 GMT')).toThrow(EventDecodeError);
+    expect(() => parseLedgerClosedAt('1704164645')).toThrow(EventDecodeError);
+    expect(() => parseLedgerClosedAt('')).toThrow(EventDecodeError);
+  });
+
+  it('rejects out-of-range calendar values', () => {
+    expect(() => parseLedgerClosedAt('2024-13-02T03:04:05Z')).toThrow(EventDecodeError);
+    expect(() => parseLedgerClosedAt('2024-02-30T03:04:05Z')).toThrow(EventDecodeError);
+    expect(() => parseLedgerClosedAt('2024-01-02T25:04:05Z')).toThrow(EventDecodeError);
   });
 });

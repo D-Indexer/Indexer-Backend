@@ -262,25 +262,25 @@ export class RecordingEventSource implements EventSource {
  * requests throw so tests fail loudly.
  */
 export class ReplayEventSource implements EventSource {
-  private readonly byKey: Map<string, JsonValue>;
+  private readonly byKey: Map<string, JsonValue[]>;
   private readonly consumed = new Set<string>();
 
   constructor(private readonly cassette: Cassette) {
     this.byKey = new Map();
     for (const entry of cassette.entries) {
-      if (this.byKey.has(entry.key)) {
-        throw new Error(
-          `Cassette "${cassette.name}" has duplicate entry key ${entry.key}.`,
-        );
+      const existing = this.byKey.get(entry.key);
+      if (existing) {
+        existing.push(entry.response);
+      } else {
+        this.byKey.set(entry.key, [entry.response]);
       }
-      this.byKey.set(entry.key, entry.response);
     }
   }
 
   async getEvents(request: JsonValue): Promise<JsonValue> {
     const key = requestKey(request);
-    const response = this.byKey.get(key);
-    if (response === undefined) {
+    const responses = this.byKey.get(key);
+    if (responses === undefined || responses.length === 0) {
       throw new Error(
         `ReplayEventSource: unknown request for cassette "${this.cassette.name}" ` +
           `(key ${key}). Request: ${JSON.stringify(sortKeys(scrub(request)))}. ` +
@@ -288,7 +288,7 @@ export class ReplayEventSource implements EventSource {
       );
     }
     this.consumed.add(key);
-    return response;
+    return responses.length > 1 ? responses.shift()! : responses[0];
   }
 
   /**
@@ -305,6 +305,25 @@ export class ReplayEventSource implements EventSource {
       );
     }
   }
+}
+
+/**
+ * Build an in-memory cassette from a list of request/response pairs. Useful
+ * for tests that need a synthetic scenario (e.g. a backwards ledgerClosedAt)
+ * without committing a recorded cassette file.
+ */
+export function buildCassette(
+  name: string,
+  pairs: Array<{ request: JsonValue; response: JsonValue }>,
+): Cassette {
+  return {
+    name,
+    entries: pairs.map(({ request, response }) => ({
+      key: requestKey(request),
+      request: sortKeys(scrub(request)),
+      response: sortKeys(scrub(response)),
+    })),
+  };
 }
 
 /**

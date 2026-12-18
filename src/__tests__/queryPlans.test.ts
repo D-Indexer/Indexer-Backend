@@ -27,7 +27,7 @@ const EVENT_COUNT = 1_000_000;
 
 // Tables that are considered "large" for the purpose of the Seq Scan check.
 // A sequential scan on any of these indicates a missing/unused index.
-const LARGE_TABLES = ['folders', 'events', 'ledger_entries'];
+const LARGE_TABLES = ['folders', 'events', 'ledger_entries', 'portfolio_cards'];
 
 interface ExplainNode {
   'Node Type': string;
@@ -80,6 +80,11 @@ const HOT_QUERIES: HotQuery[] = [
     name: 'ledger entries lookup by folder id',
     sql: `SELECT * FROM ledger_entries WHERE folder_id = 1234`,
     expectedIndex: 'idx_ledger_entries_folder_id',
+  },
+  {
+    name: 'portfolio card lookup by owner',
+    sql: `SELECT * FROM portfolio_cards WHERE owner_id = 42`,
+    expectedIndex: 'idx_portfolio_cards_owner_id',
   },
 ];
 
@@ -140,6 +145,7 @@ async function seed(): Promise<void> {
   // Create the schema used by the hot queries. Indexes are created after the
   // bulk load so seeding stays fast.
   await client.query(`
+    DROP TABLE IF EXISTS portfolio_cards;
     DROP TABLE IF EXISTS ledger_entries;
     DROP TABLE IF EXISTS events;
     DROP TABLE IF EXISTS folders;
@@ -161,6 +167,16 @@ async function seed(): Promise<void> {
       id BIGSERIAL PRIMARY KEY,
       folder_id BIGINT NOT NULL,
       amount NUMERIC NOT NULL
+    );
+
+    CREATE TABLE portfolio_cards (
+      owner_id BIGINT PRIMARY KEY,
+      folder_id BIGINT NOT NULL,
+      portfolio_id BIGINT NOT NULL,
+      template_id BIGINT NOT NULL,
+      name TEXT NOT NULL,
+      visibility TEXT NOT NULL,
+      version BIGINT NOT NULL DEFAULT 1
     );
   `);
 
@@ -203,6 +219,23 @@ async function seed(): Promise<void> {
     [FOLDER_COUNT, EVENT_COUNT / 10],
   );
 
+  // Seed portfolio_cards, one row per folder owner, mirroring the projection.
+  await client.query(
+    `
+    INSERT INTO portfolio_cards (owner_id, folder_id, portfolio_id, template_id, name, visibility, version)
+    SELECT
+      (g % 5000) + 1,
+      g,
+      g,
+      (g % 50) + 1,
+      'folder-' || g,
+      'public',
+      1
+    FROM generate_series(1, $1) AS g
+    `,
+    [FOLDER_COUNT],
+  );
+
   // Create the indexes the hot queries rely on.
   await client.query(`
     CREATE INDEX idx_folders_owner_id ON folders (owner_id);
@@ -210,12 +243,14 @@ async function seed(): Promise<void> {
     CREATE INDEX idx_folders_template_id ON folders (template_id);
     CREATE INDEX idx_events_folder_id ON events (folder_id);
     CREATE INDEX idx_ledger_entries_folder_id ON ledger_entries (folder_id);
+    CREATE INDEX idx_portfolio_cards_owner_id ON portfolio_cards (owner_id);
   `);
 
   // Refresh planner statistics so the EXPLAIN output reflects the seeded data.
   await client.query('ANALYZE folders;');
   await client.query('ANALYZE events;');
   await client.query('ANALYZE ledger_entries;');
+  await client.query('ANALYZE portfolio_cards;');
 }
 
 beforeAll(async () => {
@@ -227,6 +262,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (client) {
     await client.query(`
+      DROP TABLE IF EXISTS portfolio_cards;
       DROP TABLE IF EXISTS ledger_entries;
       DROP TABLE IF EXISTS events;
       DROP TABLE IF EXISTS folders;
@@ -261,4 +297,44 @@ describe('query plan regression tests', () => {
       expect(nodes.length).toBeGreaterThan(0);
     });
   }
+
+  it('serves portfolio card reads as a single-row index lookup on portfolio_cards', async () => {
+    const plan = await explain(`SELECT * FROM portfolio_cards WHERE owner_id = 42`);
+    const nodes = collectNodes(plan.Plan);
+    const indexNames = collectIndexNames(plan.Plan);
+
+    expect(
+      indexNames,
+      `Expected portfolio card read to use index "idx_portfolio_cards_owner_id", but the plan used: ` +
+        `[${indexNames.join(', ') || 'no indexes'}].`,
+    ).toContain('idx_portfolio_cards_owner_id');
+
+    const seqScans = findSeqScansOnLargeTables(plan.Plan);
+    expect(
+      seqScans.map((n) => n['Relation Name']),
+      `Expected portfolio card read to avoid sequential scans, but found Seq Scan on: ` +
+        `[${seqScans.map((n) => n['Relation Name']).join(', ')}].`,
+    ).toEqual([]);
+
+    // A card read must not join back to the source tables.
+    const relations = nodes
+      .map((n) => n['Relation Name'])
+      .filter((name): name is string => Boolean(name));
+    expect(
+      relations,
+      `Expected portfolio card read to touch only portfolio_cards, but the plan touched: ` +
+        `[${relations.join(', ')}].`,
+    ).toEqual(['portfolio_cards']);
+
+    // The lookup should be a single-row index scan, not a scan of many rows.
+    const indexScans = nodes.filter(
+      (n) =>
+        (n['Node Type'] === 'Index Scan' || n['Node Type'] === 'Index Only Scan') &&
+        n['Index Name'] === 'idx_portfolio_cards_owner_id',
+    );
+    expect(
+      indexScans.length,
+      `Expected a single Index Scan on idx_portfolio_cards_owner_id, but found ${indexScans.length}.`,
+    ).toBe(1);
+  });
 });

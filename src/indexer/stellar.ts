@@ -33,7 +33,7 @@ export const STATE = {
   version: 'state_version',
 } as const;
 
-export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid';
+export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid' | 'clock_anomaly';
 export type RetentionGapPolicy = 'halt' | 'skip';
 
 export type Db = Pick<Pool, 'connect' | 'query'>;
@@ -56,6 +56,8 @@ export type IndexerConfig = {
    * ledger keeps moving forward. Defaults to 5.
    */
   maxGapResumeAttempts?: number;
+  /** Max tolerated skew between ledger close times and DB `now()`. Defaults to 60 s. */
+  maxClockSkewMs?: number;
 };
 
 export type IndexerDependencies = {
@@ -113,6 +115,107 @@ export function buildIndexedNotification(lastLedger: number, keys: Iterable<stri
 
 /** Stellar closes a ledger roughly every 5 s; used when the RPC omits `ledgerClosedAt`. */
 export const DEFAULT_LEDGER_CLOSE_TIME_MS = 5000;
+
+/**
+ * Strict RFC 3339 UTC timestamp: `YYYY-MM-DDTHH:MM:SS[.fraction]Z` (or `+00:00`).
+ * Timezone-less strings, local offsets and non-ISO formats are rejected so a
+ * misbehaving RPC or a parsing bug cannot silently shift ledger close times.
+ */
+const RFC3339_UTC_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(?:[Zz]|\+00:00)$/;
+
+/**
+ * Parse a `ledgerClosedAt` value strictly as RFC 3339 UTC. Returns the parsed
+ * Date, or null when the value is missing, malformed, timezone-less or not UTC.
+ */
+export function parseLedgerClosedAt(value: unknown): Date | null {
+  if (typeof value !== 'string') return null;
+  const match = RFC3339_UTC_RE.exec(value);
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second, fraction] = match;
+  const ms = fraction ? Number(fraction.padEnd(3, '0').slice(0, 3)) : 0;
+  const date = new Date(
+    Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second), ms)
+  );
+  if (Number.isNaN(date.getTime())) return null;
+  // Reject out-of-range components (e.g. month 13) that Date.UTC would roll over.
+  if (
+    date.getUTCFullYear() !== Number(year) ||
+    date.getUTCMonth() !== Number(month) - 1 ||
+    date.getUTCDate() !== Number(day) ||
+    date.getUTCHours() !== Number(hour) ||
+    date.getUTCMinutes() !== Number(minute) ||
+    date.getUTCSeconds() !== Number(second)
+  ) {
+    return null;
+  }
+  return date;
+}
+
+/** Thrown when ledger close times go backwards or fall too far in the future. */
+export class ClockAnomalyError extends Error {
+  constructor(
+    readonly reason: 'invalid_format' | 'backwards' | 'future',
+    readonly ledger: number,
+    readonly closeTime: string | null,
+    readonly reference: string | null
+  ) {
+    super(
+      reason === 'invalid_format'
+        ? `Ledger ${ledger} has an invalid ledgerClosedAt value ${JSON.stringify(closeTime)}; ` +
+            'expected RFC 3339 UTC.'
+        : reason === 'backwards'
+          ? `Ledger ${ledger} closed at ${closeTime}, before the previous ledger close time ${reference}.`
+          : `Ledger ${ledger} closed at ${closeTime}, more than the allowed skew ahead of ${reference}.`
+    );
+    this.name = 'ClockAnomalyError';
+  }
+}
+
+/** Default tolerated clock skew between ledger close times and DB `now()`. */
+export const DEFAULT_MAX_CLOCK_SKEW_MS = 60_000;
+
+/**
+ * Validate the close times of a page's events: every value must be strict
+ * RFC 3339 UTC, non-decreasing in ledger order, and no more than `maxSkewMs`
+ * ahead of `nowMs` (the database clock). Throws `ClockAnomalyError` on the
+ * first violation.
+ */
+export function validateLedgerCloseTimes(
+  events: readonly RawEvent[],
+  options: { nowMs: number; maxSkewMs?: number; previousCloseMs?: number | null }
+): void {
+  const maxSkewMs = options.maxSkewMs ?? DEFAULT_MAX_CLOCK_SKEW_MS;
+  let previousMs = options.previousCloseMs ?? null;
+  let previousLedger: number | null = null;
+
+  for (const event of events) {
+    const parsed = parseLedgerClosedAt(event.ledgerClosedAt);
+    if (!parsed) {
+      throw new ClockAnomalyError('invalid_format', event.ledger, event.ledgerClosedAt ?? null, null);
+    }
+    const ms = parsed.getTime();
+    if (previousMs !== null && ms < previousMs) {
+      throw new ClockAnomalyError(
+        'backwards',
+        event.ledger,
+        parsed.toISOString(),
+        new Date(previousMs).toISOString()
+      );
+    }
+    if (ms > options.nowMs + maxSkewMs) {
+      throw new ClockAnomalyError(
+        'future',
+        event.ledger,
+        parsed.toISOString(),
+        new Date(options.nowMs).toISOString()
+      );
+    }
+    previousMs = ms;
+    previousLedger = event.ledger;
+  }
+  void previousLedger;
+}
 
 /** How far behind the chain tip the indexer is, in ledgers. */
 export type ChainLag = { lagLedgers: number; latestLedger: number; scannedLedger: number };
@@ -1347,6 +1450,20 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       }
       if (err instanceof RetentionGapError) {
         logger.error('Indexer halted: retention gap', { error: message });
+      } else if (err instanceof ClockAnomalyError) {
+        stopped = true;
+        logger.error('Indexer halted: ledger clock anomaly', {
+          error: message,
+          reason: err.reason,
+          ledger: err.ledger,
+          closeTime: err.closeTime,
+          reference: err.reference,
+        });
+        await writeState(
+          deps.db,
+          { [STATE.status]: 'clock_anomaly', [STATE.lastError]: message },
+          deps.config.network
+        ).catch(() => undefined);
       } else if (err instanceof CursorInvalidError) {
         logger.error('Indexer halted: invalid cursor', { error: message });
         await writeState(deps.db, { [STATE.status]: 'cursor_invalid', [STATE.lastError]: message }).catch(

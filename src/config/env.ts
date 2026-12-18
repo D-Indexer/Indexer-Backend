@@ -158,6 +158,87 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
     default: 'info',
     example: 'info',
   },
+  HTTP_RPC_CONNECTIONS: {
+    description: 'Maximum number of pooled keep-alive connections to the Stellar RPC upstream.',
+    default: '16',
+    example: '16',
+  },
+  HTTP_RPC_PIPELINING: {
+    description: 'Number of pipelined requests per connection for the Stellar RPC dispatcher (1 disables pipelining).',
+    default: '1',
+    example: '1',
+  },
+  HTTP_RPC_KEEP_ALIVE_TIMEOUT_MS: {
+    description: 'Idle keep-alive timeout in milliseconds for pooled Stellar RPC connections.',
+    default: '60000',
+    example: '60000',
+  },
+  HTTP_RPC_HEADERS_TIMEOUT_MS: {
+    description: 'Timeout in milliseconds for receiving Stellar RPC response headers.',
+    default: '15000',
+    example: '15000',
+  },
+  HTTP_RPC_BODY_TIMEOUT_MS: {
+    description: 'Timeout in milliseconds for receiving a Stellar RPC response body.',
+    default: '30000',
+    example: '30000',
+  },
+  HTTP_KUBO_CONNECTIONS: {
+    description: 'Maximum number of pooled keep-alive connections to the Kubo (IPFS) upstream.',
+    default: '8',
+    example: '8',
+  },
+  HTTP_KUBO_PIPELINING: {
+    description: 'Number of pipelined requests per connection for the Kubo dispatcher (1 disables pipelining).',
+    default: '1',
+    example: '1',
+  },
+  HTTP_KUBO_KEEP_ALIVE_TIMEOUT_MS: {
+    description: 'Idle keep-alive timeout in milliseconds for pooled Kubo connections.',
+    default: '60000',
+    example: '60000',
+  },
+  HTTP_KUBO_HEADERS_TIMEOUT_MS: {
+    description: 'Timeout in milliseconds for receiving Kubo response headers.',
+    default: '30000',
+    example: '30000',
+  },
+  HTTP_KUBO_BODY_TIMEOUT_MS: {
+    description: 'Timeout in milliseconds for receiving a Kubo response body.',
+    default: '60000',
+    example: '60000',
+  },
+  HTTP_WEBHOOK_CONNECTIONS: {
+    description: 'Maximum number of pooled keep-alive connections for the webhook dispatcher.',
+    default: '32',
+    example: '32',
+  },
+  HTTP_WEBHOOK_PIPELINING: {
+    description: 'Number of pipelined requests per connection for the webhook dispatcher (1 disables pipelining).',
+    default: '1',
+    example: '1',
+  },
+  HTTP_WEBHOOK_KEEP_ALIVE_TIMEOUT_MS: {
+    description: 'Idle keep-alive timeout in milliseconds for pooled webhook connections.',
+    default: '30000',
+    example: '30000',
+  },
+  HTTP_WEBHOOK_HEADERS_TIMEOUT_MS: {
+    description: 'Timeout in milliseconds for receiving webhook response headers.',
+    default: '10000',
+    example: '10000',
+  },
+  HTTP_WEBHOOK_BODY_TIMEOUT_MS: {
+    description: 'Timeout in milliseconds for receiving a webhook response body.',
+    default: '10000',
+    example: '10000',
+  },
+  HTTP_WEBHOOK_MAX_CONNECTIONS_PER_HOST: {
+    description:
+      'Strict per-host connection cap for webhook delivery, isolating slow receivers from other HTTP clients.',
+    default: '4',
+    example: '4',
+  },
 };
 
 /** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
@@ -275,6 +356,22 @@ export const envSchema = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((value) => value === 'true' || value === '1'),
+    HTTP_RPC_CONNECTIONS: z.coerce.number().int().positive().default(16),
+    HTTP_RPC_PIPELINING: z.coerce.number().int().min(1).default(1),
+    HTTP_RPC_KEEP_ALIVE_TIMEOUT_MS: z.coerce.number().int().positive().default(60000),
+    HTTP_RPC_HEADERS_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
+    HTTP_RPC_BODY_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    HTTP_KUBO_CONNECTIONS: z.coerce.number().int().positive().default(8),
+    HTTP_KUBO_PIPELINING: z.coerce.number().int().min(1).default(1),
+    HTTP_KUBO_KEEP_ALIVE_TIMEOUT_MS: z.coerce.number().int().positive().default(60000),
+    HTTP_KUBO_HEADERS_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    HTTP_KUBO_BODY_TIMEOUT_MS: z.coerce.number().int().positive().default(60000),
+    HTTP_WEBHOOK_CONNECTIONS: z.coerce.number().int().positive().default(32),
+    HTTP_WEBHOOK_PIPELINING: z.coerce.number().int().min(1).default(1),
+    HTTP_WEBHOOK_KEEP_ALIVE_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    HTTP_WEBHOOK_HEADERS_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+    HTTP_WEBHOOK_BODY_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+    HTTP_WEBHOOK_MAX_CONNECTIONS_PER_HOST: z.coerce.number().int().positive().default(4),
   })
   .superRefine((env, ctx) => {
     const corsOrigin = env.CORS_ORIGIN;

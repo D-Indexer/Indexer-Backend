@@ -1,6 +1,7 @@
 import { Command } from 'commander';
 import { Pool } from 'pg';
 import { ModerationService, ModerationEntityType, ModerationState } from '../services/moderation.service';
+import { PortfolioService } from '../services/portfolio';
 
 interface CliOptions {
   actor?: string;
@@ -77,6 +78,11 @@ async function runAction(
         `Set ${entityType} "${key}" to "${state}" (actor: ${actor}, reason: ${reason}).`
       );
     }
+
+    // Keep the precomputed portfolio_cards projection coherent with the
+    // moderation change (visibility/moderation state and version).
+    const portfolioService = new PortfolioService(pool);
+    await portfolioService.refreshPortfolioCardsForModeration(entityType, key);
   } finally {
     await pool.end();
   }
