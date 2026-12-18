@@ -464,6 +464,80 @@ Request body: the manifest object itself.
 
 Errors: `400` malformed JSON, `422` schema violations.
 
+### Asset checks
+
+Schema validation alone is not enough: a manifest can be well-formed while pointing at
+CIDs that were never uploaded, have been garbage-collected, are denylisted, or are of the
+wrong type for the field that references them. After the schema passes, every CID
+referenced anywhere in the manifest is checked against the local Kubo node:
+
+- **Pinned / retrievable** — the CID must be pinned locally, or retrievable from the
+  network within `MANIFEST_CID_TIMEOUT_MS`. Unpinned, missing or timed-out CIDs fail.
+- **Not denylisted** — CIDs on the [CID denylist](#takedowns-and-the-cid-denylist) fail.
+- **Allowed type** — the content's sniffed media type must be allowed for the field that
+  references it (e.g. an `image` item must resolve to an image, a `pdf` item to a PDF).
+
+When any asset check fails, the response is `422` with the same envelope as schema
+violations, plus a per-asset `assets` report. Each entry carries a stable `code` so the
+frontend can block minting and explain the problem:
+
+```json
+{
+  "error": "Manifest validation failed",
+  "valid": false,
+  "schemaVersion": 1,
+  "errors": [
+    { "path": "/items/1/cid", "message": "CID is not pinned or retrievable", "code": "CID_NOT_RETRIEVABLE" }
+  ],
+  "assets": [
+    {
+      "path": "/items/0/cid",
+      "cid": "bafkreiacuprjr4kth5rfldcy4tdq5xfltl22kdlc3es72u4qsqqcb6ypxa",
+      "field": "image",
+      "ok": true,
+      "pinned": true,
+      "retrievable": true,
+      "denylisted": false,
+      "contentType": "image/png"
+    },
+    {
+      "path": "/items/1/cid",
+      "cid": "bafkreifwfa7v77kn2om36djjtqiwqykldpady3ytsfbqkqgcrfilhjqtnu",
+      "field": "image",
+      "ok": false,
+      "pinned": false,
+      "retrievable": false,
+      "denylisted": false,
+      "contentType": null,
+      "code": "CID_NOT_RETRIEVABLE"
+    }
+  ],
+  "requestId": "…"
+}
+```
+
+Stable asset error codes:
+
+| Code                    | Meaning                                                                 |
+| ----------------------- | ----------------------------------------------------------------------- |
+| `CID_INVALID`           | The CID is not a valid CIDv0/CIDv1 string.                              |
+| `CID_NOT_PINNED`        | The CID is not pinned on the local node.                                |
+| `CID_NOT_RETRIEVABLE`   | The CID could not be retrieved within `MANIFEST_CID_TIMEOUT_MS`.        |
+| `CID_DENYLISTED`        | The CID is on the denylist.                                             |
+| `CID_TYPE_NOT_ALLOWED`  | The content type is not allowed for the field referencing the CID.      |
+
+`assets` is present whenever the manifest references at least one CID; each entry is
+reported regardless of outcome, with `ok: false` and a `code` when the check failed.
+
+### GC grace period
+
+A successful validation protects the manifest CID and every CID it references from
+garbage collection for `MANIFEST_GC_GRACE_MS` (default 24 h). The protection is recorded
+when validation succeeds and refreshed on each successful validation, so a mint shortly
+after validation cannot race with GC. After the grace period the CIDs are eligible for
+collection again unless they are referenced by an indexed portfolio or template.
+=======
+
 ### Schema versioning
 
 `schemaVersion` is a required integer field. The policy for evolving it:

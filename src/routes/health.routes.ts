@@ -3,11 +3,13 @@ import pool from '../db/client';
 import { getEnv } from '../config/env';
 import { readState, STATE } from '../indexer/stellar';
 import { getCacheStats } from '../cache';
+import type { ComponentHealth, Lifecycle } from '../lifecycle';
 
 export interface HealthRoutesDeps {
   db: Pool;
   env: Pick<Env, 'HEALTHCHECK_DATABASE_TIMEOUT_MS' | 'INDEXER_STALE_AFTER_MS'>;
   readState: (db: Pool) => Promise<Partial<Record<string, string>>>;
+  lifecycle?: Pick<Lifecycle, 'health'>;
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -147,8 +149,19 @@ router.get('/', async (req, res) => {
 
   const lastLedger = state[STATE.lastLedger];
 
-  res.status(dbOk ? 200 : 503).json({
-    status: dbOk ? 'ok' : 'degraded',
+  let components: Record<string, ComponentHealth> = {};
+  if (lifecycle) {
+    try {
+      components = lifecycle.health();
+    } catch {
+      components = {};
+    }
+  }
+  const componentFailed = Object.values(components).some((component) => component.status === 'failed');
+  const healthy = dbOk && !componentFailed;
+
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ok' : 'degraded',
     db: dbOk ? 'ok' : 'unreachable',
     indexer: {
       status: state[STATE.status] ?? 'not_started',
@@ -157,6 +170,7 @@ router.get('/', async (req, res) => {
       lastSuccessAt,
       lastError: state[STATE.lastError] ?? null,
     },
+    components,
     requestId: req.id,
   });
 });

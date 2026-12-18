@@ -2,6 +2,8 @@ import 'dotenv/config';
 import type { ServerResponse } from 'node:http';
 import { createApp } from './app';
 import { createContainer } from './container';
+import { Lifecycle, type Component } from './lifecycle';
+import { markShuttingDown } from './shutdown';
 import { logger } from './utils/logger';
 import { installProcessHandlers } from './utils/process';
 import { initErrorReporter, getErrorReporter } from './utils/errorReporter';
@@ -17,6 +19,60 @@ import { initErrorReporter, getErrorReporter } from './utils/errorReporter';
 const container = createContainer();
 const { env, pool } = container;
 const app = createApp(container.deps);
+
+const lifecycle = new Lifecycle(logger);
+const abortController = new AbortController();
+
+/**
+ * Register every long-lived component in dependency order. The Postgres pool
+ * is registered last so it is stopped first-to-last in reverse: dependents
+ * (cache listener, job runner, outbox dispatcher) stop before `pool.end()`.
+ */
+function registerComponents(): void {
+  const cacheListener = container.cacheListener;
+  if (cacheListener) {
+    lifecycle.register({
+      name: 'cache-listener',
+      start: (signal) => cacheListener.start(signal),
+      stop: (deadline) => cacheListener.stop(deadline),
+      health: () => cacheListener.health(),
+    });
+  }
+
+  const jobRunner = container.jobRunner;
+  if (jobRunner) {
+    lifecycle.register({
+      name: 'job-runner',
+      start: (signal) => jobRunner.start(signal),
+      stop: (deadline) => jobRunner.stop(deadline),
+      health: () => jobRunner.health(),
+    });
+  }
+
+  const outboxDispatcher = container.outboxDispatcher;
+  if (outboxDispatcher) {
+    lifecycle.register({
+      name: 'outbox-dispatcher',
+      start: (signal) => outboxDispatcher.start(signal),
+      stop: (deadline) => outboxDispatcher.stop(deadline),
+      health: () => outboxDispatcher.health(),
+    });
+  }
+
+  const poolComponent: Component = {
+    name: 'postgres-pool',
+    start: async () => {
+      // Pool is created eagerly by the container; nothing to start.
+    },
+    stop: async () => {
+      await pool.end();
+    },
+    health: () => ({ status: 'up' }),
+  };
+  lifecycle.register(poolComponent);
+}
+
+registerComponents();
 
 const errorReporter = initErrorReporter({
   dsn: env.ERROR_TRACKING_DSN,
@@ -50,6 +106,7 @@ async function shutdown(signal: string): Promise<void> {
     return;
   }
   shuttingDown = true;
+  markShuttingDown();
 
   logger.info('Shutdown requested', { signal });
 
@@ -74,20 +131,25 @@ async function shutdown(signal: string): Promise<void> {
   // Stop accepting new connections and close idle keep-alive sockets.
   closeIdleConnections();
 
+  const deadline = Date.now() + env.SHUTDOWN_TIMEOUT_MS;
+
+  try {
+    // Stop components in reverse dependency order. The pool is last, so
+    // dependents always finish before `pool.end()` is called.
+    await lifecycle.stopAll(deadline);
+  } catch (componentErr) {
+    logger.error('Component shutdown failed', {
+      error: componentErr instanceof Error ? componentErr.message : String(componentErr),
+    });
+    clearTimeout(forceClose);
+    clearTimeout(timeout);
+    process.exit(1);
+  }
+
   server.close(async (err) => {
     clearTimeout(forceClose);
     if (err) {
       logger.error('HTTP server close failed', { error: err.message });
-      clearTimeout(timeout);
-      process.exit(1);
-    }
-
-    try {
-      await pool.end();
-    } catch (poolErr) {
-      logger.error('Pool shutdown failed', {
-        error: poolErr instanceof Error ? poolErr.message : String(poolErr),
-      });
       clearTimeout(timeout);
       process.exit(1);
     }
@@ -99,10 +161,12 @@ async function shutdown(signal: string): Promise<void> {
 }
 
 process.on('SIGTERM', () => {
+  abortController.abort();
   void shutdown('SIGTERM');
 });
 
 process.on('SIGINT', () => {
+  abortController.abort();
   void shutdown('SIGINT');
 });
 

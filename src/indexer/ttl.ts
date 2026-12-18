@@ -1,4 +1,5 @@
 import { Address, Keypair, StrKey, xdr } from '@stellar/stellar-sdk';
+import type { Component, ComponentHealth } from '../lifecycle';
 
 /**
  * Contract storage TTL tracking.
@@ -333,6 +334,168 @@ export function toArchivalStatus(
 
 // Re-export for callers that need to validate contract ids.
 export { Keypair };
+
+/**
+ * Options for the periodic TTL refresh component.
+ */
+export interface TtlJobOptions {
+  /** Component name used in lifecycle logs and health reports. */
+  name?: string;
+  /** Contract whose storage entries are tracked. */
+  contractId: string;
+  /** Supplies the entities to refresh on each run. */
+  getEntities: () => TrackedEntity[] | Promise<TrackedEntity[]>;
+  /** Supplies the current ledger on each run. */
+  getCurrentLedger: () => number | Promise<number>;
+  /** RPC-backed ledger entry fetcher. */
+  fetchLedgerEntries: FetchLedgerEntries;
+  /** Optional persistence callback for refreshed entities. */
+  persist?: PersistTtl;
+  /** Refresh interval in milliseconds. */
+  intervalMs: number;
+  /** Partial TTL configuration forwarded to `refreshTtls`. */
+  config?: Partial<TtlConfig>;
+  /** Injectable sleep for tests. */
+  sleepFn?: (ms: number) => Promise<void>;
+  /** Injectable timer functions for tests. */
+  setIntervalFn?: typeof setInterval;
+  clearIntervalFn?: typeof clearInterval;
+  /** Called after each refresh run (success or failure). */
+  onRun?: (summary: RefreshTtlSummary | null, error?: unknown) => void;
+}
+
+/**
+ * Periodic TTL refresh job exposed as a lifecycle `Component`.
+ *
+ * `start(signal)` schedules `refreshTtls` on a fixed interval; `stop(deadline)`
+ * cancels the timer and waits for any in-flight refresh to settle (up to the
+ * deadline); `health()` reports `ok`/`degraded` based on the last run.
+ */
+export class TtlRefreshComponent implements Component {
+  readonly name: string;
+
+  private readonly options: TtlJobOptions;
+  private readonly setIntervalFn: typeof setInterval;
+  private readonly clearIntervalFn: typeof clearInterval;
+
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private inFlight: Promise<void> | null = null;
+  private stopped = false;
+  private lastRunAt: number | null = null;
+  private lastError: unknown = null;
+  private lastSummary: RefreshTtlSummary | null = null;
+
+  constructor(options: TtlJobOptions) {
+    this.options = options;
+    this.name = options.name ?? 'ttl-refresh';
+    this.setIntervalFn = options.setIntervalFn ?? setInterval;
+    this.clearIntervalFn = options.clearIntervalFn ?? clearInterval;
+  }
+
+  start(_signal?: AbortSignal): void {
+    if (this.timer !== null) return;
+    this.stopped = false;
+    this.timer = this.setIntervalFn(() => {
+      void this.runOnce();
+    }, this.options.intervalMs);
+    // Do not keep the event loop alive solely for the timer.
+    if (typeof (this.timer as { unref?: () => void }).unref === 'function') {
+      (this.timer as { unref: () => void }).unref();
+    }
+  }
+
+  async stop(deadline?: number): Promise<void> {
+    this.stopped = true;
+    if (this.timer !== null) {
+      this.clearIntervalFn(this.timer);
+      this.timer = null;
+    }
+    const pending = this.inFlight;
+    if (!pending) return;
+    if (deadline === undefined) {
+      await pending;
+      return;
+    }
+    const remaining = Math.max(0, deadline - Date.now());
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, remaining);
+        if (typeof (t as { unref?: () => void }).unref === 'function') {
+          (t as { unref: () => void }).unref();
+        }
+      }),
+    ]);
+  }
+
+  health(): ComponentHealth {
+    if (this.lastError !== null) {
+      return {
+        status: 'degraded',
+        message: `last TTL refresh failed: ${
+          this.lastError instanceof Error ? this.lastError.message : String(this.lastError)
+        }`,
+        details: {
+          lastRunAt: this.lastRunAt,
+          lastError: true,
+        },
+      };
+    }
+    return {
+      status: 'ok',
+      details: {
+        lastRunAt: this.lastRunAt,
+        batchesFetched: this.lastSummary?.batchesFetched ?? 0,
+        results: this.lastSummary?.results.length ?? 0,
+        skipped: this.lastSummary?.skipped ?? 0,
+      },
+    };
+  }
+
+  /** Run a single refresh cycle. Exposed for tests. */
+  async runOnce(): Promise<void> {
+    if (this.stopped) return;
+    if (this.inFlight) return;
+    const run = (async () => {
+      try {
+        const [entities, currentLedger] = await Promise.all([
+          this.options.getEntities(),
+          this.options.getCurrentLedger(),
+        ]);
+        const summary = await refreshTtls({
+          contractId: this.options.contractId,
+          entities,
+          currentLedger,
+          fetchLedgerEntries: this.options.fetchLedgerEntries,
+          persist: this.options.persist,
+          config: this.options.config,
+          sleepFn: this.options.sleepFn,
+        });
+        this.lastSummary = summary;
+        this.lastError = null;
+        this.lastRunAt = Date.now();
+        this.options.onRun?.(summary);
+      } catch (error) {
+        this.lastError = error;
+        this.lastRunAt = Date.now();
+        this.options.onRun?.(null, error);
+      }
+    })();
+    this.inFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.inFlight === run) this.inFlight = null;
+    }
+  }
+}
+
+/**
+ * Convenience factory for the periodic TTL refresh component.
+ */
+export function createTtlRefreshComponent(options: TtlJobOptions): TtlRefreshComponent {
+  return new TtlRefreshComponent(options);
+}
 ```
 
 Unit tests (place in `src/indexer/ttl.test.ts`):

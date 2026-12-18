@@ -285,3 +285,91 @@ export const CacheTags = {
 } as const;
 
 export type CacheTag = (typeof CacheTags)[keyof typeof CacheTags];
+
+// ---------------------------------------------------------------------------
+// Cache invalidation listener component (issue #425)
+// ---------------------------------------------------------------------------
+
+import type { Component, ComponentHealth } from '../lifecycle.js';
+import { subscribeIndexed, type IndexedEvent } from '../db/listen.js';
+
+export interface CacheListenerOptions {
+  /** Override the cache instance (defaults to the singleton). */
+  cache?: LruCache;
+  /** Override the event subscription (defaults to `subscribeIndexed`). */
+  subscribe?: typeof subscribeIndexed;
+}
+
+/**
+ * Wraps the Postgres LISTEN subscription that keeps the in-process cache fresh.
+ * Implements the shared `Component` lifecycle so the API entrypoint can start
+ * and stop it in dependency order.
+ */
+export function createCacheListenerComponent(
+  options: CacheListenerOptions = {},
+): Component {
+  const target = options.cache ?? cache;
+  const subscribe = options.subscribe ?? subscribeIndexed;
+
+  let unsubscribe: (() => void) | undefined;
+  let connected = false;
+  let lastError: string | undefined;
+  let started = false;
+
+  const handleEvent = (event: IndexedEvent): void => {
+    connected = true;
+    lastError = undefined;
+    if (event.type === 'flush') {
+      target.flush();
+      return;
+    }
+    if (event.tag) {
+      target.invalidateTag(event.tag);
+    }
+  };
+
+  return {
+    name: 'cache-listener',
+
+    start(signal: AbortSignal): void {
+      if (started) return;
+      started = true;
+      unsubscribe = subscribe(handleEvent);
+      connected = true;
+      signal.addEventListener(
+        'abort',
+        () => {
+          this.stop(new Date(Date.now() + 5_000));
+        },
+        { once: true },
+      );
+    },
+
+    async stop(deadline: Date): Promise<void> {
+      if (!started) return;
+      started = false;
+      const remaining = Math.max(0, deadline.getTime() - Date.now());
+      const unsub = unsubscribe;
+      unsubscribe = undefined;
+      connected = false;
+      if (!unsub) return;
+      await Promise.race([
+        Promise.resolve().then(() => unsub()),
+        new Promise<void>((resolve) => setTimeout(resolve, remaining)),
+      ]);
+    },
+
+    health(): ComponentHealth {
+      if (!started) {
+        return { status: 'degraded', details: { reason: 'not started' } };
+      }
+      if (!connected) {
+        return {
+          status: 'degraded',
+          details: { reason: lastError ?? 'listener disconnected' },
+        };
+      }
+      return { status: 'ok' };
+    },
+  };
+}

@@ -371,6 +371,57 @@ Every change is audited: `updated_by`, `updated_at` and `note` are stored on the
 the CLI logs the change. Prefer setting a `note` explaining why during an incident, and
 re-enable the flag once the incident is over.
 
+## Personal data map
+
+On-chain data is immutable, but the backend also stores off-chain personal data. This map
+inventories every table and log sink that holds it, so a deletion request can be honoured
+and audited.
+
+| Store | Personal data | Retention / expiry |
+| ----- | ------------- | ------------------ |
+| `request_logs` | client IP, request id, route template, status, user agent | IP-bearing rows expire after `PRIVACY_IP_RETENTION_DAYS` (default 30) |
+| `uploads` | uploader IP, uploader account, filename, size, CID | IP expires after `PRIVACY_IP_RETENTION_DAYS`; account/filename erased on request |
+| `quota_usage` | account, IP, byte counters, window | IP expires after `PRIVACY_IP_RETENTION_DAYS` |
+| `abuse_records` | account, IP, reason, evidence | IP expires after `PRIVACY_IP_RETENTION_DAYS` |
+| `api_keys` | contact email, label, key hash, last-used IP | contact details erased on request; IP expires after `PRIVACY_IP_RETENTION_DAYS` |
+| `webhook_subscribers` | subscriber URL, contact email, secret hash | contact details erased on request |
+| `privacy_audit` | subject hash, action, counts, timestamp (never the erased values) | kept for audit |
+| process logs (stdout/stderr) | IPs in request log lines | rotated by the log driver; IPs are redacted when `LOG_REDACT_IPS=true` |
+
+### Export and erase
+
+`folderctl privacy` (in the image: `node dist/cli/privacy.js`) handles subject access and
+deletion requests. A subject is an IP address, an account id or an email address:
+
+```bash
+npm run privacy -- export --subject 203.0.113.7 --json
+npm run privacy -- export --subject GABC...XYZ
+npm run privacy -- erase  --subject alice@example.com --dry-run
+npm run privacy -- erase  --subject alice@example.com
+# in the container image (no ts-node there):
+docker compose exec api node dist/cli/privacy.js erase --subject alice@example.com
+```
+
+- `export` prints every inventoried row matching the subject as JSON (one object per table,
+  with row counts), for answering an access request.
+- `erase` deletes or pseudonymises matching rows across all inventoried tables in a single
+  transaction. Rows are pseudonymised (IPs replaced with a stable hash, contact details
+  blanked) where the row is still needed for accounting or abuse history, and deleted
+  otherwise. `--dry-run` reports what would change without writing.
+- Every run writes a `privacy_audit` entry (subject hash, action, per-table counts,
+  timestamp) **without** the erased values, so the erasure can be proven later.
+- Erasure does **not** unpin content. A CID may be referenced on-chain, so unpinning is a
+  separate explicit step: run `npm run ipfs -- gc --older-than 7d --dry-run` to review
+  unreferenced uploads, then omit `--dry-run` to remove the pins. CIDs referenced on-chain
+  are never GC'd.
+
+### Automatic expiry
+
+IP-bearing columns are cleared by a periodic sweep after `PRIVACY_IP_RETENTION_DAYS`
+(default `30`, set to `0` to disable). The sweep runs in the indexer process on
+`PRIVACY_SWEEP_INTERVAL_MS` (default one hour) and only nulls the IP columns; rows needed
+for accounting stay. Check the logs for `Privacy sweep` to confirm it is running.
+
 ## Database
 
 ### Connection pooling (PgBouncer)

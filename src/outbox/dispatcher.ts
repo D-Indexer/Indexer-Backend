@@ -14,6 +14,7 @@
 // treat redelivery of the same key as a no-op.
 
 import type { Pool, PoolClient } from 'pg';
+import type { Component, ComponentHealth } from '../lifecycle.js';
 
 export interface OutboxRow {
   id: string;
@@ -54,6 +55,8 @@ export interface DispatcherHandle {
   stop(): Promise<void>;
   /** Run a single poll cycle (useful for tests). Resolves with number of rows processed. */
   tick(): Promise<number>;
+  /** Lifecycle component view of this dispatcher (issue #425). */
+  component: Component;
 }
 
 const DEFAULT_BATCH_SIZE = 10;
@@ -98,6 +101,15 @@ export function startDispatcher(
   let stopped = false;
   let timer: NodeJS.Timeout | null = null;
   let inFlight: Promise<number> | null = null;
+
+  // Health tracking for the lifecycle component view.
+  let started = false;
+  let consecutiveFailures = 0;
+  let totalFailures = 0;
+  let deadLettered = 0;
+  let lastError: string | null = null;
+  let lastTickAt: Date | null = null;
+=======
 
   async function leaseRows(client: PoolClient): Promise<OutboxRow[]> {
     const result = await client.query<OutboxRow>(
@@ -160,6 +172,7 @@ export function startDispatcher(
           WHERE id = $1`,
         [row.id, attempts, message],
       );
+      deadLettered += 1;
       logger.warn(
         `[outbox] row ${row.id} (${row.subscriber}) moved to dead after ${attempts} attempts: ${message}`,
       );
@@ -202,6 +215,9 @@ export function startDispatcher(
   }
 
   async function tick(): Promise<number> {
+    // See ADR-0006: outbox vs NOTIFY split. Side effects are delivered by
+    // leasing outbox rows here rather than via LISTEN/NOTIFY, so delivery
+    // survives crashes and rolled-back pages produce no rows.
     const client = await pool.connect();
     let rows: OutboxRow[] = [];
     try {
@@ -247,7 +263,20 @@ export function startDispatcher(
     }
 
     client.release();
+    lastTickAt = new Date();
     return rows.length;
+  }
+
+  function recordTickFailure(err: unknown): number {
+    consecutiveFailures += 1;
+    totalFailures += 1;
+    lastError = err instanceof Error ? err.message : String(err);
+    logger.error('[outbox] dispatcher tick failed', err);
+    return 0;
+  }
+
+  function recordTickSuccess(): void {
+    consecutiveFailures = 0;
   }
 
   function schedule(): void {
@@ -256,10 +285,11 @@ export function startDispatcher(
       timer = null;
       if (stopped) return;
       inFlight = tick()
-        .catch((err) => {
-          logger.error('[outbox] dispatcher tick failed', err);
-          return 0;
+        .then((n) => {
+          recordTickSuccess();
+          return n;
         })
+        .catch(recordTickFailure)
         .finally(() => {
           inFlight = null;
           schedule();
@@ -269,33 +299,122 @@ export function startDispatcher(
     if (typeof timer.unref === 'function') timer.unref();
   }
 
-  // Kick off the first cycle immediately.
-  inFlight = tick()
-    .catch((err) => {
-      logger.error('[outbox] dispatcher initial tick failed', err);
-      return 0;
-    })
-    .finally(() => {
-      inFlight = null;
-      schedule();
+  function begin(): void {
+    if (started) return;
+    started = true;
+    stopped = false;
+    // Kick off the first cycle immediately.
+    inFlight = tick()
+      .then((n) => {
+        recordTickSuccess();
+        return n;
+      })
+      .catch(recordTickFailure)
+      .finally(() => {
+        inFlight = null;
+        schedule();
+      });
+  }
+
+  async function stop(deadline?: Date): Promise<void> {
+    stopped = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!inFlight) return;
+    const pending = inFlight.catch(() => {
+      // already logged
     });
+    if (!deadline) {
+      await pending;
+      return;
+    }
+    const remaining = deadline.getTime() - Date.now();
+    if (remaining <= 0) {
+      logger.warn('[outbox] stop deadline already passed; not waiting for in-flight tick');
+      return;
+    }
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timeoutHandle = setTimeout(() => {
+        logger.warn(
+          `[outbox] stop deadline reached after ${remaining}ms; abandoning in-flight tick`,
+        );
+        resolve();
+      }, remaining);
+      if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
+    });
+    try {
+      await Promise.race([pending, timeout]);
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+  }
+
+  const component: Component = {
+    name: 'outbox-dispatcher',
+    async start(signal: AbortSignal): Promise<void> {
+      begin();
+      if (signal.aborted) {
+        await stop();
+        return;
+      }
+      signal.addEventListener(
+        'abort',
+        () => {
+          void stop();
+        },
+        { once: true },
+      );
+    },
+    async stop(deadline: Date): Promise<void> {
+      await stop(deadline);
+    },
+    health(): ComponentHealth {
+      const details: Record<string, unknown> = {
+        started,
+        stopped,
+        consecutiveFailures,
+        totalFailures,
+        deadLettered,
+        lastTickAt: lastTickAt ? lastTickAt.toISOString() : null,
+      };
+      if (lastError) details.lastError = lastError;
+
+      if (!started) {
+        return { status: 'degraded', message: 'dispatcher not started', details };
+      }
+      if (stopped) {
+        return { status: 'degraded', message: 'dispatcher stopped', details };
+      }
+      if (consecutiveFailures > 0) {
+        return {
+          status: 'degraded',
+          message: `dispatcher tick failing (${consecutiveFailures} consecutive)`,
+          details,
+        };
+      }
+      if (deadLettered > 0) {
+        return {
+          status: 'degraded',
+          message: `${deadLettered} row(s) dead-lettered`,
+          details,
+        };
+      }
+      return { status: 'ok', details };
+    },
+  };
+
+  // Preserve the historical behaviour: startDispatcher begins polling
+  // immediately. Callers using the lifecycle interface can also call
+  // `component.start(signal)`; `begin()` is idempotent.
+  begin();
 
   return {
-    async stop(): Promise<void> {
-      stopped = true;
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (inFlight) {
-        try {
-          await inFlight;
-        } catch {
-          // already logged
-        }
-      }
-    },
+    stop: () => stop(),
     tick,
+    component,
   };
 }
 

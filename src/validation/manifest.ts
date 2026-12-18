@@ -22,6 +22,266 @@ export interface ManifestValidationResult {
 }
 
 /**
+ * Stable error codes reported for individual assets referenced by a manifest.
+ */
+export type AssetErrorCode =
+  | 'ASSET_MISSING'
+  | 'ASSET_NOT_PINNED'
+  | 'ASSET_DENYLISTED'
+  | 'ASSET_WRONG_TYPE';
+
+/**
+ * Per-asset validation report entry.
+ */
+export interface AssetValidationReport {
+  /** JSON Pointer-ish path to the field referencing the CID. */
+  path: string;
+  /** The CID referenced by the manifest. */
+  cid: string;
+  /** Whether the asset passed all checks. */
+  ok: boolean;
+  /** Stable error code when `ok` is false. */
+  code?: AssetErrorCode;
+  /** Human readable description of the problem when `ok` is false. */
+  message?: string;
+}
+
+/**
+ * Result of validating a manifest including its referenced assets.
+ */
+export interface ManifestAssetValidationResult extends ManifestValidationResult {
+  assets: AssetValidationReport[];
+}
+
+/**
+ * Allowed asset kinds for manifest fields.
+ */
+export type AssetKind = 'image' | 'pdf' | 'any';
+
+/**
+ * A CID reference discovered while walking a manifest.
+ */
+export interface ManifestCidReference {
+  path: string;
+  cid: string;
+  kind: AssetKind;
+}
+
+/**
+ * Result of inspecting a single CID against the asset store.
+ */
+export interface CidInspection {
+  /** Whether the CID is pinned locally. */
+  pinned: boolean;
+  /** Whether the CID is retrievable (within the configured timeout). */
+  retrievable: boolean;
+  /** Whether the CID is denylisted. */
+  denylisted: boolean;
+  /** Detected media type, when known (e.g. `image/png`, `application/pdf`). */
+  mediaType?: string;
+}
+
+/**
+ * Asset inspection backend used by {@link validateManifestAssets}.
+ */
+export interface AssetInspector {
+  inspect(cid: string, timeoutMs: number): Promise<CidInspection>;
+  /** Optional hook to protect assets from GC for a grace period. */
+  protect?(cid: string, graceMs: number): Promise<void> | void;
+}
+
+/**
+ * Options for {@link validateManifestAssets}.
+ */
+export interface ValidateManifestAssetsOptions {
+  /** Inspector used to check each CID. */
+  inspector: AssetInspector;
+  /** Timeout (ms) for retrievability checks. Defaults to 5000. */
+  timeoutMs?: number;
+  /** Grace period (ms) for GC protection. Defaults to 15 minutes. */
+  gcGraceMs?: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 5000;
+const DEFAULT_GC_GRACE_MS = 15 * 60 * 1000;
+
+const CID_PATTERN = /^(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,}|z[1-9A-HJ-NP-Za-km-z]{48,})$/;
+
+function isCidLike(value: string): boolean {
+  return CID_PATTERN.test(value);
+}
+
+function kindForField(fieldName: string): AssetKind {
+  const lower = fieldName.toLowerCase();
+  if (lower.includes('pdf')) {
+    return 'pdf';
+  }
+  if (
+    lower.includes('image') ||
+    lower.includes('img') ||
+    lower.includes('thumbnail') ||
+    lower.includes('avatar') ||
+    lower.includes('logo') ||
+    lower.includes('icon') ||
+    lower.includes('banner') ||
+    lower.includes('cover')
+  ) {
+    return 'image';
+  }
+  return 'any';
+}
+
+function isAllowedMediaType(kind: AssetKind, mediaType: string | undefined): boolean {
+  if (kind === 'any') {
+    return true;
+  }
+  if (!mediaType) {
+    // Unknown media type cannot be proven wrong; treat as allowed.
+    return true;
+  }
+  const lower = mediaType.toLowerCase();
+  if (kind === 'image') {
+    return lower.startsWith('image/');
+  }
+  if (kind === 'pdf') {
+    return lower === 'application/pdf';
+  }
+  return true;
+}
+
+/**
+ * Walks a manifest and collects every CID reference along with the field kind.
+ */
+export function collectManifestCidReferences(input: unknown): ManifestCidReference[] {
+  const refs: ManifestCidReference[] = [];
+  const seen = new Set<string>();
+
+  const walk = (value: unknown, path: string, fieldName: string): void => {
+    if (typeof value === 'string') {
+      if (isCidLike(value)) {
+        const key = `${path}::${value}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          refs.push({ path, cid: value, kind: kindForField(fieldName) });
+        }
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => walk(item, `${path}/${index}`, fieldName));
+      return;
+    }
+    if (value !== null && typeof value === 'object') {
+      for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+        walk(child, `${path}/${key}`, key);
+      }
+    }
+  };
+
+  walk(input, '', '');
+  return refs;
+}
+
+/**
+ * Validates a manifest against its schema and then checks every referenced CID.
+ *
+ * Each referenced asset is checked for existence/retrievability, pinning,
+ * denylisting and media type compatibility with its field. A per-asset report
+ * with stable error codes is returned alongside schema errors. Validated assets
+ * are protected from GC for a grace period when the inspector supports it.
+ */
+export async function validateManifestAssets(
+  input: unknown,
+  options: ValidateManifestAssetsOptions,
+): Promise<ManifestAssetValidationResult> {
+  const schemaResult = validateManifest(input);
+  const errors: ManifestValidationError[] = [...schemaResult.errors];
+  const assets: AssetValidationReport[] = [];
+
+  if (!schemaResult.valid) {
+    return { valid: false, errors, assets };
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const gcGraceMs = options.gcGraceMs ?? DEFAULT_GC_GRACE_MS;
+  const refs = collectManifestCidReferences(input);
+
+  for (const ref of refs) {
+    let inspection: CidInspection;
+    try {
+      inspection = await options.inspector.inspect(ref.cid, timeoutMs);
+    } catch {
+      inspection = { pinned: false, retrievable: false, denylisted: false };
+    }
+
+    if (inspection.denylisted) {
+      assets.push({
+        path: ref.path,
+        cid: ref.cid,
+        ok: false,
+        code: 'ASSET_DENYLISTED',
+        message: 'asset is denylisted',
+      });
+      continue;
+    }
+
+    if (!inspection.pinned && !inspection.retrievable) {
+      assets.push({
+        path: ref.path,
+        cid: ref.cid,
+        ok: false,
+        code: 'ASSET_MISSING',
+        message: 'asset is missing or not retrievable',
+      });
+      continue;
+    }
+
+    if (!inspection.pinned) {
+      assets.push({
+        path: ref.path,
+        cid: ref.cid,
+        ok: false,
+        code: 'ASSET_NOT_PINNED',
+        message: 'asset is retrievable but not pinned',
+      });
+      continue;
+    }
+
+    if (!isAllowedMediaType(ref.kind, inspection.mediaType)) {
+      assets.push({
+        path: ref.path,
+        cid: ref.cid,
+        ok: false,
+        code: 'ASSET_WRONG_TYPE',
+        message: `asset type ${inspection.mediaType} is not allowed for this field`,
+      });
+      continue;
+    }
+
+    assets.push({ path: ref.path, cid: ref.cid, ok: true });
+
+    if (options.inspector.protect) {
+      try {
+        await options.inspector.protect(ref.cid, gcGraceMs);
+      } catch {
+        // GC protection is best-effort; do not fail validation.
+      }
+    }
+  }
+
+  for (const asset of assets) {
+    if (!asset.ok) {
+      errors.push({
+        path: asset.path,
+        message: `${asset.code}: ${asset.message ?? 'invalid asset'}`,
+      });
+    }
+  }
+
+  return { valid: errors.length === 0, errors, assets };
+}
+
+/**
  * Policy for evolving the portfolio manifest schema.
  *
  * - The schema is versioned by filename: `schemas/portfolio-manifest.v<N>.json`.

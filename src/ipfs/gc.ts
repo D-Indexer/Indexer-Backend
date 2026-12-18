@@ -3,15 +3,41 @@ import { logger } from '../utils/logger';
 
 type Db = { query(sql: string, params?: unknown[]): Promise<unknown> };
 
-export type GcOptions = { olderThanDays: number; dryRun?: boolean };
-export type GcResult = { eligible: number; unpinned: number; dryRun: number };
+export type GcOptions = { olderThanDays: number; dryRun?: boolean; graceHours?: number };
+export type GcResult = { eligible: number; unpinned: number; dryRun: number; protected: number };
+
+const DEFAULT_GRACE_HOURS = 24;
+
+export async function recordValidationProtection(
+  db: Db,
+  cids: string[],
+  graceHours: number = DEFAULT_GRACE_HOURS
+): Promise<void> {
+  if (!Number.isInteger(graceHours) || graceHours < 0) {
+    throw new Error('grace-hours must be a non-negative whole number of hours');
+  }
+  const unique = Array.from(new Set(cids.filter((cid) => typeof cid === 'string' && cid.length > 0)));
+  for (const cid of unique) {
+    await db.query(
+      `INSERT INTO ipfs_validation_protections (cid, validated_at, expires_at)
+       VALUES ($1, NOW(), NOW() + ($2 * INTERVAL '1 hour'))
+       ON CONFLICT (cid) DO UPDATE
+         SET validated_at = NOW(), expires_at = NOW() + ($2 * INTERVAL '1 hour')`,
+      [cid, graceHours]
+    );
+  }
+}
 
 export async function runGc(db: Db, options: GcOptions, fetchImpl: typeof fetch = fetch): Promise<GcResult> {
   if (!Number.isInteger(options.olderThanDays) || options.olderThanDays < 0) {
     throw new Error('older-than must be a non-negative whole number of days');
   }
-  const result: GcResult = { eligible: 0, unpinned: 0, dryRun: 0 };
+  const result: GcResult = { eligible: 0, unpinned: 0, dryRun: 0, protected: 0 };
   const env = getEnv();
+  const graceHours = options.graceHours ?? DEFAULT_GRACE_HOURS;
+  if (!Number.isInteger(graceHours) || graceHours < 0) {
+    throw new Error('grace-hours must be a non-negative whole number of hours');
+  }
 
   const referenced = await db.query(
     `SELECT ipfs_cid AS cid FROM portfolios
@@ -24,6 +50,14 @@ export async function runGc(db: Db, options: GcOptions, fetchImpl: typeof fetch 
     )
   );
 
+  const protectedRows = await db.query(
+    `SELECT cid FROM ipfs_validation_protections
+     WHERE expires_at > NOW()`
+  );
+  const protectedCids = new Set(
+    ((protectedRows as { rows: Array<{ cid: string }> }).rows ?? []).map((row) => row.cid)
+  );
+
   const eligible = await db.query(
     `SELECT cid FROM uploads
      WHERE referenced_at IS NULL
@@ -33,6 +67,10 @@ export async function runGc(db: Db, options: GcOptions, fetchImpl: typeof fetch 
   );
   for (const row of (eligible as { rows: Array<{ cid: string }> }).rows ?? []) {
     if (referencedCids.has(row.cid)) continue;
+    if (protectedCids.has(row.cid)) {
+      result.protected++;
+      continue;
+    }
     result.eligible++;
     if (options.dryRun) {
       await db.query(
@@ -60,5 +98,7 @@ export async function runGc(db: Db, options: GcOptions, fetchImpl: typeof fetch 
     result.unpinned++;
     logger.info('Unpinned unreferenced upload', { cid: row.cid });
   }
+
+  await db.query(`DELETE FROM ipfs_validation_protections WHERE expires_at <= NOW()`);
   return result;
 }

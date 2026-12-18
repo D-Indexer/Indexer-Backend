@@ -138,6 +138,9 @@ from archive data is not implemented yet.
 
 ## Transactional outbox
 
+See [ADR-0005](adr/0005-outbox-vs-notify.md) for why side effects use the outbox while
+`NOTIFY` is reserved for cache invalidation.
+
 Downstream side effects (webhooks, cache purges, message-bus publishing) must act on
 exactly the events that were committed, never on events from a rolled-back page, and must
 not be lost if the process crashes after commit. Both are handled by a transactional
@@ -168,6 +171,10 @@ The SSE stream and the changes feed read committed rows from Postgres (the read 
 events. The outbox is the delivery path for external systems.
 
 ## Data model
+
+See [ADR-0001](adr/0001-partitioning-strategy.md) for the partitioning strategy,
+[ADR-0002](adr/0002-raw-xdr-storage.md) for why raw XDR is kept in `contract_events`, and
+[ADR-0003](adr/0003-cid-normalisation.md) for how `ipfs_cid` values are normalised.
 
 | Table             | Key                     | Source                                                                                         |
 | ----------------- | ----------------------- | ---------------------------------------------------------------------------------------------- |
@@ -205,6 +212,22 @@ ledger of the event that produced the value and `to_ledger` is the ledger of the
 indexes on `(owner, from_ledger)` (and the template equivalent). Requests for a ledger before
 the earliest indexed ledger or after `last_ledger` are rejected with `400`.
 
+## Architecture decision records
+
+Settled design choices are recorded as [MADR](https://adr.github.io/madr/) decision records in
+[`docs/adr/`](adr/). Each ADR states the context, the options considered and the
+consequences, so contributors can see why a choice was made instead of relitigating it.
+Changes labelled `architecture` require a new or updated ADR (see the PR template).
+
+| ADR | Decision |
+| --- | --- |
+| [ADR-0001](adr/0001-partitioning-strategy.md) | Partitioning strategy for events and read-model tables |
+| [ADR-0002](adr/0002-raw-xdr-storage.md) | Store raw event XDR alongside decoded data |
+| [ADR-0003](adr/0003-cid-normalisation.md) | CID normalisation model for IPFS CIDs |
+| [ADR-0004](adr/0004-single-writer-locking.md) | Single-writer locking for the indexer and job runner |
+| [ADR-0005](adr/0005-outbox-vs-notify.md) | Transactional outbox for side effects, `NOTIFY` for cache invalidation |
+| [ADR-0006](adr/0006-pgbouncer-constraints.md) | PgBouncer constraints on pooling, prepared statements and `LISTEN` |
+
 ## Design decisions
 
 - **Network isolation.** Each process derives a SHA-256 network id from
@@ -233,3 +256,7 @@ the earliest indexed ledger or after `last_ledger` are rejected with `400`.
 - **Bounded ticks.** Each indexer tick runs under `INDEXER_TICK_TIMEOUT_MS`; on expiry the
   client is released, status becomes `error` and the next tick backs off. Indexer connections
   set Postgres `statement_timeout` and `idle_in_transaction_session_timeout`.
+- **Single writer.** Only one indexer process advances the cursor at a time; see
+  [ADR-0004](adr/0004-single-writer-locking.md).
+- **Database connections.** Pooling, prepared statements and `LISTEN` connections must respect
+  PgBouncer; see [ADR-0006](adr/0006-pgbouncer-constraints.md).

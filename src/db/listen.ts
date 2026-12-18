@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import type { Component, ComponentHealth } from '../lifecycle';
 
 /**
  * Payload emitted on the `folder_indexed` Postgres channel after each
@@ -47,6 +48,8 @@ export interface SubscribeIndexedOptions {
 export interface IndexedSubscription {
   /** Stop listening and clean up the dedicated client. */
   stop(): Promise<void>;
+  /** Lifecycle component view of this subscription (issue #425). */
+  component: Component;
 }
 
 const CHANNEL = 'folder_indexed';
@@ -86,6 +89,8 @@ export function subscribeIndexed(
 ): IndexedSubscription {
   // LISTEN is session state, so default to the direct (non-pooled) URL.
   // See docs/database-connections.md.
+  // See ADR-0006 (PgBouncer constraints): LISTEN/NOTIFY requires a dedicated
+  // session connection and cannot run through a transaction-pooled PgBouncer.
   const connectionString =
     options.connectionString ??
     (process.env.DATABASE_DIRECT_URL || undefined) ??
@@ -95,10 +100,13 @@ export function subscribeIndexed(
   const logger = options.logger ?? console;
 
   let stopped = false;
+  let started = false;
   let client: Client | null = null;
   let reconnectTimer: NodeJS.Timeout | null = null;
   let attempt = 0;
   let hasConnectedOnce = false;
+  let connected = false;
+  let lastError: string | undefined;
 
   const clearReconnectTimer = (): void => {
     if (reconnectTimer) {
@@ -182,6 +190,8 @@ export function subscribeIndexed(
       }
       await current.query(`LISTEN ${CHANNEL}`);
       attempt = 0;
+      connected = true;
+      lastError = undefined;
       const reason: 'connected' | 'reconnected' = hasConnectedOnce
         ? 'reconnected'
         : 'connected';
@@ -192,6 +202,8 @@ export function subscribeIndexed(
         logger.error('[listen] handler threw on resync event', err);
       }
     } catch (err) {
+      connected = false;
+      lastError = err instanceof Error ? err.message : String(err);
       logger.warn('[listen] failed to establish folder_indexed listener', err);
       if (!closed) {
         closed = true;
@@ -204,18 +216,68 @@ export function subscribeIndexed(
     }
   };
 
-  void connect();
+  const stop = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
+    connected = false;
+    clearReconnectTimer();
+    const current = client;
+    client = null;
+    if (current) {
+      await teardownClient(current);
+    }
+  };
 
-  return {
-    async stop(): Promise<void> {
-      if (stopped) return;
-      stopped = true;
-      clearReconnectTimer();
-      const current = client;
-      client = null;
-      if (current) {
-        await teardownClient(current);
+  const component: Component = {
+    name: 'db.listen',
+    async start(): Promise<void> {
+      if (started || stopped) return;
+      started = true;
+      await connect();
+    },
+    async stop(deadline?: Date): Promise<void> {
+      const stopping = stop();
+      if (!deadline) {
+        await stopping;
+        return;
+      }
+      const remaining = Math.max(0, deadline.getTime() - Date.now());
+      let timer: NodeJS.Timeout | null = null;
+      try {
+        await Promise.race([
+          stopping,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+            if (typeof timer.unref === 'function') timer.unref();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     },
+    health(): ComponentHealth {
+      if (stopped) {
+        return { status: 'down', details: 'stopped' };
+      }
+      if (connected) {
+        return { status: 'ok' };
+      }
+      return {
+        status: 'degraded',
+        details: lastError ? `reconnecting: ${lastError}` : 'reconnecting',
+      };
+    },
+  };
+
+  // Preserve the historical behaviour of `subscribeIndexed`: it begins
+  // connecting immediately, even when not driven through a Lifecycle.
+  if (!started && !stopped) {
+    started = true;
+    void connect();
+  }
+
+  return {
+    stop,
+    component,
   };
 }
