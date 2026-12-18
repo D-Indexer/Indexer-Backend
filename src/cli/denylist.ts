@@ -24,9 +24,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import { parseArgs } from 'node:util';
 
 import { getDatabase } from '../db/index.js';
+import { defineCommandGroup, type CommandGroup } from './registry.js';
+import { EXIT_CODES, type GlobalFlags } from './shared.js';
 
 /**
  * Allowed reason categories for a denylist entry. Kept intentionally small so
@@ -279,151 +280,184 @@ export async function listAudit(params: {
   }));
 }
 
-function printUsage(): void {
-  process.stderr.write(
-    [
-      'Usage:',
-      '  denylist add <cid-or-sha256> --reason <category> --reference <ref> --by <actor>',
-      '  denylist remove <cid-or-sha256> --by <actor> [--reference <ref>]',
-      '  denylist list [--limit <n>] [--offset <n>]',
-      '  denylist audit [--limit <n>] [--offset <n>]',
-      '  denylist check <cid-or-sha256>',
-      '',
-      `Reason categories: ${DENYLIST_REASON_CATEGORIES.join(', ')}`,
-      '',
-    ].join('\n'),
-  );
+function parseLimitOffset(values: Record<string, string | undefined>): {
+  limit?: number;
+  offset?: number;
+} {
+  return {
+    limit: values.limit ? Number(values.limit) : undefined,
+    offset: values.offset ? Number(values.offset) : undefined,
+  };
 }
 
+/**
+ * Command group registered with `folderctl` as `folderctl denylist <command>`.
+ */
+export const denylistCommandGroup: CommandGroup = defineCommandGroup({
+  name: 'denylist',
+  summary: 'Manage the CID denylist and its audit trail',
+  commands: [
+    {
+      name: 'add',
+      summary: 'Add (or update) a denylist entry',
+      usage:
+        'folderctl denylist add <cid-or-sha256> --reason <category> --reference <ref> --by <actor>',
+      options: {
+        reason: { type: 'string', description: 'Reason category' },
+        reference: { type: 'string', description: 'Reference for the audit trail' },
+        by: { type: 'string', description: 'Actor performing the change' },
+      },
+      positionals: [{ name: 'cid-or-sha256', required: true }],
+      run: async ({ values, positionals, flags, io }) => {
+        const identifier = positionals[0];
+        if (!identifier) {
+          throw new Error('Missing <cid-or-sha256> argument');
+        }
+        const params = {
+          identifier,
+          reason: requireOption(values.reason, 'reason'),
+          reference: requireOption(values.reference, 'reference'),
+          actor: requireOption(values.by, 'by'),
+        };
+        if (flags.dryRun) {
+          io.json
+            ? io.writeJson({ dryRun: true, action: 'add', ...params })
+            : io.write(
+                `[dry-run] Would add denylist entry: cid=${identifier} reason=${params.reason} reference=${params.reference}\n`,
+              );
+          return EXIT_CODES.OK;
+        }
+        const entry = await addEntry(params);
+        if (io.json) {
+          io.writeJson(entry);
+        } else {
+          io.write(
+            `Added denylist entry: cid=${entry.cid} sha256=${entry.cidSha256} reason=${entry.reason} reference=${entry.reference}\n`,
+          );
+        }
+        return EXIT_CODES.OK;
+      },
+    },
+    {
+      name: 'remove',
+      summary: 'Remove a denylist entry',
+      usage: 'folderctl denylist remove <cid-or-sha256> --by <actor> [--reference <ref>]',
+      options: {
+        by: { type: 'string', description: 'Actor performing the change' },
+        reference: { type: 'string', description: 'Reference for the audit trail' },
+      },
+      positionals: [{ name: 'cid-or-sha256', required: true }],
+      run: async ({ values, positionals, flags, io }) => {
+        const identifier = positionals[0];
+        if (!identifier) {
+          throw new Error('Missing <cid-or-sha256> argument');
+        }
+        const params = {
+          identifier,
+          actor: requireOption(values.by, 'by'),
+          reference: values.reference,
+        };
+        if (flags.dryRun) {
+          io.json
+            ? io.writeJson({ dryRun: true, action: 'remove', ...params })
+            : io.write(`[dry-run] Would remove denylist entry for ${identifier}\n`);
+          return EXIT_CODES.OK;
+        }
+        const removed = await removeEntry(params);
+        if (io.json) {
+          io.writeJson({ identifier, removed });
+        } else {
+          io.write(
+            removed
+              ? `Removed denylist entry for ${identifier}\n`
+              : `No denylist entry found for ${identifier}\n`,
+          );
+        }
+        return removed ? EXIT_CODES.OK : EXIT_CODES.FAILURE;
+      },
+    },
+    {
+      name: 'list',
+      summary: 'List current denylist entries',
+      usage: 'folderctl denylist list [--limit <n>] [--offset <n>]',
+      options: {
+        limit: { type: 'string', description: 'Maximum number of entries' },
+        offset: { type: 'string', description: 'Number of entries to skip' },
+      },
+      run: async ({ values, io }) => {
+        const entries = await listEntries(parseLimitOffset(values));
+        if (io.json) {
+          io.writeJson(entries);
+          return EXIT_CODES.OK;
+        }
+        if (entries.length === 0) {
+          io.write('No denylist entries.\n');
+          return EXIT_CODES.OK;
+        }
+        for (const e of entries) {
+          io.write(
+            `${e.createdAt}\t${e.reason}\t${e.cid}\t${e.cidSha256}\t${e.reference}\t${e.createdBy}\n`,
+          );
+        }
+        return EXIT_CODES.OK;
+      },
+    },
+    {
+      name: 'audit',
+      summary: 'List denylist audit records',
+      usage: 'folderctl denylist audit [--limit <n>] [--offset <n>]',
+      options: {
+        limit: { type: 'string', description: 'Maximum number of records' },
+        offset: { type: 'string', description: 'Number of records to skip' },
+      },
+      run: async ({ values, io }) => {
+        const records = await listAudit(parseLimitOffset(values));
+        if (io.json) {
+          io.writeJson(records);
+          return EXIT_CODES.OK;
+        }
+        if (records.length === 0) {
+          io.write('No audit records.\n');
+          return EXIT_CODES.OK;
+        }
+        for (const r of records) {
+          io.write(
+            `${r.createdAt}\t${r.action}\t${r.cid}\t${r.cidSha256}\t${r.reason ?? '-'}\t${r.reference ?? '-'}\t${r.actor}\n`,
+          );
+        }
+        return EXIT_CODES.OK;
+      },
+    },
+    {
+      name: 'check',
+      summary: 'Check whether an identifier is denylisted',
+      usage: 'folderctl denylist check <cid-or-sha256>',
+      positionals: [{ name: 'cid-or-sha256', required: true }],
+      run: async ({ positionals, io }) => {
+        const identifier = positionals[0];
+        if (!identifier) {
+          throw new Error('Missing <cid-or-sha256> argument');
+        }
+        const denied = await isDenylisted(identifier);
+        if (io.json) {
+          io.writeJson({ identifier, denylisted: denied });
+        } else {
+          io.write(denied ? 'denylisted\n' : 'allowed\n');
+        }
+        return denied ? EXIT_CODES.OK : EXIT_CODES.FAILURE;
+      },
+    },
+  ],
+});
+
+/**
+ * Compatibility shim: forwards the legacy `denylist <command>` invocation to
+ * the shared `folderctl` runner. Kept for one release.
+ */
 async function main(argv: string[]): Promise<number> {
-  const [command, ...rest] = argv;
-
-  if (!command || command === '--help' || command === '-h' || command === 'help') {
-    printUsage();
-    return command ? 0 : 1;
-  }
-
-  switch (command) {
-    case 'add': {
-      const { values, positionals } = parseArgs({
-        args: rest,
-        allowPositionals: true,
-        options: {
-          reason: { type: 'string' },
-          reference: { type: 'string' },
-          by: { type: 'string' },
-        },
-      });
-      const identifier = positionals[0];
-      if (!identifier) {
-        throw new Error('Missing <cid-or-sha256> argument');
-      }
-      const entry = await addEntry({
-        identifier,
-        reason: requireOption(values.reason, 'reason'),
-        reference: requireOption(values.reference, 'reference'),
-        actor: requireOption(values.by, 'by'),
-      });
-      process.stdout.write(
-        `Added denylist entry: cid=${entry.cid} sha256=${entry.cidSha256} reason=${entry.reason} reference=${entry.reference}\n`,
-      );
-      return 0;
-    }
-
-    case 'remove': {
-      const { values, positionals } = parseArgs({
-        args: rest,
-        allowPositionals: true,
-        options: {
-          by: { type: 'string' },
-          reference: { type: 'string' },
-        },
-      });
-      const identifier = positionals[0];
-      if (!identifier) {
-        throw new Error('Missing <cid-or-sha256> argument');
-      }
-      const removed = await removeEntry({
-        identifier,
-        actor: requireOption(values.by, 'by'),
-        reference: values.reference,
-      });
-      process.stdout.write(
-        removed
-          ? `Removed denylist entry for ${identifier}\n`
-          : `No denylist entry found for ${identifier}\n`,
-      );
-      return removed ? 0 : 2;
-    }
-
-    case 'list': {
-      const { values } = parseArgs({
-        args: rest,
-        options: {
-          limit: { type: 'string' },
-          offset: { type: 'string' },
-        },
-      });
-      const entries = await listEntries({
-        limit: values.limit ? Number(values.limit) : undefined,
-        offset: values.offset ? Number(values.offset) : undefined,
-      });
-      if (entries.length === 0) {
-        process.stdout.write('No denylist entries.\n');
-        return 0;
-      }
-      for (const e of entries) {
-        process.stdout.write(
-          `${e.createdAt}\t${e.reason}\t${e.cid}\t${e.cidSha256}\t${e.reference}\t${e.createdBy}\n`,
-        );
-      }
-      return 0;
-    }
-
-    case 'audit': {
-      const { values } = parseArgs({
-        args: rest,
-        options: {
-          limit: { type: 'string' },
-          offset: { type: 'string' },
-        },
-      });
-      const records = await listAudit({
-        limit: values.limit ? Number(values.limit) : undefined,
-        offset: values.offset ? Number(values.offset) : undefined,
-      });
-      if (records.length === 0) {
-        process.stdout.write('No audit records.\n');
-        return 0;
-      }
-      for (const r of records) {
-        process.stdout.write(
-          `${r.createdAt}\t${r.action}\t${r.cid}\t${r.cidSha256}\t${r.reason ?? '-'}\t${r.reference ?? '-'}\t${r.actor}\n`,
-        );
-      }
-      return 0;
-    }
-
-    case 'check': {
-      const { positionals } = parseArgs({
-        args: rest,
-        allowPositionals: true,
-        options: {},
-      });
-      const identifier = positionals[0];
-      if (!identifier) {
-        throw new Error('Missing <cid-or-sha256> argument');
-      }
-      const denied = await isDenylisted(identifier);
-      process.stdout.write(denied ? 'denylisted\n' : 'allowed\n');
-      return denied ? 0 : 1;
-    }
-
-    default:
-      process.stderr.write(`Unknown command: ${command}\n`);
-      printUsage();
-      return 1;
-  }
+  const { runGroup } = await import('./runner.js');
+  const flags: GlobalFlags = { json: false, dryRun: false, yes: false };
+  return runGroup(denylistCommandGroup, argv, flags);
 }
 
 // Only run when invoked directly (not when imported by tests).
@@ -441,7 +475,7 @@ if (isDirectInvocation) {
     .catch((err: unknown) => {
       const message = err instanceof Error ? err.message : String(err);
       process.stderr.write(`Error: ${message}\n`);
-      process.exitCode = 1;
+      process.exitCode = EXIT_CODES.FAILURE;
     });
 }
 

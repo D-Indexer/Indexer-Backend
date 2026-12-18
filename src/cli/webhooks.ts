@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { Command } from 'commander';
 import { Pool } from 'pg';
+import { registerWebhooksCommands } from './registry.js';
 
 interface WebhookSubscriptionRow {
   id: string;
@@ -163,53 +164,24 @@ async function setActive(id: string, active: boolean): Promise<void> {
   }
 }
 
+export const webhooksHandlers = {
+  add: addCommand,
+  list: listCommand,
+  remove: removeCommand,
+  enable: (id: string) => setActive(id, true),
+  disable: (id: string) => setActive(id, false),
+};
+
+export const webhooksTopics = VALID_TOPICS;
+
+/**
+ * @deprecated Use `folderctl webhooks <command>` instead. Kept as a thin
+ * compatibility shim for one release.
+ */
 export function buildWebhooksCommand(): Command {
   const program = new Command('webhooks');
   program.description('Manage webhook subscriptions (admin only)');
-
-  program
-    .command('add')
-    .description('Add a webhook subscription')
-    .requiredOption('--url <url>', 'receiver URL (http or https)')
-    .requiredOption('--topics <topics>', `comma-separated topics (${VALID_TOPICS.join(', ')})`)
-    .option('--owner <owner>', 'only deliver events for this owner')
-    .option('--secret <secret>', 'HMAC secret (generated if omitted)')
-    .action(async (options) => {
-      await addCommand(options);
-    });
-
-  program
-    .command('list')
-    .description('List webhook subscriptions')
-    .option('--all', 'include disabled subscriptions')
-    .action(async (options) => {
-      await listCommand(options);
-    });
-
-  program
-    .command('remove')
-    .description('Remove a webhook subscription')
-    .argument('<id>', 'subscription id')
-    .action(async (id: string) => {
-      await removeCommand(id);
-    });
-
-  program
-    .command('enable')
-    .description('Enable a webhook subscription')
-    .argument('<id>', 'subscription id')
-    .action(async (id: string) => {
-      await setActive(id, true);
-    });
-
-  program
-    .command('disable')
-    .description('Disable a webhook subscription')
-    .argument('<id>', 'subscription id')
-    .action(async (id: string) => {
-      await setActive(id, false);
-    });
-
+  registerWebhooksCommands(program);
   return program;
 }
 

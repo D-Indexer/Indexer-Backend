@@ -145,3 +145,48 @@ jobs:
           SMOKE_FOLDER: ${{ steps.smoke.outputs.folder }}
           LOG_LEVEL: info
         run: npx jest --runInBand src/__tests__/testnet.integration.test.ts
+
+  failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HA_COMPOSE_FILE: deploy/ha/docker-compose.ha.yml
+      HA_PROJECT_NAME: folder-ha
+      FAILOVER_RECOVERY_BUDGET_SECONDS: '60'
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Bring up HA stack (Patroni, 2 Postgres nodes, PgBouncer, direct service)
+        run: |
+          docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" up -d --wait --wait-timeout 180
+
+      - name: Run failover test (promote replica mid-indexing)
+        env:
+          HA_COMPOSE_FILE: ${{ env.HA_COMPOSE_FILE }}
+          HA_PROJECT_NAME: ${{ env.HA_PROJECT_NAME }}
+          FAILOVER_RECOVERY_BUDGET_SECONDS: ${{ env.FAILOVER_RECOVERY_BUDGET_SECONDS }}
+          LOG_LEVEL: info
+        run: |
+          set -o pipefail
+          npx jest --runInBand src/__tests__/failover.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/failover.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Failover test failed (recovery budget ${FAILOVER_RECOVERY_BUDGET_SECONDS}s)."
+            docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" ps || true
+            docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" logs --tail 200 || true
+          fi
+          exit "$status"
+
+      - name: Tear down HA stack
+        if: always()
+        run: docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" down -v --remove-orphans || true

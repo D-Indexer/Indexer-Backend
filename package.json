@@ -8,19 +8,29 @@
     "url": "https://github.com/D-Indexer/Indexer-Backend.git"
   },
   "main": "dist/server.js",
+  "bin": {
+    "folderctl": "dist/cli/folderctl.js"
+  },
   "engines": {
     "node": ">=22"
   },
+  "workspaces": [
+    "packages/shared",
+    "packages/indexer",
+    "packages/api",
+    "packages/client"
+  ],
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "dev:indexer": "tsx watch src/indexer/main.ts",
-    "build": "tsc --noEmit && node scripts/build.mjs",
+    "build": "tsc -b && node scripts/build.mjs",
     "start": "node dist/server.js",
     "start:indexer": "node dist/indexer/main.js",
     "indexer": "tsx src/indexer/cli.ts",
-    "test": "jest --runInBand",
+    "folderctl": "tsx src/cli/folderctl.ts",
+    "test": "npm run test --workspaces --if-present",
     "test:integration": "TESTNET_INTEGRATION=1 jest --runInBand src/__tests__/testnet.integration.test.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -b",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write . && eslint --fix .",
     "check": "npm run typecheck && npm run lint && npm test",

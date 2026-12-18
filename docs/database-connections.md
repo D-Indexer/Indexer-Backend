@@ -102,3 +102,73 @@ because `npm test` runs `--runInBand`, so there is only one worker.
 
   Set the role-default `search_path` first, as described in the test-harness
   caveat above.
+
+## High availability: PgBouncer + Postgres failover
+
+`deploy/ha/` contains a reference deployment for a highly available data layer:
+two Postgres nodes managed by Patroni (a primary and a synchronous standby), a
+PgBouncer in front of them in transaction mode, and a small service that holds
+the direct connections (indexer lock, `LISTEN` channels). On Kubernetes the
+equivalent is the CloudNativePG operator with a `Pooler` resource; the
+connection rules below are identical.
+
+```sh
+docker compose -f deploy/ha/docker-compose.yml --profile ha up -d
+```
+
+The compose profile exposes:
+
+| Endpoint | Port | Use |
+| -------- | ---- | --- |
+| PgBouncer (transaction mode) | 6432 | `DATABASE_URL` |
+| Patroni REST API (primary)    | 8008 | health checks, `POST /switchover`, `POST /failover` |
+| Postgres (primary)            | 5432 | `DATABASE_DIRECT_URL` |
+
+`DATABASE_DIRECT_URL` must point at the **primary's** address, not at a fixed
+node. In the reference deployment it is a DNS name (or a Kubernetes Service)
+that Patroni's `callback`/`pgbouncer` reload keeps pointed at the current
+primary, so a promoted standby is picked up without a restart.
+
+### What happens on promotion
+
+Failover is not transparent for session-scoped state. Each connection type
+breaks differently and recovers differently:
+
+| Connection | What happens when the primary is demoted | Recovery |
+| ---------- | ---------------------------------------- | -------- |
+| Indexer advisory lock (`src/indexer/main.ts`) | the session ends, so the lock is released by the server; the indexer's `pg.Client` errors | the indexer detects the connection error, reconnects to the new primary and re-acquires the lock with `pg_try_advisory_lock` before processing the next page. No second indexer can hold it in the meantime because the old session is gone |
+| `LISTEN` channels (`src/db/listen.ts`, `connectListener`, feature-flag listener) | the subscription dies with the server connection; notifications emitted during the gap are **not** replayed | each listener reconnects with backoff and re-issues `LISTEN`. Because `NOTIFY` is fire-and-forget, consumers must treat a missed notification as a cache miss, not as data loss: the cache is re-read from the table on the next access |
+| In-flight page transactions (`processPageInContext`, `recordGap`) | the transaction is aborted and the client sees a connection error | the page is retried on a fresh pooled connection. Page writes are idempotent (upsert on the page's natural key inside one transaction), so a retry after an ambiguous commit cannot duplicate events |
+| Job leases (`src/jobs/runner.ts`) | the lease row is still committed; the worker that lost its connection stops heartbeating | the lease expires and another worker claims the job with `FOR UPDATE SKIP LOCKED` |
+| API pool (`src/container.ts`) | pooled connections are dropped; PgBouncer returns errors until its server pool is re-established | `pg` pool errors are logged and the pool reconnects; requests during the gap return 503 and succeed once the pool is warm |
+
+### Expected recovery time
+
+The failover test asserts **recovery in under 60 seconds**, measured from the
+promotion to the point where all of the following hold:
+
+1. the indexer holds the advisory lock again and has advanced past the page it
+   was processing when the primary went away;
+2. every `LISTEN` connection is subscribed again on the new primary;
+3. the API answers a health/read request with 200.
+
+The budget breaks down roughly as: Patroni detects the failure and promotes the
+standby (a few seconds with synchronous replication and `ttl`/`loop_wait` tuned
+for the test), PgBouncer's server pool reconnects, then the indexer's and
+listeners' reconnect backoff (capped at a few seconds) elapses. The dominant
+term is Patroni's promotion; the application-side reconnects are designed to
+finish within a single backoff interval.
+
+### Running the failover test
+
+The scripted failover test runs nightly (see `.github/workflows/`). Locally:
+
+```sh
+docker compose -f deploy/ha/docker-compose.yml --profile ha up -d
+npm run test:failover
+```
+
+The test starts indexing, promotes the standby mid-page via the Patroni REST
+API (`POST /failover`), and then asserts the four conditions above plus that
+the indexed event count is exactly the number of events written — no losses and
+no duplicates.

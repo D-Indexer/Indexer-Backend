@@ -6,6 +6,10 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly restore drill: Sunday 03:00 UTC.
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -359,6 +363,65 @@ jobs:
       - name: Dump quickstart logs on failure
         if: failure()
         run: docker logs stellar-quickstart || true
+
+  restore-drill:
+    runs-on: ubuntu-latest
+    # Weekly schedule and manual dispatch run the drill; PRs run the corruption
+    # self-test so the drill script itself is exercised on every change.
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Start compose stack
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/docker-compose.yml up -d --wait postgres
+          # Wait for Postgres to accept connections.
+          for i in $(seq 1 30); do
+            if docker compose -f deploy/docker-compose.yml exec -T postgres \
+              pg_isready -U folder >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Postgres did not become ready" >&2
+          exit 1
+
+      - name: Run restore drill
+        env:
+          PGHOST: localhost
+          PGPORT: "5432"
+          PGUSER: folder
+          PGPASSWORD: folder
+          PGDATABASE: folder
+          RESTORE_DRILL_SCRATCH_DB: folder_restore_drill
+          RESTORE_DRILL_BACKUP_DIR: ${{ github.workspace }}/.restore-drill
+        run: sh deploy/restore-drill/run-restore-drill.sh
+
+      - name: Corrupt backup and assert drill fails
+        env:
+          PGHOST: localhost
+          PGPORT: "5432"
+          PGUSER: folder
+          PGPASSWORD: folder
+          PGDATABASE: folder
+          RESTORE_DRILL_SCRATCH_DB: folder_restore_drill_corrupt
+          RESTORE_DRILL_BACKUP_DIR: ${{ github.workspace }}/.restore-drill
+        run: sh deploy/restore-drill/test-corrupt-backup.sh
+
+      - name: Tear down compose stack
+        if: always()
+        run: docker compose -f deploy/docker-compose.yml down -v || true
 
   docker:
     runs-on: ubuntu-latest
