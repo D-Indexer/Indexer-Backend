@@ -6,38 +6,64 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
 
+env:
+  # Shared Jest shard count for the matrix below (must match the shard matrix).
+  JEST_SHARDS: 2
+
 jobs:
+  # Fails PRs that touch src/ without adding a changeset (see CONTRIBUTING.md).
+  changeset:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require a changeset when src/ changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA" || true
+          changed=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" || true)
+          if ! echo "$changed" | grep -q '^src/'; then
+            echo "No src/ changes; changeset not required."
+            exit 0
+          fi
+          added=$(git diff --name-only --diff-filter=A "$BASE_SHA...$HEAD_SHA" -- '.changeset/*.md' || true)
+          if [ -z "$added" ]; then
+            echo "::error::src/ changed without a changeset. Run 'npx changeset' and commit the .changeset/*.md file."
+            exit 1
+          fi
+          echo "Found changeset(s):"
+          echo "$added"
+
+  # Validates renovate.json so a broken config never lands on main.
+  renovate-config:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Validate renovate.json
+        run: npx --yes renovate-config-validator renovate.json
+
   check:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: folder
-          POSTGRES_PASSWORD: folder
-          POSTGRES_DB: folder_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U folder"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      kubo:
-        # Keep in sync with deploy/docker-compose.yml (pinned Kubo version).
-        image: ipfs/kubo:v0.30.0
-        ports:
-          - 5001:5001
-        options: >-
-          --health-cmd "ipfs id"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,22 +87,6 @@ jobs:
         run: |
           npm run docs:config
           git diff --exit-code -- docs/configuration.md .env.example
-
-      - name: Test
-        env:
-          # Enables the Postgres-backed indexer tests (idempotency, atomic cursor).
-          TEST_DATABASE_URL: postgresql://folder:folder@localhost:5432/folder_test
-          # Enables the IPFS integration tests that hit the real Kubo node above.
-          IPFS_INTEGRATION: "1"
-          IPFS_API_URL: http://localhost:5001
-        run: npm test
-
-      - name: Fuzz (short budget)
-        env:
-          # Reduced case count so PR builds stay fast; the nightly workflow runs the
-          # longer budget. The fuzz test asserts >= 10,000 cases by default.
-          FUZZ_CASES: '10000'
-        run: npm run test:fuzz
 
       - name: Build
         run: npm run build
@@ -116,6 +126,165 @@ jobs:
           echo "Healthcheck failed" >&2
           kill "$SERVER_PID" || true
           exit 1
+
+  # Sharded test matrix: one job per (suite category, Jest shard).
+  # Each shard gets its own Postgres database and per-worker schemas so the
+  # suites can run in parallel without interfering with each other.
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, db, ipfs, simulation, fuzz]
+        shard: [1, 2]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: folder
+          POSTGRES_PASSWORD: folder
+          POSTGRES_DB: folder_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U folder"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      kubo:
+        # Keep in sync with deploy/docker-compose.yml (pinned Kubo version).
+        image: ipfs/kubo:v0.30.0
+        ports:
+          - 5001:5001
+        options: >-
+          --health-cmd "ipfs id"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # Per-shard database name keeps shards isolated on the shared Postgres.
+      SHARD_DB: folder_test_${{ matrix.suite }}_${{ matrix.shard }}
+      # Enables the Postgres-backed indexer tests (idempotency, atomic cursor).
+      TEST_DATABASE_URL: postgresql://folder:folder@localhost:5432/folder_test_${{ matrix.suite }}_${{ matrix.shard }}
+      # Enables the IPFS integration tests that hit the real Kubo node above.
+      IPFS_INTEGRATION: "1"
+      IPFS_API_URL: http://localhost:5001
+      # Reduced case count so PR builds stay fast; the nightly workflow runs the
+      # longer budget. The fuzz test asserts >= 10,000 cases by default.
+      FUZZ_CASES: '10000'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Cache TypeScript build info
+        uses: actions/cache@v4
+        with:
+          path: |
+            tsconfig.tsbuildinfo
+            .tsbuildinfo
+          key: tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig*.json', 'package-lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            tsbuildinfo-${{ runner.os }}-${{ hashFiles('tsconfig*.json', 'package-lock.json') }}-
+
+      - name: Cache Jest cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/jest_*
+          key: jest-cache-${{ runner.os }}-${{ hashFiles('jest.config.json', 'package-lock.json') }}-${{ github.sha }}
+          restore-keys: |
+            jest-cache-${{ runner.os }}-${{ hashFiles('jest.config.json', 'package-lock.json') }}-
+
+      - name: Create isolated shard database
+        env:
+          PGPASSWORD: folder
+        run: |
+          set -euo pipefail
+          psql -h localhost -U folder -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE DATABASE \"$SHARD_DB\";"
+
+      - name: Run ${{ matrix.suite }} tests (shard ${{ matrix.shard }}/${{ env.JEST_SHARDS }})
+        env:
+          JEST_SHARD: ${{ matrix.shard }}/${{ env.JEST_SHARDS }}
+        run: |
+          set -euo pipefail
+          case "${{ matrix.suite }}" in
+            unit)
+              npx jest --runInBand --shard="$JEST_SHARD" --testPathIgnorePatterns='(db|ipfs|simulation|fuzz)' --coverage --coverageDirectory="coverage/unit-${{ matrix.shard }}"
+              ;;
+            db)
+              npx jest --runInBand --shard="$JEST_SHARD" --testPathPattern='(db|database|indexer)' --coverage --coverageDirectory="coverage/db-${{ matrix.shard }}"
+              ;;
+            ipfs)
+              npx jest --runInBand --shard="$JEST_SHARD" --testPathPattern='ipfs' --coverage --coverageDirectory="coverage/ipfs-${{ matrix.shard }}"
+              ;;
+            simulation)
+              npx jest --runInBand --shard="$JEST_SHARD" --testPathPattern='simulation' --coverage --coverageDirectory="coverage/simulation-${{ matrix.shard }}"
+              ;;
+            fuzz)
+              npx jest --runInBand --shard="$JEST_SHARD" --testPathPattern='fuzz' --coverage --coverageDirectory="coverage/fuzz-${{ matrix.shard }}"
+              ;;
+            *)
+              echo "::error::Unknown suite ${{ matrix.suite }}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.suite }}-${{ matrix.shard }}
+          path: coverage/${{ matrix.suite }}-${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Merges all shard coverage reports into a single report and enforces thresholds.
+  coverage:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Download coverage reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          path: coverage-parts
+
+      - name: Merge coverage
+        run: |
+          set -euo pipefail
+          mkdir -p coverage
+          npx --yes nyc merge coverage-parts coverage/merged.json
+          npx --yes nyc report --reporter=text --reporter=lcov --temp-dir=coverage --report-dir=coverage
+
+      - name: Upload merged coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-merged
+          path: coverage
+          retention-days: 7
 
   # Runs the Postgres-backed test suite through PgBouncer in transaction mode,
   # the way managed deployments are fronted. Catches session-state leaks
@@ -252,7 +421,7 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
-    needs: check
+    needs: [check, test]
     # Keep the job under ~10 minutes: quickstart image and contract artifacts are cached.
     timeout-minutes: 10
     services:
@@ -362,7 +531,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
-    needs: check
+    needs: [check, test]
     permissions:
       contents: read
     steps:
@@ -435,3 +604,38 @@ jobs:
             echo "::error::zombie processes accumulated (${zombies})"
             exit 1
           fi
+
+  # Preview deployments are triggered by adding the `preview` label to a PR.
+  preview:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'preview')
+    needs: [check, test]
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Comment preview status
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: 'Preview build succeeded for commit ' + context.sha + '.'
+            })

@@ -35,12 +35,30 @@ export async function invokeHandler(
 const SCHEMA_SQL_PATH = join(__dirname, '..', '..', 'database', 'schema.sql');
 
 /**
- * Returns the worker-specific schema name, e.g. `test_1`.
- * Falls back to `test_0` when not running under Jest workers.
+ * Returns the shard identifier for the current Jest run, if any.
+ * Supports `SHARD_INDEX` (set by CI, e.g. `1` of `4`) and `JEST_SHARD`
+ * (e.g. `1/4` or `1`). Returns `null` when not sharded.
+ */
+export function getShardId(): string | null {
+  const raw = process.env.SHARD_INDEX ?? process.env.JEST_SHARD;
+  if (!raw) {
+    return null;
+  }
+  const index = raw.split('/')[0]?.trim();
+  return index ? index : null;
+}
+
+/**
+ * Returns the shard- and worker-specific schema name, e.g. `test_s2_w1`.
+ * Falls back to `test_w0` when not running under Jest workers, and omits the
+ * shard segment when not running sharded. Including both the shard index and
+ * the worker id prevents collisions when multiple shards run in parallel
+ * against the same database.
  */
 export function getWorkerSchemaName(): string {
   const workerId = process.env.JEST_WORKER_ID ?? '0';
-  return `test_${workerId}`;
+  const shardId = getShardId();
+  return shardId ? `test_s${shardId}_w${workerId}` : `test_w${workerId}`;
 }
 
 function getDatabaseUrl(): string {
@@ -111,10 +129,11 @@ export function createWorkerPool(extraConfig: Record<string, unknown> = {}): Poo
     connectionString: getDatabaseUrl(),
     ...extraConfig,
   });
-  // Ensure every new connection uses the worker schema. NOTE: this is a
+  // Ensure every new connection uses the shard/worker schema. NOTE: this is a
   // session-level SET, which does not stick behind PgBouncer in transaction
   // mode; the `pgbouncer` CI job sets the schema as a role default instead
-  // (ALTER ROLE ... SET search_path). See docs/database-connections.md.
+  // (ALTER ROLE ... SET search_path), using the same shard/worker-aware schema
+  // name. See docs/database-connections.md.
   pool.on('connect', (client: PoolClient) => {
     client.query(`SET search_path TO ${quoteIdent(schema)}`).catch(() => {
       /* surfaced on first real query */

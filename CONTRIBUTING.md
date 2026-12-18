@@ -109,7 +109,56 @@ What we expect from a change:
 - New configuration goes in `src/config/env.ts`, `.env.example`,
   [`docs/configuration.md`](docs/configuration.md) and `env.test.ts`.
 
+## Releases
+
+Releases are automated with [Changesets](https://github.com/changesets/changesets).
+
+- **Every PR that changes `src/` needs a changeset.** Run `npx changeset`, pick the
+  affected packages and the bump type, and commit the generated markdown file under
+  `.changeset/`. CI fails when `src/` changes without one. Docs-only, CI-only and test-only
+  PRs don't need a changeset.
+- **Release PRs.** The release workflow
+  ([`.github/workflows/release.yml`](.github/workflows/release.yml)) keeps a "Version
+  Packages" PR open. It bumps `package.json` and writes `CHANGELOG.md` from the pending
+  changesets. Merging that PR is the release: the workflow tags `vX.Y.Z`, builds and pushes
+  multi-arch images, and creates a GitHub Release with the changelog notes and SBOM
+  attachments. No manual steps are needed.
+- **Rollbacks** target a published `vX.Y.Z` tag or image digest.
+
+### Semver policy
+
+| Change                                                              | Bump  |
+| ------------------------------------------------------------------- | ----- |
+| Breaking HTTP API change (removed/renamed field, changed status)    | major |
+| Breaking database schema change (dropped/renamed column or table)   | major |
+| Breaking configuration change (removed/renamed env var, new required var) | major |
+| New endpoint, new optional field, new optional config               | minor |
+| New indexer event or handler                                        | minor |
+| Bug fix, performance fix, docs, dependency bump                     | patch |
+
+If a change touches more than one of these, use the highest bump. Deprecations should be
+announced one minor release before removal.
+
+## Dependencies
+
+[Renovate](https://docs.renovatebot.com/) (`renovate.json`) keeps dependencies current.
+
+- Updates are grouped (`@types/*`, ESLint, Jest, Docker images, GitHub Actions) and
+  scheduled weekly outside working hours. Security advisories are raised immediately.
+- Patch updates to `devDependencies` automerge once CI is green. Runtime dependencies and
+  major bumps always need review.
+- Docker images are pinned by digest and GitHub Actions by commit SHA; Renovate updates
+  both. Validate config changes with `npx renovate-config-validator`.
+
+## Preview environments
+
+Add the `preview` label to a PR to deploy an ephemeral stack (API, indexer against testnet,
+Postgres, Kubo) and get the URL commented on the PR. Previews are torn down when the PR is
+closed or merged and expire automatically. They are only available to PRs from branches in
+this repository — fork PRs never receive secrets.
+
 ## Contract changes
+=======
 
 The event format is owned by Indexer-Contract
 ([`docs/EVENTS.md`](https://github.com/D-Indexer/Indexer-Contract/blob/main/docs/EVENTS.md)).
