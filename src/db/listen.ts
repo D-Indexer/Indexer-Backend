@@ -90,8 +90,10 @@ export function subscribeIndexed(
     options.connectionString ??
     (process.env.DATABASE_DIRECT_URL || undefined) ??
     process.env.DATABASE_URL;
-  const baseDelay = options.reconnectBaseDelayMs ?? 1000;
-  const maxDelay = options.reconnectMaxDelayMs ?? 30000;
+  const baseDelay = options.reconnectBaseDelayMs ?? 500;
+  // Cap backoff so a promoted primary is picked up well within the 60s
+  // failover recovery budget (see docs/database-connections.md).
+  const maxDelay = Math.min(options.reconnectMaxDelayMs ?? 5000, 10000);
   const logger = options.logger ?? console;
 
   let stopped = false;
@@ -99,6 +101,9 @@ export function subscribeIndexed(
   let reconnectTimer: NodeJS.Timeout | null = null;
   let attempt = 0;
   let hasConnectedOnce = false;
+  // Tracks whether the current client has successfully issued LISTEN, so a
+  // connection that drops mid-handshake is still treated as a reconnect.
+  let listening = false;
 
   const clearReconnectTimer = (): void => {
     if (reconnectTimer) {
@@ -141,6 +146,7 @@ export function subscribeIndexed(
     const onClose = (): void => {
       if (closed) return;
       closed = true;
+      listening = false;
       if (client === current) {
         client = null;
       }
@@ -181,6 +187,11 @@ export function subscribeIndexed(
         return;
       }
       await current.query(`LISTEN ${CHANNEL}`);
+      if (stopped) {
+        await teardownClient(current);
+        return;
+      }
+      listening = true;
       attempt = 0;
       const reason: 'connected' | 'reconnected' = hasConnectedOnce
         ? 'reconnected'
@@ -195,6 +206,7 @@ export function subscribeIndexed(
       logger.warn('[listen] failed to establish folder_indexed listener', err);
       if (!closed) {
         closed = true;
+        listening = false;
         if (client === current) {
           client = null;
         }
@@ -213,6 +225,7 @@ export function subscribeIndexed(
       clearReconnectTimer();
       const current = client;
       client = null;
+      listening = false;
       if (current) {
         await teardownClient(current);
       }

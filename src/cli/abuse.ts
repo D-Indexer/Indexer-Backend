@@ -1,23 +1,31 @@
 #!/usr/bin/env node
 /**
- * Abuse controls CLI.
+ * Compatibility shim for the legacy `abuse` CLI.
  *
- * Commands:
- *   top-uploaders [--day YYYY-MM-DD] [--limit N] [--by bytes|files]
- *   block-content <sha256-hash> [--reason TEXT]
- *   block-client <client-hash> [--reason TEXT]
- *   list-blocks [--type content|client]
- *   unblock-content <sha256-hash>
- *   unblock-client <client-hash>
+ * All abuse commands now live in the unified `folderctl` binary under the
+ * `abuse` group. This entrypoint forwards its arguments to `folderctl` and is
+ * kept for one release.
  *
  * Exit codes:
  *   0 success
  *   1 runtime error
  *   2 usage error
+ *   78 configuration error
  */
-import { Pool } from 'pg';
+import { runFolderctl } from './folderctl.js';
 
-const USAGE = `Usage: abuse <command> [options]
+const argv = process.argv.slice(2);
+const forwarded = argv.length === 0 || argv[0] === '-h' || argv[0] === '--help'
+  ? ['abuse', ...argv]
+  : ['abuse', ...argv];
+
+runFolderctl(forwarded).catch((err: unknown) => {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`Error: ${message}\n`);
+  process.exit(1);
+});
+
+export const USAGE = `Usage: folderctl abuse <command> [options]
 
 Commands:
   top-uploaders [--day YYYY-MM-DD] [--limit N] [--by bytes|files]
@@ -49,47 +57,25 @@ Environment:
   DATABASE_URL       Postgres connection string (required).
 `;
 
-interface ParsedArgs {
+export interface ParsedArgs {
   command: string | undefined;
   positional: string[];
   flags: Record<string, string>;
 }
 
-function parseArgs(argv: string[]): ParsedArgs {
-  const positional: string[] = [];
-  const flags: Record<string, string> = {};
-  let command: string | undefined;
+export interface GlobalFlags {
+  json: boolean;
+  dryRun: boolean;
+  yes: boolean;
+  network: string | undefined;
+}
 
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '-h' || arg === '--help') {
-      flags.help = 'true';
-      continue;
-    }
-    if (arg.startsWith('--')) {
-      const eq = arg.indexOf('=');
-      if (eq !== -1) {
-        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
-      } else {
-        const key = arg.slice(2);
-        const next = argv[i + 1];
-        if (next !== undefined && !next.startsWith('--')) {
-          flags[key] = next;
-          i++;
-        } else {
-          flags[key] = 'true';
-        }
-      }
-      continue;
-    }
-    if (command === undefined) {
-      command = arg;
-    } else {
-      positional.push(arg);
-    }
-  }
-
-  return { command, positional, flags };
+export interface CommandContext {
+  pool: Pool;
+  args: ParsedArgs;
+  global: GlobalFlags;
+  write: (line: string) => void;
+  writeJson: (value: unknown) => void;
 }
 
 function usageError(message: string): never {
@@ -113,7 +99,8 @@ function normalizeHash(hash: string): string {
   return hash.toLowerCase();
 }
 
-async function cmdTopUploaders(pool: Pool, args: ParsedArgs): Promise<void> {
+export async function cmdTopUploaders(ctx: CommandContext): Promise<void> {
+  const { pool, args, global, write, writeJson } = ctx;
   const day = args.flags.day ?? todayUtc();
   if (!isValidDay(day)) {
     usageError(`invalid --day value: ${day} (expected YYYY-MM-DD)`);
@@ -141,27 +128,42 @@ async function cmdTopUploaders(pool: Pool, args: ParsedArgs): Promise<void> {
     [day, limit],
   );
 
-  if (rows.length === 0) {
-    process.stdout.write(`No uploads recorded for ${day}.\n`);
+  if (global.json) {
+    writeJson({
+      day,
+      by,
+      limit,
+      uploaders: rows.map((row) => ({
+        clientHash: String(row.client_hash),
+        byteCount: Number(row.byte_count ?? 0),
+        fileCount: Number(row.file_count ?? 0),
+      })),
+    });
     return;
   }
 
-  process.stdout.write(`Top uploaders for ${day} (by ${by}):\n\n`);
-  process.stdout.write(
+  if (rows.length === 0) {
+    write(`No uploads recorded for ${day}.\n`);
+    return;
+  }
+
+  write(`Top uploaders for ${day} (by ${by}):\n\n`);
+  write(
     `${'client_hash'.padEnd(66)} ${'bytes'.padStart(14)} ${'files'.padStart(10)}\n`,
   );
-  process.stdout.write(`${'-'.repeat(66)} ${'-'.repeat(14)} ${'-'.repeat(10)}\n`);
+  write(`${'-'.repeat(66)} ${'-'.repeat(14)} ${'-'.repeat(10)}\n`);
   for (const row of rows) {
     const clientHash = String(row.client_hash);
     const byteCount = String(row.byte_count ?? 0);
     const fileCount = String(row.file_count ?? 0);
-    process.stdout.write(
+    write(
       `${clientHash.padEnd(66)} ${byteCount.padStart(14)} ${fileCount.padStart(10)}\n`,
     );
   }
 }
 
-async function cmdBlockContent(pool: Pool, args: ParsedArgs): Promise<void> {
+export async function cmdBlockContent(ctx: CommandContext): Promise<void> {
+  const { pool, args, global, write, writeJson } = ctx;
   const hash = args.positional[0];
   if (!hash) {
     usageError('block-content requires a SHA-256 hash argument');
@@ -172,6 +174,15 @@ async function cmdBlockContent(pool: Pool, args: ParsedArgs): Promise<void> {
   const normalized = normalizeHash(hash);
   const reason = args.flags.reason ?? null;
 
+  if (global.dryRun) {
+    if (global.json) {
+      writeJson({ dryRun: true, action: 'block-content', contentHash: normalized, reason });
+    } else {
+      write(`[dry-run] Would block content hash ${normalized}.\n`);
+    }
+    return;
+  }
+
   await pool.query(
     `INSERT INTO content_blocklist (content_hash, reason)
      VALUES ($1, $2)
@@ -179,10 +190,15 @@ async function cmdBlockContent(pool: Pool, args: ParsedArgs): Promise<void> {
     [normalized, reason],
   );
 
-  process.stdout.write(`Blocked content hash ${normalized}.\n`);
+  if (global.json) {
+    writeJson({ action: 'block-content', contentHash: normalized, reason });
+  } else {
+    write(`Blocked content hash ${normalized}.\n`);
+  }
 }
 
-async function cmdUnblockContent(pool: Pool, args: ParsedArgs): Promise<void> {
+export async function cmdUnblockContent(ctx: CommandContext): Promise<void> {
+  const { pool, args, global, write, writeJson } = ctx;
   const hash = args.positional[0];
   if (!hash) {
     usageError('unblock-content requires a SHA-256 hash argument');
@@ -192,25 +208,47 @@ async function cmdUnblockContent(pool: Pool, args: ParsedArgs): Promise<void> {
   }
   const normalized = normalizeHash(hash);
 
+  if (global.dryRun) {
+    if (global.json) {
+      writeJson({ dryRun: true, action: 'unblock-content', contentHash: normalized });
+    } else {
+      write(`[dry-run] Would unblock content hash ${normalized}.\n`);
+    }
+    return;
+  }
+
   const result = await pool.query(
     `DELETE FROM content_blocklist WHERE content_hash = $1`,
     [normalized],
   );
 
-  if (result.rowCount === 0) {
-    process.stdout.write(`Content hash ${normalized} was not blocklisted.\n`);
+  const removed = result.rowCount !== 0;
+  if (global.json) {
+    writeJson({ action: 'unblock-content', contentHash: normalized, removed });
+  } else if (!removed) {
+    write(`Content hash ${normalized} was not blocklisted.\n`);
   } else {
-    process.stdout.write(`Unblocked content hash ${normalized}.\n`);
+    write(`Unblocked content hash ${normalized}.\n`);
   }
 }
 
-async function cmdBlockClient(pool: Pool, args: ParsedArgs): Promise<void> {
+export async function cmdBlockClient(ctx: CommandContext): Promise<void> {
+  const { pool, args, global, write, writeJson } = ctx;
   const hash = args.positional[0];
   if (!hash) {
     usageError('block-client requires a client hash argument');
   }
   const normalized = normalizeHash(hash);
   const reason = args.flags.reason ?? null;
+
+  if (global.dryRun) {
+    if (global.json) {
+      writeJson({ dryRun: true, action: 'block-client', clientHash: normalized, reason });
+    } else {
+      write(`[dry-run] Would block client hash ${normalized}.\n`);
+    }
+    return;
+  }
 
   await pool.query(
     `INSERT INTO client_blocklist (client_hash, reason)
@@ -219,29 +257,47 @@ async function cmdBlockClient(pool: Pool, args: ParsedArgs): Promise<void> {
     [normalized, reason],
   );
 
-  process.stdout.write(`Blocked client hash ${normalized}.\n`);
+  if (global.json) {
+    writeJson({ action: 'block-client', clientHash: normalized, reason });
+  } else {
+    write(`Blocked client hash ${normalized}.\n`);
+  }
 }
 
-async function cmdUnblockClient(pool: Pool, args: ParsedArgs): Promise<void> {
+export async function cmdUnblockClient(ctx: CommandContext): Promise<void> {
+  const { pool, args, global, write, writeJson } = ctx;
   const hash = args.positional[0];
   if (!hash) {
     usageError('unblock-client requires a client hash argument');
   }
   const normalized = normalizeHash(hash);
 
+  if (global.dryRun) {
+    if (global.json) {
+      writeJson({ dryRun: true, action: 'unblock-client', clientHash: normalized });
+    } else {
+      write(`[dry-run] Would unblock client hash ${normalized}.\n`);
+    }
+    return;
+  }
+
   const result = await pool.query(
     `DELETE FROM client_blocklist WHERE client_hash = $1`,
     [normalized],
   );
 
-  if (result.rowCount === 0) {
-    process.stdout.write(`Client hash ${normalized} was not blocklisted.\n`);
+  const removed = result.rowCount !== 0;
+  if (global.json) {
+    writeJson({ action: 'unblock-client', clientHash: normalized, removed });
+  } else if (!removed) {
+    write(`Client hash ${normalized} was not blocklisted.\n`);
   } else {
-    process.stdout.write(`Unblocked client hash ${normalized}.\n`);
+    write(`Unblocked client hash ${normalized}.\n`);
   }
 }
 
-async function cmdListBlocks(pool: Pool, args: ParsedArgs): Promise<void> {
+export async function cmdListBlocks(ctx: CommandContext): Promise<void> {
+  const { pool, args, global, write, writeJson } = ctx;
   const type = args.flags.type ?? 'content';
   if (type !== 'content' && type !== 'client') {
     usageError(`invalid --type value: ${type} (expected content or client)`);
@@ -253,14 +309,25 @@ async function cmdListBlocks(pool: Pool, args: ParsedArgs): Promise<void> {
          FROM content_blocklist
         ORDER BY created_at DESC`,
     );
-    if (rows.length === 0) {
-      process.stdout.write('No blocklisted content hashes.\n');
+    if (global.json) {
+      writeJson({
+        type,
+        blocks: rows.map((row) => ({
+          contentHash: String(row.content_hash),
+          reason: row.reason ?? null,
+          createdAt: row.created_at,
+        })),
+      });
       return;
     }
-    process.stdout.write('Blocklisted content hashes:\n\n');
+    if (rows.length === 0) {
+      write('No blocklisted content hashes.\n');
+      return;
+    }
+    write('Blocklisted content hashes:\n\n');
     for (const row of rows) {
       const reason = row.reason ? ` (${row.reason})` : '';
-      process.stdout.write(`${row.content_hash}${reason}\n`);
+      write(`${row.content_hash}${reason}\n`);
     }
     return;
   }
@@ -270,63 +337,33 @@ async function cmdListBlocks(pool: Pool, args: ParsedArgs): Promise<void> {
        FROM client_blocklist
       ORDER BY created_at DESC`,
   );
-  if (rows.length === 0) {
-    process.stdout.write('No blocklisted client hashes.\n');
+  if (global.json) {
+    writeJson({
+      type,
+      blocks: rows.map((row) => ({
+        clientHash: String(row.client_hash),
+        reason: row.reason ?? null,
+        createdAt: row.created_at,
+      })),
+    });
     return;
   }
-  process.stdout.write('Blocklisted client hashes:\n\n');
+  if (rows.length === 0) {
+    write('No blocklisted client hashes.\n');
+    return;
+  }
+  write('Blocklisted client hashes:\n\n');
   for (const row of rows) {
     const reason = row.reason ? ` (${row.reason})` : '';
-    process.stdout.write(`${row.client_hash}${reason}\n`);
+    write(`${row.client_hash}${reason}\n`);
   }
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
-
-  if (args.flags.help === 'true' || args.command === undefined) {
-    process.stdout.write(USAGE);
-    process.exit(args.command === undefined && args.flags.help !== 'true' ? 2 : 0);
-  }
-
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) {
-    process.stderr.write('Error: DATABASE_URL environment variable is required.\n');
-    process.exit(1);
-  }
-
-  const pool = new Pool({ connectionString: databaseUrl });
-
-  try {
-    switch (args.command) {
-      case 'top-uploaders':
-        await cmdTopUploaders(pool, args);
-        break;
-      case 'block-content':
-        await cmdBlockContent(pool, args);
-        break;
-      case 'unblock-content':
-        await cmdUnblockContent(pool, args);
-        break;
-      case 'block-client':
-        await cmdBlockClient(pool, args);
-        break;
-      case 'unblock-client':
-        await cmdUnblockClient(pool, args);
-        break;
-      case 'list-blocks':
-        await cmdListBlocks(pool, args);
-        break;
-      default:
-        usageError(`unknown command: ${args.command}`);
-    }
-  } finally {
-    await pool.end();
-  }
-}
-
-main().catch((err: unknown) => {
-  const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`Error: ${message}\n`);
-  process.exit(1);
-});
+export const abuseCommands = {
+  'top-uploaders': cmdTopUploaders,
+  'block-content': cmdBlockContent,
+  'unblock-content': cmdUnblockContent,
+  'block-client': cmdBlockClient,
+  'unblock-client': cmdUnblockClient,
+  'list-blocks': cmdListBlocks,
+} as const;

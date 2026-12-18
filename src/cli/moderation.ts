@@ -1,11 +1,16 @@
 import { Command } from 'commander';
 import { Pool } from 'pg';
 import { ModerationService, ModerationEntityType, ModerationState } from '../services/moderation.service';
+import { registerModerationCommands } from './registry/moderation';
 
 interface CliOptions {
   actor?: string;
   reason?: string;
   databaseUrl?: string;
+  json?: boolean;
+  dryRun?: boolean;
+  yes?: boolean;
+  network?: string;
 }
 
 function getPool(options: CliOptions): Pool {
@@ -82,101 +87,29 @@ async function runAction(
   }
 }
 
+/**
+ * @deprecated Compatibility shim. Use `folderctl moderation <command>` instead.
+ * The moderation commands are registered in the shared folderctl registry
+ * (see src/cli/registry/moderation.ts) and this builder simply delegates to it
+ * so the legacy `moderation` entrypoint keeps working for one release.
+ */
 export function buildModerationCommand(): Command {
   const program = new Command();
   program
     .name('moderation')
     .description(
       'Moderate folders, portfolios and templates: hide/flag/unhide entries from listings without deleting indexed data.'
-    );
+    )
+    .option('--json', 'Emit machine-readable JSON output')
+    .option('--dry-run', 'Show what would happen without applying changes')
+    .option('--yes', 'Skip confirmation prompts')
+    .option('--network <network>', 'Target network (e.g. mainnet, testnet)');
 
-  const addCommonOptions = (cmd: Command): Command =>
-    cmd
-      .option('--actor <actor>', 'Actor performing the action (required)')
-      .option('--reason <reason>', 'Reason for the action')
-      .option('--database-url <url>', 'Database connection string');
-
-  addCommonOptions(
-    program
-      .command('hide <entityType> <key>')
-      .description('Hide an entry from listings and the directory')
-  ).action(async (entityType: string, key: string, options: CliOptions) => {
-    await runAction('hide', entityType, key, options);
+  registerModerationCommands(program, {
+    runAction,
+    getPool,
+    parseEntityType,
   });
-
-  addCommonOptions(
-    program
-      .command('flag <entityType> <key>')
-      .description('Flag an entry for review (still visible until hidden)')
-  ).action(async (entityType: string, key: string, options: CliOptions) => {
-    await runAction('flag', entityType, key, options);
-  });
-
-  addCommonOptions(
-    program
-      .command('unhide <entityType> <key>')
-      .description('Remove moderation state so the entry is listed again')
-  ).action(async (entityType: string, key: string, options: CliOptions) => {
-    await runAction('unhide', entityType, key, options);
-  });
-
-  addCommonOptions(
-    program
-      .command('list [entityType]')
-      .description('List current moderation entries (optionally filtered by entity type)')
-  ).action(async (entityType: string | undefined, options: CliOptions) => {
-    const pool = getPool(options);
-    const service = new ModerationService(pool);
-    try {
-      const filter = entityType ? parseEntityType(entityType) : undefined;
-      const entries = await service.listModeration(filter);
-      if (entries.length === 0) {
-        // eslint-disable-next-line no-console
-        console.log('No moderation entries.');
-        return;
-      }
-      for (const entry of entries) {
-        // eslint-disable-next-line no-console
-        console.log(
-          `${entry.entityType}\t${entry.entityKey}\t${entry.state}\t${entry.actor}\t${entry.reason ?? ''}\t${entry.updatedAt.toISOString()}`
-        );
-      }
-    } finally {
-      await pool.end();
-    }
-  });
-
-  addCommonOptions(
-    program
-      .command('audit [entityType] [key]')
-      .description('Show the moderation audit trail')
-  ).action(
-    async (
-      entityType: string | undefined,
-      key: string | undefined,
-      options: CliOptions
-    ) => {
-      const pool = getPool(options);
-      const service = new ModerationService(pool);
-      try {
-        const filter = entityType ? parseEntityType(entityType) : undefined;
-        const entries = await service.listAudit(filter, key);
-        if (entries.length === 0) {
-          // eslint-disable-next-line no-console
-          console.log('No audit entries.');
-          return;
-        }
-        for (const entry of entries) {
-          // eslint-disable-next-line no-console
-          console.log(
-            `${entry.createdAt.toISOString()}\t${entry.entityType}\t${entry.entityKey}\t${entry.action}\t${entry.state ?? ''}\t${entry.actor}\t${entry.reason ?? ''}`
-          );
-        }
-      } finally {
-        await pool.end();
-      }
-    }
-  );
 
   return program;
 }
@@ -188,7 +121,11 @@ if (require.main === module) {
     .catch((err: unknown) => {
       // eslint-disable-next-line no-console
       console.error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
+      // Standard folderctl exit codes: 2 usage, 78 config, 1 failure.
+      const message = err instanceof Error ? err.message : String(err);
+      const isUsage = /Invalid entity type|required\. Pass/i.test(message);
+      const isConfig = /Database connection string required/i.test(message);
+      process.exit(isUsage ? 2 : isConfig ? 78 : 1);
     });
 }
 

@@ -8,6 +8,94 @@ import { redactUrl } from './rpc';
 import { createIndexer } from './stellar';
 import { createHealthServer } from './httpHealth';
 
+/** How long to wait between attempts to re-acquire the indexer lock after failover. */
+const LOCK_RETRY_INTERVAL_MS = 1_000;
+/** Overall budget for re-acquiring the lock after a failover (must stay under 60s). */
+const LOCK_RECOVERY_BUDGET_MS = 45_000;
+
+/**
+ * Holds the session-level advisory lock on a dedicated direct connection and
+ * transparently re-acquires it after a failover (primary promotion).
+ *
+ * On promotion the old primary is demoted and the connection is terminated, so
+ * the session lock disappears. We detect the loss, reconnect on the direct URL
+ * and retry until the lock is held again (or the recovery budget expires).
+ */
+class IndexerLock {
+  private client: Client | null = null;
+  private held = false;
+  private stopped = false;
+  private recovering: Promise<void> | null = null;
+
+  constructor(private readonly connectionString: string) {}
+
+  async acquire(): Promise<void> {
+    const client = new Client({ connectionString: this.connectionString });
+    client.on('error', (err) => {
+      logger.warn('Indexer lock connection error', { error: err.message });
+      this.handleConnectionLoss(client);
+    });
+    client.on('end', () => {
+      this.handleConnectionLoss(client);
+    });
+    await client.connect();
+    if (!(await tryLockIndexer(client))) {
+      await client.end().catch(() => undefined);
+      throw new Error('Another indexer process holds the indexer lock');
+    }
+    this.client = client;
+    this.held = true;
+  }
+
+  private handleConnectionLoss(client: Client): void {
+    if (this.stopped || this.client !== client) return;
+    this.client = null;
+    this.held = false;
+    logger.warn('Lost indexer lock connection; re-acquiring after failover');
+    if (!this.recovering) {
+      this.recovering = this.recover().finally(() => {
+        this.recovering = null;
+      });
+    }
+  }
+
+  private async recover(): Promise<void> {
+    const deadline = Date.now() + LOCK_RECOVERY_BUDGET_MS;
+    while (!this.stopped && Date.now() < deadline) {
+      try {
+        await this.acquire();
+        logger.info('Re-acquired indexer lock after failover');
+        return;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes('Another indexer process holds the indexer lock')) {
+          logger.warn('Indexer lock held by another process; retrying', { message });
+        } else {
+          logger.warn('Failed to re-acquire indexer lock; retrying', { message });
+        }
+        await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_INTERVAL_MS));
+      }
+    }
+    if (!this.stopped) {
+      logger.error('Could not re-acquire indexer lock within recovery budget');
+    }
+  }
+
+  async waitUntilHeld(): Promise<void> {
+    if (this.held) return;
+    if (this.recovering) await this.recovering;
+  }
+
+  async close(): Promise<void> {
+    this.stopped = true;
+    const client = this.client;
+    this.client = null;
+    this.held = false;
+    if (client) await client.end().catch(() => undefined);
+  }
+}
+=======
+
 /** Indexer process entrypoint: `npm run start:indexer` (or `dev:indexer`). */
 async function main(): Promise<void> {
   const container = createContainer();
@@ -39,12 +127,9 @@ async function main(): Promise<void> {
   // lock, so it needs a dedicated direct connection: through PgBouncer in
   // transaction mode the lock would land on a shared server connection and
   // either leak to other clients or vanish. See docs/database-connections.md.
-  const lockClient = new Client({ connectionString: getDirectDatabaseUrl(env) });
-  await lockClient.connect();
-  if (!(await tryLockIndexer(lockClient))) {
-    await lockClient.end();
-    throw new Error('Another indexer process holds the indexer lock');
-  }
+  // The lock is re-acquired automatically after a failover (primary promotion).
+  const indexerLock = new IndexerLock(getDirectDatabaseUrl(env));
+  await indexerLock.acquire();
 
   const shutdown = async (signal: string) => {
     logger.info('Shutdown requested', { signal });
@@ -53,7 +138,7 @@ async function main(): Promise<void> {
     await health.stop();
     await indexer.stop();
     await db.end();
-    await lockClient.end().catch(() => undefined);
+    await indexerLock.close();
     process.exit(0);
   };
 

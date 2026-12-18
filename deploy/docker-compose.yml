@@ -218,9 +218,144 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # ---------------------------------------------------------------------------
+  # High-availability profile (issue #418). Mirrors the production topology:
+  #   * two Patroni-managed Postgres nodes (pg-primary / pg-replica) with an
+  #     etcd-backed DCS for leader election and automatic failover;
+  #   * PgBouncer (ha-pgbouncer) in transaction mode for pooled app traffic;
+  #   * a direct-connection service (ha-direct) that exposes the current
+  #     primary on a stable address for session-level advisory locks and
+  #     LISTEN/NOTIFY, which cannot survive transaction pooling.
+  # Start with `docker compose --profile ha up -d`. The nightly failover test
+  # (scripts/ha/failover-test.sh) promotes the replica mid-indexing and asserts
+  # lock re-acquisition, LISTEN reconnection, no lost/duplicated events and API
+  # recovery in under 60s. See docs/database-connections.md.
+  # ---------------------------------------------------------------------------
+  ha-etcd:
+    image: quay.io/coreos/etcd:v3.5.15
+    profiles: ['ha']
+    command:
+      - etcd
+      - --name=ha-etcd
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://ha-etcd:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://ha-etcd:2380
+      - --initial-cluster=ha-etcd=http://ha-etcd:2380
+    volumes:
+      - ha-etcd-data:/etcd-data
+    healthcheck:
+      test: ['CMD', 'etcdctl', '--endpoints=http://127.0.0.1:2379', 'endpoint', 'health']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  ha-postgres-base: &ha-postgres-base
+    image: ghcr.io/zalando/spilo-16:3.3-p1
+    profiles: ['ha']
+    environment:
+      PGPASSWORD_SUPERUSER: ${HA_POSTGRES_PASSWORD:-folder}
+      PGPASSWORD_ADMIN: ${HA_POSTGRES_PASSWORD:-folder}
+      PGPASSWORD_STANDBY: ${HA_POSTGRES_PASSWORD:-folder}
+      SCOPE: folder-ha
+      ETCD3_HOSTS: ha-etcd:2379
+      PGPORT: 5432
+      # Patroni REST API used by the failover test to promote the replica.
+      PATRONI_RESTAPI_LISTEN: 0.0.0.0:8008
+      PATRONI_RESTAPI_CONNECT_ADDRESS: 0.0.0.0:8008
+      PATRONI_POSTGRESQL_LISTEN: 0.0.0.0:5432
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: 0.0.0.0:5432
+      PATRONI_POSTGRESQL_PGPASS: /run/postgresql/.pgpass
+      # Bootstrap the schema/roles on the initial leader only.
+      PATRONI_BOOTSTRAP_METHOD: initdb
+    depends_on:
+      ha-etcd:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ha-pg-primary:
+    <<: *ha-postgres-base
+    environment:
+      <<: *ha-postgres-base.environment
+      PATRONI_NAME: ha-pg-primary
+      PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/pgdata/pgroot/data
+    volumes:
+      - ha-pg-primary-data:/home/postgres/pgdata
+      - ../database/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ../database/roles.sql:/docker-entrypoint-initdb.d/002-roles.sql:ro
+    ports:
+      - '127.0.0.1:5432:5432'
+      - '127.0.0.1:8008:8008'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -p 5432 -U postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  ha-pg-replica:
+    <<: *ha-postgres-base
+    environment:
+      <<: *ha-postgres-base.environment
+      PATRONI_NAME: ha-pg-replica
+      PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/pgdata/pgroot/data
+    volumes:
+      - ha-pg-replica-data:/home/postgres/pgdata
+    ports:
+      - '127.0.0.1:5433:5432'
+      - '127.0.0.1:8009:8008'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -p 5432 -U postgres']
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # PgBouncer in transaction mode in front of the HA cluster. App traffic uses
+  # this endpoint; session-scoped features (advisory locks, LISTEN) must not.
+  ha-pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p3
+    profiles: ['ha']
+    environment:
+      DB_HOST: ha-direct
+      DB_PORT: 5432
+      DB_USER: folder
+      DB_PASSWORD: ${HA_POSTGRES_PASSWORD:-folder}
+      DB_NAME: folder
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      DEFAULT_POOL_SIZE: 5
+      MAX_CLIENT_CONN: 200
+    ports:
+      - '127.0.0.1:6432:5432'
+    depends_on:
+      ha-direct:
+        condition: service_started
+    restart: unless-stopped
+
+  # Stable direct-connection endpoint that always resolves to the current
+  # Patroni leader. The indexer's advisory-lock and LISTEN connections use this
+  # (DATABASE_DIRECT_URL) so they bypass transaction pooling and follow failover.
+  ha-direct:
+    image: haproxy:2.9-alpine
+    profiles: ['ha']
+    volumes:
+      - ./ha/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - '127.0.0.1:5434:5432'
+    depends_on:
+      ha-pg-primary:
+        condition: service_healthy
+      ha-pg-replica:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   postgres-data:
   ipfs-data:
+  ha-etcd-data:
+  ha-pg-primary-data:
+  ha-pg-replica-data:
 
 # Smoke check that the indexer container reaches the healthy state:
 #   docker compose up -d --build

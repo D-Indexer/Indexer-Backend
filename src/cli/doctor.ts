@@ -655,9 +655,14 @@ export function renderTable(results: CheckResult[]): string {
 }
 
 /* -------------------------------------------------------------------------- */
-/* CLI entry                                                                  */
+/* CLI entry (compatibility shim)                                             */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Thin shim kept for one release. The canonical entrypoint is now
+ * `folderctl doctor` (see src/cli/folderctl.ts). This wrapper preserves the
+ * legacy `--json` flag and exit codes (0 ok, 1 failure, 2 internal error).
+ */
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const json = argv.includes('--json');
   try {
@@ -676,6 +681,9 @@ const isDirectRun =
   /doctor\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
 
 if (isDirectRun) {
+  process.stderr.write(
+    'warning: `doctor` is deprecated; use `folderctl doctor` instead.\n',
+  );
   main().then((code) => {
     process.exitCode = code;
   });

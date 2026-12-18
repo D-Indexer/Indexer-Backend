@@ -410,9 +410,78 @@ Fix the credentials or create the database, then restart.
   ```
 - Backups: the read model can always be rebuilt from the ledger while events are in the RPC
   window. Beyond it, `contract_events` is the only copy, so back it up like any other
-  database.
+  database. See [Backups and restore](#backups-and-restore) and
+  [Restore drills](#restore-drills) below.
 - Connect locally to the compose database:
   `docker compose exec postgres psql -U folder folder`.
+
+### Backups and restore
+
+Back up the whole database (pgBackRest if configured, otherwise `pg_dump`):
+
+```bash
+# pg_dump (compose or any Postgres host)
+pg_dump --format=custom --file=folder-$(date +%Y%m%dT%H%M%S).dump "$DATABASE_URL"
+
+# restore into a scratch database
+createdb -h <host> -U <user> folder_restore
+pg_restore --no-owner --dbname="postgres://<user>:<pass>@<host>/folder_restore" folder-<timestamp>.dump
+```
+
+With pgBackRest, restore the latest backup into a scratch cluster/database
+(`pgbackrest --stanza=folder --pg1-path=/var/lib/postgresql/restore restore`) and point
+`DATABASE_URL` at it. Never restore over the live database; restore into a scratch database
+and verify first.
+
+#### `contract_events` retention
+
+`contract_events` is the only durable copy of raw events older than the RPC retention
+window (testnet: about 7 days / ~120,960 ledgers; self-hosted or history RPCs may keep
+more). Events inside the window can be re-indexed with `reset-cursor`; events outside it
+cannot be recovered from the RPC. Treat `contract_events` as irreplaceable data:
+
+- Keep backups at least as long as the RPC retention window plus your recovery margin
+  (recommended: 30 days of daily backups, or continuous WAL archiving with pgBackRest).
+- Do not drop or `DETACH` old `contract_events` partitions until a verified backup covers
+  them.
+- The read model tables (`folders`, `templates`, `portfolios`, `admins`, `admin_changes`)
+  can be rebuilt from `contract_events` and the RPC, but a full restore is faster.
+
+### Restore drills
+
+A backup that has never been restored is not known to work. `deploy/restore-drill/` runs a
+weekly scheduled drill (CI workflow and a Kubernetes `CronJob` manifest) that:
+
+1. Restores the latest backup into a scratch database (`folder_restore`).
+2. Runs schema validation (`npm run db:migrate` against the scratch database, which is
+   idempotent, plus a check that the expected tables and `schema_migrations` version exist).
+3. Compares row counts for the read-model tables and the `contract_events` ledger digest
+   (count and max ledger, plus a checksum over `(ledger, id)`) against production **at the
+   backup's ledger** (`indexer_state.last_ledger` recorded in the backup). Production rows
+   at or before that ledger are compared, so ongoing indexing does not cause false alarms.
+4. Records the measured **RTO** (wall-clock time from restore start to a verified scratch
+   database) and **data age** (now minus the backup's `indexer_state.last_success_at`),
+   and reports them in the job summary / metrics.
+5. Fails the job (non-zero exit, visible in CI and alerts) when the restore fails, the
+   schema is invalid, or the counts/digest differ beyond tolerance.
+
+Run it locally against the compose stack:
+
+```bash
+docker compose up -d postgres
+deploy/restore-drill/run.sh --source "$DATABASE_URL" --scratch "postgres://folder:folder@localhost:5432/folder_restore"
+```
+
+Alert on:
+
+- the weekly drill job failing (corrupted or missing backup, schema mismatch, digest
+  mismatch),
+- data age above your RPO (e.g. > 24 h for daily backups),
+- RTO above your target.
+
+To test that the drill catches corruption, corrupt a copy of a backup (truncate the dump or
+flip bytes in the archive) and run the drill against it; it must exit non-zero.
+=======
 
 ### Partitioning `contract_events`
 
