@@ -5,6 +5,11 @@ import { createFolderService, type FolderService } from './services/folder.servi
 import { createPortfolioService, type PortfolioService } from './services/portfolio.service';
 import { createTemplateService, type TemplateService } from './services/template.service';
 import { createIpfsService, type IpfsService } from './services/ipfs';
+import {
+  createProjectionRegistry,
+  createDefaultProjections,
+  type ProjectionRegistry,
+} from './indexer/projections';
 
 /**
  * The composition root.
@@ -24,6 +29,7 @@ export interface Container {
   portfolioService: PortfolioService;
   templateService: TemplateService;
   ipfsService: IpfsService;
+  projections: ProjectionRegistry;
 }
 
 /**
@@ -37,6 +43,7 @@ export interface AppDeps {
   portfolioService: PortfolioService;
   templateService: TemplateService;
   ipfsService: IpfsService;
+  projections: ProjectionRegistry;
 }
 
 /**
@@ -67,6 +74,10 @@ export function createContainer(source: NodeJS.ProcessEnv = process.env): Contai
   const templateService = createTemplateService({ db: pool });
   const ipfsService = createIpfsService({ url: env.IPFS_URL });
 
+  // The single place where a new projection is registered. Both the indexer
+  // and the CLI (`folderctl projections rebuild <name>`) receive this registry.
+  const projections = createProjectionRegistry(createDefaultProjections());
+
   return {
     env,
     pool,
@@ -75,6 +86,7 @@ export function createContainer(source: NodeJS.ProcessEnv = process.env): Contai
     portfolioService,
     templateService,
     ipfsService,
+    projections,
   };
 }
 
@@ -100,5 +112,6 @@ export function toAppDeps(container: Container): AppDeps {
     portfolioService: container.portfolioService,
     templateService: container.templateService,
     ipfsService: container.ipfsService,
+    projections: container.projections,
   };
 }

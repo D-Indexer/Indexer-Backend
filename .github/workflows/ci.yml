@@ -51,32 +51,20 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Check generated config docs
-        run: |
-          npm run docs:config
-          git diff --exit-code -- docs/configuration.md .env.example
-
-      - name: Test
+      - name: Check
         env:
+          # Service containers are already running in this job; tell scripts/check.sh
+          # not to start its own via docker compose.
+          CHECK_SKIP_SERVICES: "1"
           # Enables the Postgres-backed indexer tests (idempotency, atomic cursor).
           TEST_DATABASE_URL: postgresql://folder:folder@localhost:5432/folder_test
           # Enables the IPFS integration tests that hit the real Kubo node above.
           IPFS_INTEGRATION: "1"
           IPFS_API_URL: http://localhost:5001
-        run: npm test
-
-      - name: Fuzz (short budget)
-        env:
           # Reduced case count so PR builds stay fast; the nightly workflow runs the
           # longer budget. The fuzz test asserts >= 10,000 cases by default.
           FUZZ_CASES: '10000'
-        run: npm run test:fuzz
+        run: npm run check
 
       - name: Build
         run: npm run build

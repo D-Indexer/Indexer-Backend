@@ -31,6 +31,32 @@ load instead of type-checking them, so startup is fast. Type checking is a separ
 (`npm run typecheck`). Or run everything in containers with `docker compose up --build`
 (see the README).
 
+### Seeded local dataset
+
+To get realistic volume without waiting on testnet (or when testnet RPC is down), generate a
+synthetic event history and apply it through the real handlers:
+
+```bash
+npm run cli -- dev seed --folders 50000 --seed 42
+```
+
+The seed is deterministic for a given `--seed`, marks the database
+(`indexer_state.dataset = synthetic`) and refuses to run against non-local DSNs. Seeding
+50k folders takes under two minutes. To run it automatically, use the `seeded` compose
+profile:
+
+```bash
+docker compose --profile seeded up --build
+```
+
+### Rebuilding projections
+
+Derived tables can be rebuilt from the event log without re-indexing:
+
+```bash
+npm run cli -- projections rebuild <name>
+```
+
 ### Dev container
 
 Prefer not to install anything locally? Open the repo in GitHub Codespaces or in VS Code
@@ -60,7 +86,24 @@ npm run lint        # ESLint + Prettier check; `npm run format` fixes
 npm test
 ```
 
-`npm run check` runs all three.
+`npm run check` runs the full CI pipeline locally: typecheck, lint, unit tests, the
+Postgres and IPFS suites, config docs drift, fuzz, route/docs parity and the Docker build.
+It starts the required service containers itself
+(`docker compose --profile test up -d --wait`) and sets `TEST_DATABASE_URL` and the IPFS
+variables automatically, so no manual setup is needed. CI calls the same `npm run` scripts,
+so a clean `npm run check` locally means a green CI on the same commit.
+
+### Pre-push hook (opt-in)
+
+To catch the most common failures before pushing, enable the
+[`lefthook`](https://lefthook.dev/) pre-push hook, which runs the fast subset (typecheck,
+lint, unit tests):
+
+```bash
+npx lefthook install
+```
+
+The hook is opt-in; skip it with `LEFTHOOK=0 git push` if needed.
 
 `npm run build` bundles the API, indexer and CLI with esbuild into `dist/` (single files
 with source maps, native modules externalised). Production runs those bundles; stack

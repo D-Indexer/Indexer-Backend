@@ -1,5 +1,6 @@
 import { Pool } from 'pg';
 import { FeatureFlagService, FeatureFlagKey } from '../featureFlags';
+import { toCliExitCode, cliErrorMessage } from './exitCodes';
 
 interface CliOptions {
   by?: string;
@@ -117,8 +118,8 @@ export async function run(argv: string[], pool: Pool): Promise<number> {
     }
   } catch (err) {
     // eslint-disable-next-line no-console
-    console.error(`Error: ${(err as Error).message}`);
-    return 1;
+    console.error(`Error: ${cliErrorMessage(err)}`);
+    return toCliExitCode(err);
   }
 }
 

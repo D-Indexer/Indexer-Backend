@@ -2,6 +2,10 @@ import { NextFunction, Request, RequestHandler, Response } from 'express';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { Pool, PoolClient, Client } from 'pg';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
 
 export function mockResponse(): Response {
   const res = {} as Response;
@@ -234,4 +238,44 @@ export async function explainJson(
 ): Promise<unknown> {
   const { rows } = await client.query(`EXPLAIN (FORMAT JSON) ${sql}`, params);
   return rows[0]['QUERY PLAN'];
+}
+
+// ---------------------------------------------------------------------------
+// CLI helpers
+// ---------------------------------------------------------------------------
+
+export interface CliResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+
+/**
+ * Runs the local CLI (`folderctl`) as a child process with the given args.
+ * Never throws on non-zero exit codes; the caller inspects `exitCode`.
+ */
+export async function runCli(
+  args: string[],
+  env: Record<string, string | undefined> = {}
+): Promise<CliResult> {
+  const cliPath = join(__dirname, '..', 'cli', 'index.ts');
+  const tsNodeBin = join(__dirname, '..', '..', 'node_modules', '.bin', 'ts-node');
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      tsNodeBin,
+      ['--transpile-only', cliPath, ...args],
+      {
+        env: { ...process.env, ...env },
+        maxBuffer: 32 * 1024 * 1024,
+      }
+    );
+    return { stdout, stderr, exitCode: 0 };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; code?: number };
+    return {
+      stdout: e.stdout ?? '',
+      stderr: e.stderr ?? '',
+      exitCode: typeof e.code === 'number' ? e.code : 1,
+    };
+  }
 }

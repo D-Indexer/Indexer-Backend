@@ -7,6 +7,12 @@ import { serverTiming } from '../middleware/serverTiming';
 import { HttpError } from '../http/errors';
 import { mockResponse } from './testUtils';
 import { getContext, runWithContext } from '../utils/context';
+import {
+  DomainError,
+  domainErrorToHttp,
+  domainErrorToCliExitCode,
+  type DomainErrorType,
+} from '../http/domainErrors';
 
 describe('middleware', () => {
   it('propagates incoming request ids', () => {
@@ -149,6 +155,73 @@ describe('middleware', () => {
     expect(res.status).toHaveBeenCalledWith(400);
     expect(res.json).toHaveBeenCalledWith({ error: 'Bad input', requestId: 'req-123' });
     logSpy.mockRestore();
+  });
+
+  it('never leaks internal messages in 500 responses', () => {
+    const res = mockResponse();
+    const logSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    errorHandler(
+      new Error('secret internal database credentials leaked'),
+      { id: 'req-123', method: 'GET', originalUrl: '/' } as any,
+      res,
+      jest.fn()
+    );
+
+    expect(res.status).toHaveBeenCalledWith(500);
+    const body = (res.json as jest.Mock).mock.calls[0][0];
+    expect(JSON.stringify(body)).not.toContain('secret internal database credentials leaked');
+    expect(body.error).toBe('Internal server error');
+    logSpy.mockRestore();
+  });
+
+  it('maps domain errors to HTTP problem responses without leaking internals', () => {
+    const res = mockResponse();
+    const logSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    errorHandler(
+      new DomainError('NotFound', 'internal detail that must not leak'),
+      { id: 'req-123', method: 'GET', originalUrl: '/' } as any,
+      res,
+      jest.fn()
+    );
+
+    expect(res.status).toHaveBeenCalledWith(404);
+    const body = (res.json as jest.Mock).mock.calls[0][0];
+    expect(JSON.stringify(body)).not.toContain('internal detail that must not leak');
+    logSpy.mockRestore();
+  });
+});
+
+describe('domain error mapping', () => {
+  const cases: Array<[DomainErrorType, number, string, number]> = [
+    ['NotFound', 404, 'not-found', 4],
+    ['Conflict', 409, 'conflict', 5],
+    ['Invalid', 400, 'invalid', 2],
+    ['Unavailable', 503, 'unavailable', 3],
+    ['Forbidden', 403, 'forbidden', 4],
+    ['Unauthorized', 401, 'unauthorized', 4],
+    ['RateLimited', 429, 'rate-limited', 3],
+    ['Internal', 500, 'internal', 1],
+  ];
+
+  it.each(cases)(
+    'maps %s to HTTP %i (%s) and CLI exit code %i',
+    (type, status, problemType, exitCode) => {
+      const error = new DomainError(type, 'internal detail');
+      const http = domainErrorToHttp(error);
+      expect(http.status).toBe(status);
+      expect(http.problemType).toBe(problemType);
+      expect(domainErrorToCliExitCode(error)).toBe(exitCode);
+    }
+  );
+
+  it('exposes a stable code for every domain error variant', () => {
+    for (const [type] of cases) {
+      const error = new DomainError(type, 'detail');
+      expect(typeof error.code).toBe('string');
+      expect(error.code.length).toBeGreaterThan(0);
+    }
   });
 });
 

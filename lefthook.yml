@@ -1,0 +1,23 @@
+# lefthook.yml
+#
+# Opt-in git hooks for this repository.
+#
+# Hooks are NOT installed automatically. To enable them locally, run:
+#
+#   npx lefthook install
+#
+# (or `npm run hooks:install` if that script is available).
+#
+# To skip the hook for a single push, use:
+#
+#   LEFTHOOK=0 git push
+#
+# See CONTRIBUTING.md for details.
+
+pre-push:
+  parallel: false
+  commands:
+    check-fast:
+      # Fast subset of `npm run check`: typecheck, lint, and unit tests.
+      # Keeps pushes quick while catching the most common CI failures.
+      run: npm run check:fast
