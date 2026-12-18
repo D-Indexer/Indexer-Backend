@@ -1,6 +1,6 @@
 {
-  "name": "full-catch-up",
-  "description": "Full catch-up from a start ledger to the tip. Includes a partial page mid-stream and a final empty page with a cursor.",
+  "name": "clock-anomaly-backwards",
+  "description": "Cassette with a backwards ledgerClosedAt timestamp. The indexer must halt with the clock_anomaly status instead of writing rows.",
   "recordedAt": "2024-01-01T00:00:00.000Z",
   "interactions": [
     {
@@ -37,7 +37,7 @@
           {
             "type": "contract",
             "ledger": 1001,
-            "ledgerClosedAt": "2024-01-01T00:00:05Z",
+            "ledgerClosedAt": "2023-12-31T23:59:55Z",
             "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             "id": "0000001001-0000000001",
             "pagingToken": "1001-1",

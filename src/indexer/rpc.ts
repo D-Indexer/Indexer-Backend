@@ -10,6 +10,13 @@ import { Address, xdr } from '@stellar/stellar-sdk';
 import { z } from 'zod';
 import { logger } from '../utils/logger';
 
+/** Minimal structural type for an undici dispatcher (avoids a hard undici dependency). */
+export type DispatcherLike = {
+  dispatch(options: unknown, handler: unknown): boolean;
+  close?(callback?: () => void): void;
+  destroy?(error?: Error | null): void;
+};
+
 /** Event exactly as returned by the RPC `getEvents` method. */
 export type RawEvent = {
   type: string;
@@ -96,6 +103,113 @@ export class LedgerRangeError extends RpcError {
   }
 }
 
+/** Raised when ledger close times go backwards or are implausibly far in the future. */
+export class ClockAnomalyError extends RpcError {
+  constructor(
+    message: string,
+    readonly details: {
+      ledger?: number;
+      ledgerClosedAt?: string;
+      previousLedger?: number;
+      previousLedgerClosedAt?: string;
+      skewMs?: number;
+      maxSkewMs?: number;
+    }
+  ) {
+    super(message, undefined, false);
+    this.name = 'ClockAnomalyError';
+  }
+}
+
+const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)$/;
+
+/**
+ * Parse a `ledgerClosedAt` value strictly as RFC 3339 UTC. Rejects timezone-less
+ * strings (which `Date.parse` would interpret as local time) and non-UTC offsets.
+ */
+export function parseLedgerClosedAt(value: string): number {
+  if (typeof value !== 'string' || !RFC3339_UTC_RE.test(value)) {
+    throw new ClockAnomalyError(`Invalid ledgerClosedAt timestamp: ${String(value)}`, {
+      ledgerClosedAt: typeof value === 'string' ? value : undefined,
+    });
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) {
+    throw new ClockAnomalyError(`Unparseable ledgerClosedAt timestamp: ${value}`, {
+      ledgerClosedAt: value,
+    });
+  }
+  return ms;
+}
+
+export type ClockGuardOptions = {
+  /** Maximum allowed skew of a ledger close time ahead of `now()`. Defaults to 60s. */
+  maxSkewMs?: number;
+  /** Clock used for the skew check; defaults to `Date.now`. */
+  now?: () => number;
+  /** Called whenever an anomaly is detected so operators can record it. */
+  onAnomaly?: (anomaly: ClockAnomalyError) => void;
+};
+
+/**
+ * Tracks the last accepted ledger close time and validates new ones. Close times
+ * must be non-decreasing in ledger order and must not be more than `maxSkewMs`
+ * ahead of `now()`.
+ */
+export class LedgerClockGuard {
+  private lastLedger?: number;
+  private lastClosedAt?: string;
+  private lastMs?: number;
+  private readonly maxSkewMs: number;
+  private readonly now: () => number;
+  private readonly onAnomaly?: (anomaly: ClockAnomalyError) => void;
+
+  constructor(options: ClockGuardOptions = {}) {
+    this.maxSkewMs = options.maxSkewMs ?? 60_000;
+    this.now = options.now ?? Date.now;
+    this.onAnomaly = options.onAnomaly;
+  }
+
+  /** Validate a batch of events (already in ledger order) and advance the watermark. */
+  check(events: RawEvent[]): void {
+    for (const event of events) {
+      const ms = parseLedgerClosedAt(event.ledgerClosedAt);
+      if (this.lastMs !== undefined && ms < this.lastMs) {
+        const anomaly = new ClockAnomalyError(
+          `Ledger close time went backwards at ledger ${event.ledger}: ` +
+            `${event.ledgerClosedAt} < ${this.lastClosedAt}`,
+          {
+            ledger: event.ledger,
+            ledgerClosedAt: event.ledgerClosedAt,
+            previousLedger: this.lastLedger,
+            previousLedgerClosedAt: this.lastClosedAt,
+          }
+        );
+        this.onAnomaly?.(anomaly);
+        throw anomaly;
+      }
+      const skewMs = ms - this.now();
+      if (skewMs > this.maxSkewMs) {
+        const anomaly = new ClockAnomalyError(
+          `Ledger close time for ledger ${event.ledger} is ${skewMs}ms ahead of now ` +
+            `(max ${this.maxSkewMs}ms)`,
+          {
+            ledger: event.ledger,
+            ledgerClosedAt: event.ledgerClosedAt,
+            skewMs,
+            maxSkewMs: this.maxSkewMs,
+          }
+        );
+        this.onAnomaly?.(anomaly);
+        throw anomaly;
+      }
+      this.lastLedger = event.ledger;
+      this.lastClosedAt = event.ledgerClosedAt;
+      this.lastMs = ms;
+    }
+  }
+}
+
 const RANGE_RE = /ledger range:\s*(\d+)\s*-\s*(\d+)/;
 
 /**
@@ -176,6 +290,10 @@ export type RpcClientOptions = {
   sleep?: (ms: number) => Promise<void>;
   /** Extra HTTP headers sent with every request (e.g. paid provider API keys). Never logged. */
   headers?: Record<string, string>;
+  /** Dedicated undici dispatcher (keep-alive pool) used instead of the global dispatcher. */
+  dispatcher?: DispatcherLike;
+  /** Clock guard validating `ledgerClosedAt` values across pages. */
+  clockGuard?: LedgerClockGuard;
 };
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -197,20 +315,23 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
   const baseDelayMs = options.baseDelayMs ?? 500;
   const safeUrl = redactUrl(options.url);
   const headers: Record<string, string> = { 'content-type': 'application/json', ...options.headers };
+  const dispatcher = options.dispatcher;
   let nextId = 1;
 
   async function callOnce<T>(method: string, params?: unknown, signal?: AbortSignal): Promise<T> {
     if (signal?.aborted) throw new RpcAbortError();
     let response: Response;
     try {
-      response = await fetchImpl(options.url, {
+      const init: RequestInit & { dispatcher?: DispatcherLike } = {
         method: 'POST',
         headers,
         body: JSON.stringify({ jsonrpc: '2.0', id: nextId++, method, params }),
         signal: signal
           ? AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)])
           : AbortSignal.timeout(options.timeoutMs),
-      });
+      };
+      if (dispatcher) init.dispatcher = dispatcher;
+      response = await fetchImpl(options.url, init);
     } catch (err) {
       if (signal?.aborted) throw new RpcAbortError();
       const reason = err instanceof Error ? err.name : 'unknown';
@@ -293,12 +414,14 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
           contractIds: params.contractIds ?? (params.contractId ? [params.contractId] : []),
         }],
         pagination,
-      }).then((result) =>
-        assertGetEventsInvariants(
+      }).then((result) => {
+        const parsed = assertGetEventsInvariants(
           parseRpcResult('getEvents', getEventsResultSchema, result),
           params.contractId
-        )
-      );
+        );
+        options.clockGuard?.check(parsed.events);
+        return parsed;
+      });
     },
     getLedgerEntries(keys, signal) {
       return call<GetLedgerEntriesResult>('getLedgerEntries', { keys }, signal);
@@ -329,6 +452,10 @@ export type FailoverOptions = {
   /** Extra HTTP headers sent with every request to every endpoint. Never logged. */
   headers?: Record<string, string>;
   createClient?: (url: string) => EventSource;
+  /** Dedicated undici dispatcher shared by every endpoint's client. */
+  dispatcher?: DispatcherLike;
+  /** Clock guard validating `ledgerClosedAt` values across pages. */
+  clockGuard?: LedgerClockGuard;
 };
 
 type EndpointState = {
@@ -354,7 +481,14 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
   const now = options.now ?? Date.now;
   const createClient =
     options.createClient ??
-    ((url: string) => createRpcClient({ url, timeoutMs: options.timeoutMs, headers: options.headers }));
+    ((url: string) =>
+      createRpcClient({
+        url,
+        timeoutMs: options.timeoutMs,
+        headers: options.headers,
+        dispatcher: options.dispatcher,
+        clockGuard: options.clockGuard,
+      }));
   const endpoints: EndpointState[] = options.urls.map((url) => ({
     url,
     client: createClient(url),
@@ -413,6 +547,17 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
           succeeded(endpoint);
           throw err;
         }
+        // A clock anomaly is a data problem, not an endpoint failure: retry the
+        // next endpoint, but do not penalise this one's health.
+        if (err instanceof ClockAnomalyError) {
+          logger.warn('RPC endpoint returned an anomalous ledger close time', {
+            method,
+            endpoint: redactUrl(endpoint.url),
+            error: err.message,
+            ...err.details,
+          });
+          continue;
+        }
         failed(endpoint);
         logger.warn('RPC endpoint request failed', {
           method,
@@ -428,8 +573,19 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
     get activeEndpoint() {
       return redactUrl(endpoints[active].url);
     },
-    getEvents(params) {
-      return attempt('getEvents', (client) => client.getEvents(params));
+    async getEvents(params) {
+      try {
+        return await attempt('getEvents', (client) => client.getEvents(params));
+      } catch (err) {
+        if (err instanceof ClockAnomalyError) {
+          logger.error('Halting indexer: clock_anomaly', {
+            status: 'clock_anomaly',
+            error: err.message,
+            ...err.details,
+          });
+        }
+        throw err;
+      }
     },
     async getHealth() {
       const health = await attempt('getHealth', (client) => client.getHealth());

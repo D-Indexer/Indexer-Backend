@@ -62,6 +62,15 @@ jobs:
           npm run docs:config
           git diff --exit-code -- docs/configuration.md .env.example
 
+      - name: Build docs site
+        run: npm run docs:build
+
+      - name: Check docs links
+        run: npm run docs:linkcheck
+
+      - name: Check docs spelling
+        run: npm run docs:spellcheck
+
       - name: Test
         env:
           # Enables the Postgres-backed indexer tests (idempotency, atomic cursor).

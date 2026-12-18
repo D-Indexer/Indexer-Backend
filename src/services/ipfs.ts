@@ -1,3 +1,4 @@
+import type { Dispatcher } from 'undici';
 import { HttpError } from '../http/errors';
 import { getContext, recordTiming } from '../utils/context';
 
@@ -5,6 +6,7 @@ export interface IpfsServiceDeps {
   apiUrl: string;
   gateway: string;
   timeoutMs: number;
+  dispatcher?: Dispatcher;
 }
 
 export interface IpfsService {
@@ -13,7 +15,7 @@ export interface IpfsService {
 }
 
 export function createIpfsService(deps: IpfsServiceDeps): IpfsService {
-  const { apiUrl, gateway, timeoutMs } = deps;
+  const { apiUrl, gateway, timeoutMs, dispatcher } = deps;
 
   /**
    * Add a file to the configured Kubo node and pin it (`pin=true` is explicit so
@@ -33,6 +35,7 @@ export function createIpfsService(deps: IpfsServiceDeps): IpfsService {
         method: 'POST',
         body: formData,
         signal: AbortSignal.timeout(timeoutMs),
+        ...(dispatcher ? { dispatcher } : {}),
       });
     } catch (err) {
       if (err instanceof Error && err.name === 'TimeoutError') {
@@ -64,11 +67,15 @@ export function createIpfsService(deps: IpfsServiceDeps): IpfsService {
  * Probe the Kubo node (`/api/v0/version`) for readiness checks. Resolves when
  * the node answers 2xx, rejects otherwise; never throws an HttpError.
  */
-export async function checkKuboReachable(timeoutMs: number): Promise<void> {
+export async function checkKuboReachable(
+  timeoutMs: number,
+  dispatcher?: Dispatcher,
+): Promise<void> {
   const versionUrl = new URL('/api/v0/version', env.IPFS_API_URL);
   const response = await fetch(versionUrl, {
     method: 'POST',
     signal: AbortSignal.timeout(timeoutMs),
+    ...(dispatcher ? { dispatcher } : {}),
   });
   if (!response.ok) {
     throw new Error(`Kubo version check failed with status ${response.status}`);

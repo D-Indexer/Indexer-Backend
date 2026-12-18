@@ -204,6 +204,44 @@ CREATE TABLE IF NOT EXISTS template_versions (
   PRIMARY KEY (id, version)
 );
 
+-- Precomputed portfolio-card projection: every display field needed to render a
+-- portfolio card or page, keyed by owner, so hot reads are a single-row index
+-- lookup instead of a multi-table join. Maintained inside the page transaction
+-- by the indexer projection (and by the moderation CLI for visibility), and
+-- fully rebuildable from the read model via
+-- `folderctl projections rebuild portfolio_cards`.
+--
+-- `version` is bumped on every projection write and is used for ETags.
+CREATE TABLE IF NOT EXISTS portfolio_cards (
+  owner              TEXT PRIMARY KEY,
+  folder_name        TEXT,
+  template_id        BIGINT,
+  template_metadata_uri TEXT,
+  template_creator   TEXT,
+  ipfs_cid           TEXT,
+  cid_normalized     TEXT,
+  minted_at          TIMESTAMPTZ,
+  updated_at         TIMESTAMPTZ,
+  hidden             BOOLEAN NOT NULL DEFAULT FALSE,
+  hidden_at          TIMESTAMPTZ,
+  version            BIGINT NOT NULL DEFAULT 1,
+  projected_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Listing orderings served straight from the projection.
+CREATE INDEX IF NOT EXISTS idx_portfolio_cards_minted_at
+  ON portfolio_cards (minted_at, owner);
+CREATE INDEX IF NOT EXISTS idx_portfolio_cards_updated_at
+  ON portfolio_cards (updated_at, owner);
+-- Visible-only listing index (moderation filter applied in the index).
+CREATE INDEX IF NOT EXISTS idx_portfolio_cards_visible_minted_at
+  ON portfolio_cards (minted_at, owner) WHERE hidden = FALSE;
+CREATE INDEX IF NOT EXISTS idx_portfolio_cards_visible_updated_at
+  ON portfolio_cards (updated_at, owner) WHERE hidden = FALSE;
+-- Reverse CID lookup from the projection.
+CREATE INDEX IF NOT EXISTS idx_portfolio_cards_cid_normalized
+  ON portfolio_cards (cid_normalized) WHERE cid_normalized IS NOT NULL;
+
 ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS live_until_ledger INTEGER;
 ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS ttl_checked_at TIMESTAMPTZ;
 

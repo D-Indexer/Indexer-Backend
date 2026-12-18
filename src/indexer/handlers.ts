@@ -76,6 +76,53 @@ async function openRange(
 export type ApplyOutcome = 'applied' | 'orphaned';
 
 /**
+ * Recompute the precomputed `portfolio_cards` row for `owner` from the read
+ * model. Every display field is projected here so card and listing reads are a
+ * single-row index lookup. The `version` column is bumped on every change so
+ * ETags change whenever any projected field does; a rebuild from scratch
+ * produces identical rows because the projection is a pure function of the
+ * read model (the version is derived from the portfolio/folder version rows).
+ */
+export async function refreshPortfolioCard(db: Queryable, owner: string): Promise<void> {
+  await db.query(
+    `INSERT INTO portfolio_cards
+       (owner, folder_name, template_id, template_metadata_uri, template_creator,
+        ipfs_cid, ipfs_cid_raw, cid_valid, minted_at, updated_at, version)
+     SELECT
+       p.owner,
+       f.name,
+       p.template_id,
+       t.metadata_uri,
+       t.creator,
+       p.ipfs_cid,
+       p.ipfs_cid_raw,
+       p.cid_valid,
+       p.minted_at,
+       GREATEST(p.updated_at, COALESCE(f.updated_at, p.updated_at)),
+       COALESCE(
+         (SELECT MAX(v.version) FROM portfolio_versions v WHERE v.owner = p.owner),
+         0
+       )
+     FROM portfolios p
+     LEFT JOIN folders f ON f.owner = p.owner
+     LEFT JOIN templates t ON t.id = p.template_id
+     WHERE p.owner = $1
+     ON CONFLICT (owner) DO UPDATE SET
+       folder_name = EXCLUDED.folder_name,
+       template_id = EXCLUDED.template_id,
+       template_metadata_uri = EXCLUDED.template_metadata_uri,
+       template_creator = EXCLUDED.template_creator,
+       ipfs_cid = EXCLUDED.ipfs_cid,
+       ipfs_cid_raw = EXCLUDED.ipfs_cid_raw,
+       cid_valid = EXCLUDED.cid_valid,
+       minted_at = EXCLUDED.minted_at,
+       updated_at = EXCLUDED.updated_at,
+       version = EXCLUDED.version`,
+    [owner]
+  );
+}
+
+/**
  * Surrogate keys (CDN cache tags) for the read model rows an event touches.
  * The indexer purges these after the page commits; the API sends the same
  * keys in `Surrogate-Key` / `Cache-Tag` headers (see docs/api.md).
@@ -157,6 +204,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
       await openRange(db, 'folder_versions', 'owner', event.owner, event.ledger, ['name'], [
         event.folderName,
       ]);
+      await refreshPortfolioCard(db, event.owner);
       return;
 
     case 'tmpl_reg':
@@ -196,6 +244,17 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         ['metadata_uri', 'creator', 'event_id', 'at'],
         [event.metadataUri, event.creator, event.eventId, at]
       );
+      // Template metadata is projected onto every card that references it.
+      await db.query(
+        `SELECT owner FROM portfolio_cards WHERE template_id = $1
+         UNION
+         SELECT owner FROM portfolios WHERE template_id = $1`,
+        [event.templateId]
+      ).then(async (res) => {
+        for (const row of res.rows as { owner: string }[]) {
+          await refreshPortfolioCard(db, row.owner);
+        }
+      });
       return;
 
     case 'tmpl_set': {
@@ -222,6 +281,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         ['template_id'],
         [event.templateId]
       );
+      await refreshPortfolioCard(db, event.owner);
       return;
 
     case 'port_mint': {
@@ -267,6 +327,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
       await openRange(db, 'folder_versions', 'owner', event.owner, event.ledger, ['template_id'], [
         event.templateId,
       ]);
+      await refreshPortfolioCard(db, event.owner);
       return;
     }
 
@@ -301,6 +362,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         ['cid', 'event_id', 'at'],
         [cid, event.eventId, at]
       );
+      await refreshPortfolioCard(db, event.owner);
       return;
 
     default: {

@@ -1,6 +1,7 @@
 import { Address, xdr } from '@stellar/stellar-base';
 import type { RawEvent } from './rpc';
 import { GENERATED_DECODERS } from './generated/events';
+import { parseLedgerClosedAt } from './stellar';
 
 /**
  * Decoders for the Folder contract events documented in Indexer-Contract
@@ -155,7 +156,16 @@ function applyCompat(decoded: DecodedEvent, f: Fields): DecodedEvent {
  * Decode a raw RPC event. Returns null for topics this indexer doesn't handle
  * (stored as `ignored`); throws EventDecodeError for malformed known topics.
  */
-export function decodeEvent(event: Pick<RawEvent, 'topic' | 'value'>): DecodedEvent | null {
+export function decodeEvent(
+  event: Pick<RawEvent, 'topic' | 'value'> & Partial<Pick<RawEvent, 'ledgerClosedAt'>>
+): DecodedEvent | null {
+  // Validate the ledger close time before decoding so a malformed timestamp is
+  // rejected outright rather than silently coerced (e.g. a timezone-less string
+  // parsed as local time). Throws ClockAnomalyError, which callers must not
+  // treat as a per-event decode failure.
+  if (event.ledgerClosedAt !== undefined) {
+    parseLedgerClosedAt(event.ledgerClosedAt);
+  }
   try {
     return decodeKnownEvent(event);
   } catch (err) {
