@@ -38,7 +38,24 @@ export const stellarAddressSchema = z.string().transform((val, ctx) => {
  * - Reserved names: "admin", "contract", "system"
  */
 export const FOLDER_NAME_MAX_LENGTH = 64;
-export const FOLDER_NAME_REGEX = /^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$/;
+/**
+ * Linear-time folder-name check. Replaces the previous
+ * `/^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$/` pattern, whose two overlapping
+ * alternatives could backtrack super-linearly on long adversarial input.
+ */
+export function isValidFolderName(value: string): boolean {
+  if (value.length === 0 || value.length > FOLDER_NAME_MAX_LENGTH) return false;
+  const isEdge = (c: number) => (c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39);
+  const isInner = (c: number) => isEdge(c) || c === 0x2d || c === 0x5f;
+  if (!isEdge(value.charCodeAt(0))) return false;
+  if (!isEdge(value.charCodeAt(value.length - 1))) return false;
+  for (let i = 1; i < value.length - 1; i++) {
+    if (!isInner(value.charCodeAt(i))) return false;
+  }
+  return true;
+}
+/** @deprecated Prefer {@link isValidFolderName}; kept for callers that only need a predicate. */
+export const FOLDER_NAME_REGEX = { test: (v: string) => isValidFolderName(v) } as RegExp;
 export const FOLDER_NAME_RESERVED = new Set(['admin', 'contract', 'system']);
 
 export const MAX_LOOKUP_ADDRESSES = 100;
@@ -73,7 +90,7 @@ export const folderNameSchema = z
   .min(1, 'Folder name is required')
   .max(FOLDER_NAME_MAX_LENGTH, `Folder name must be at most ${FOLDER_NAME_MAX_LENGTH} characters`)
   .transform((v) => v.toLowerCase())
-  .refine((v) => FOLDER_NAME_REGEX.test(v), 'Folder name contains unsupported characters')
+  .refine((v) => isValidFolderName(v), 'Folder name contains unsupported characters')
   .refine((v) => !FOLDER_NAME_RESERVED.has(v), 'Folder name is reserved');
 
 /** Template ids are u32 on-chain. */

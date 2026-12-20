@@ -134,7 +134,7 @@ export async function checkNameAvailability(name: string): Promise<NameAvailabil
       indexedLedger: null,
     };
   }
-  if (!FOLDER_NAME_REGEX.test(normalized)) {
+  if (!isValidFolderName(normalized)) {
     return {
       name,
       normalized,
