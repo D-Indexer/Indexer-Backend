@@ -10,14 +10,28 @@ import { Address, xdr } from '@stellar/stellar-sdk';
 import { z } from 'zod';
 import { logger } from '../utils/logger';
 
-/** Event exactly as returned by the RPC `getEvents` method. */
+/**
+ * Event exactly as returned by the RPC `getEvents` method.
+ *
+ * Pre-CAP-67 (RPC <= 22) responses carry `txHash` and no operation indices.
+ * CAP-67 / Protocol 23 (RPC 23+) responses add `txIndex`, `opIndex` and
+ * `operationIndex` and may omit `txHash`. Both shapes are accepted here; the
+ * indexer keys off the RPC version reported by `getVersionInfo`.
+ */
 export type RawEvent = {
   type: string;
   ledger: number;
   ledgerClosedAt: string;
   contractId: string;
   id: string;
-  txHash: string;
+  /** Present on pre-CAP-67 responses; optional on Protocol 23+ responses. */
+  txHash?: string;
+  /** Index of the transaction within its ledger (Protocol 23+). */
+  txIndex?: number;
+  /** Index of the operation within its transaction (Protocol 23+). */
+  opIndex?: number;
+  /** Alias of `opIndex` used by some RPC builds (Protocol 23+). */
+  operationIndex?: number;
   topic: string[];
   value: string;
 };
@@ -103,6 +117,18 @@ const RANGE_RE = /ledger range:\s*(\d+)\s*-\s*(\d+)/;
  * See docs/architecture.md#soroban-rpc-compatibility.
  */
 export const SUPPORTED_RPC_VERSION_RANGE = { min: '21.0.0', max: '23.99.99' } as const;
+
+/**
+ * First RPC major version whose `getEvents` response uses the CAP-67 /
+ * Protocol 23 event shape (`txIndex`, `opIndex`, `operationIndex`).
+ */
+export const CAP67_RPC_MAJOR_VERSION = 23;
+
+/** True when the RPC version reports the CAP-67 (Protocol 23) event shape. */
+export function usesCap67EventShape(version: string): boolean {
+  const parsed = parseVersion(version);
+  return parsed !== null && parsed[0] >= CAP67_RPC_MAJOR_VERSION;
+}
 
 export type RpcVersionPolicy = 'warn' | 'refuse';
 
