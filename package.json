@@ -21,7 +21,7 @@
     "test": "jest --runInBand",
     "test:integration": "TESTNET_INTEGRATION=1 jest --runInBand src/__tests__/testnet.integration.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint . && prettier --check .",
+    "lint": "eslint . && prettier --check . && depcheck",
     "format": "prettier --write . && eslint --fix .",
     "check": "npm run typecheck && npm run lint && npm test",
     "db:migrate": "node -r ts-node/register src/db/migrate.ts"
@@ -43,6 +43,7 @@
     "@types/multer": "1.4.11",
     "@types/node": "20.14.2",
     "@types/pg": "8.11.6",
+    "depcheck": "1.4.7",
     "eslint": "9.39.5",
     "eslint-config-prettier": "10.1.8",
     "jest": "29.7.0",

@@ -1,0 +1,22 @@
+{
+  "ignores": [
+    "@types/cors",
+    "@types/express",
+    "@types/jest",
+    "@types/multer",
+    "@types/node",
+    "@types/pg",
+    "ts-node",
+    "ts-node-dev",
+    "ts-jest",
+    "typescript",
+    "eslint",
+    "@eslint/js",
+    "typescript-eslint",
+    "eslint-config-prettier",
+    "prettier",
+    "depcheck",
+    "jest"
+  ],
+  "ignore-dirs": ["dist", "node_modules", "coverage"]
+}

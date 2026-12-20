@@ -42,6 +42,10 @@ const envSchema = z
     DB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
     SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
     HEALTHCHECK_DATABASE_TIMEOUT_MS: z.coerce.number().int().positive().default(2000),
+    /** Maximum total pixel count (width × height) for uploaded images. Default: 25 MP. */
+    UPLOAD_MAX_IMAGE_PIXELS: z.coerce.number().int().positive().default(25_000_000),
+    /** Maximum side length (width or height) in pixels for uploaded images. Default: 8192. */
+    UPLOAD_MAX_IMAGE_SIDE: z.coerce.number().int().positive().default(8192),
   })
   .superRefine((env, ctx) => {
     if (env.NODE_ENV === 'production' && !env.CORS_ORIGIN?.trim()) {

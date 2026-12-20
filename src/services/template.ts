@@ -1,5 +1,6 @@
 import pool from '../db/client';
 import { Template } from '../types';
+import type { Pool } from 'pg';
 
 type TemplateRow = {
   id: string; // BIGINT comes back as a string
@@ -19,6 +20,27 @@ function mapTemplate(row: TemplateRow): Template {
 
 const COLUMNS = 'id, metadata_uri, creator, registered_at';
 
+export type TemplateService = {
+  listTemplates(): Promise<Template[]>;
+  getTemplate(id: number): Promise<Template | null>;
+};
+
+export function createTemplateService(deps: { db: Pick<Pool, 'query'> }): TemplateService {
+  return {
+    async listTemplates() {
+      const { rows } = await deps.db.query<TemplateRow>(`SELECT ${COLUMNS} FROM templates ORDER BY id`);
+      return rows.map(mapTemplate);
+    },
+    async getTemplate(id) {
+      const { rows } = await deps.db.query<TemplateRow>(`SELECT ${COLUMNS} FROM templates WHERE id = $1`, [
+        id,
+      ]);
+      return rows[0] ? mapTemplate(rows[0]) : null;
+    },
+  };
+}
+
+/** Module-level singletons backed by the shared pool (preserves existing imports). */
 export async function listTemplates(): Promise<Template[]> {
   const { rows } = await pool.query<TemplateRow>(`SELECT ${COLUMNS} FROM templates ORDER BY id`);
   return rows.map(mapTemplate);
