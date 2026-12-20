@@ -204,6 +204,37 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
   },
 };
 
+export const STELLAR_NETWORKS = ['testnet', 'mainnet', 'futurenet', 'local'] as const;
+export type StellarNetwork = (typeof STELLAR_NETWORKS)[number];
+
+export interface NetworkProfile {
+  passphrase: string;
+  rpcUrl: string;
+  contractId: string;
+  /** Allow-listed contract WASM hashes (hex) for this network. */
+  wasmHashes: string[];
+}
+
+const rawNetworks = networksJson as Record<
+  string,
+  { networkPassphrase: string; defaultRpcUrl: string; contractId: string; wasmHashes?: string[] }
+>;
+
+export const networkProfiles = Object.fromEntries(
+  STELLAR_NETWORKS.map((network) => {
+    const raw = rawNetworks[network];
+    return [
+      network,
+      {
+        passphrase: raw.networkPassphrase,
+        rpcUrl: raw.defaultRpcUrl,
+        contractId: raw.contractId,
+        wasmHashes: raw.wasmHashes ?? [],
+      } satisfies NetworkProfile,
+    ];
+  })
+) as Record<StellarNetwork, NetworkProfile>;
+
 /** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
 export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
 export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
