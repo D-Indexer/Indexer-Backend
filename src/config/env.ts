@@ -1,6 +1,50 @@
+import { readFileSync } from 'node:fs';
 import { StrKey } from '@stellar/stellar-base';
 import { z } from 'zod';
 import networksJson from './networks.json';
+
+const REDACTED = '[REDACTED]';
+
+/** Fields whose values must never be echoed in configuration errors. */
+const SECRET_FIELDS = new Set([
+  'DATABASE_URL',
+  'DATABASE_DIRECT_URL',
+  'DATABASE_READ_URL',
+  'IPFS_API_AUTH',
+  'UPLOAD_IP_HASH_SALT',
+  'STELLAR_RPC_HEADERS',
+  'STELLAR_RPC_HEADERS_FILE',
+  'AUTH_SIGNING_KEY',
+  'AUTH_SIGNING_KEY_FILE',
+]);
+
+function isSecretField(path: (string | number)[]): boolean {
+  const field = String(path[0] ?? '');
+  return SECRET_FIELDS.has(field) || field.endsWith('_FILE');
+}
+
+/**
+ * Resolve `*_FILE` secrets: for every `NAME_FILE` entry in the source, read the
+ * file and expose its trimmed contents as `NAME` (the file wins over an inline
+ * value). Unreadable files are reported as issues without echoing contents.
+ */
+export function resolveSecretFiles(source: NodeJS.ProcessEnv): {
+  env: NodeJS.ProcessEnv;
+  issues: string[];
+} {
+  const env: NodeJS.ProcessEnv = { ...source };
+  const issues: string[] = [];
+  for (const [key, rawPath] of Object.entries(source)) {
+    if (!key.endsWith('_FILE') || rawPath === undefined || rawPath.trim() === '') continue;
+    const target = key.slice(0, -'_FILE'.length);
+    try {
+      env[target] = readFileSync(rawPath.trim(), 'utf8').trim();
+    } catch {
+      issues.push(`${key}: could not be read`);
+    }
+  }
+  return { env, issues };
+}
 
 const optionalPositiveInt = z
   .union([z.literal('').transform((): undefined => undefined), z.coerce.number().int().positive()])
@@ -160,6 +204,37 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
   },
 };
 
+export const STELLAR_NETWORKS = ['testnet', 'mainnet', 'futurenet', 'local'] as const;
+export type StellarNetwork = (typeof STELLAR_NETWORKS)[number];
+
+export interface NetworkProfile {
+  passphrase: string;
+  rpcUrl: string;
+  contractId: string;
+  /** Allow-listed contract WASM hashes (hex) for this network. */
+  wasmHashes: string[];
+}
+
+const rawNetworks = networksJson as Record<
+  string,
+  { networkPassphrase: string; defaultRpcUrl: string; contractId: string; wasmHashes?: string[] }
+>;
+
+export const networkProfiles = Object.fromEntries(
+  STELLAR_NETWORKS.map((network) => {
+    const raw = rawNetworks[network];
+    return [
+      network,
+      {
+        passphrase: raw.networkPassphrase,
+        rpcUrl: raw.defaultRpcUrl,
+        contractId: raw.contractId,
+        wasmHashes: raw.wasmHashes ?? [],
+      } satisfies NetworkProfile,
+    ];
+  })
+) as Record<StellarNetwork, NetworkProfile>;
+
 /** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
 export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
 export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
@@ -274,6 +349,18 @@ export const envSchema = z
     PORTFOLIO_TRANSFERS_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')
+      .transform((value) => value === 'true' || value === '1'),
+    AUTH_SIGNING_KEY: z
+      .union([z.literal('').transform(() => undefined), z.string().min(32)])
+      .optional(),
+    AUTH_SIGNING_KEY_FILE: z
+      .union([z.literal('').transform(() => undefined), z.string().min(1)])
+      .optional(),
+    AUTH_CHALLENGE_TTL_SECONDS: z.coerce.number().int().positive().max(3600).default(300),
+    AUTH_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().max(86400).default(3600),
+    AUTH_ANONYMOUS_UPLOADS: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
       .transform((value) => value === 'true' || value === '1'),
   })
   .superRefine((env, ctx) => {

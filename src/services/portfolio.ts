@@ -71,6 +71,37 @@ function decodeVersionCursor(cursor: string): number {
   }
 }
 
+export type NftAttribute = { trait_type: string; value: string | number | boolean };
+
+export type NftMetadata = {
+  name: string;
+  description: string;
+  image: string;
+  image_ipfs?: string;
+  external_url?: string;
+  attributes: NftAttribute[];
+};
+
+/** Builds Soroban/SEP-compatible NFT metadata from a portfolio row. */
+export function buildNftMetadata(portfolio: Portfolio, folderName?: string | null): NftMetadata {
+  const cid = portfolio.ipfsCid ?? null;
+  const gateway = getEnv().IPFS_GATEWAY_URL.replace(/\/+$/, '');
+  const metadata: NftMetadata = {
+    name: folderName ? `${folderName} #${portfolio.tokenId}` : `Portfolio #${portfolio.tokenId}`,
+    description: folderName
+      ? `Portfolio NFT for ${folderName} owned by ${portfolio.owner}.`
+      : `Portfolio NFT owned by ${portfolio.owner}.`,
+    image: cid ? `${gateway}/${cid}` : '',
+    attributes: [
+      { trait_type: 'template_id', value: portfolio.templateId },
+      { trait_type: 'owner', value: portfolio.owner },
+    ],
+  };
+  if (cid) metadata.image_ipfs = `ipfs://${cid}`;
+  if (folderName) metadata.external_url = `${getEnv().API_PUBLIC_URL.replace(/\/+$/, '')}/folders/${encodeURIComponent(folderName)}`;
+  return metadata;
+}
+
 export async function getPortfolio(owner: string): Promise<Portfolio | null> {
   const { rows } = await pool.query<PortfolioRow>(
     'SELECT token_id, owner, template_id, ipfs_cid, minted_at, updated_at FROM portfolios WHERE owner = $1',
