@@ -266,3 +266,30 @@ DROP TRIGGER IF EXISTS trg_feature_flags_changed ON feature_flags;
 CREATE TRIGGER trg_feature_flags_changed
   AFTER INSERT OR UPDATE OR DELETE ON feature_flags
   FOR EACH ROW EXECUTE FUNCTION notify_feature_flags_changed();
+
+-- LZ4 TOAST compression for the large event payload columns.
+--
+-- `value_xdr`, `topic_xdr` and `data` are the bulk of every row and compress
+-- well (XDR is repetitive, JSONB is text). LZ4 is much cheaper to decompress
+-- than the default pglz, which matters because replay reads these columns
+-- back for every event. The setting is a per-column storage attribute, so it
+-- only affects rows written after it is applied; existing rows keep their
+-- current compression until the table is rewritten (see docs/operations.md,
+-- "LZ4 TOAST compression").
+--
+-- Servers built without LZ4 (Postgres < 14, or a build without
+-- --with-lz4) reject `SET COMPRESSION lz4` with `feature_not_supported`.
+-- The DO block probes for support first and falls back to the default with a
+-- NOTICE instead of failing the migration, so the same schema applies on both
+-- variants.
+DO $$
+BEGIN
+  -- Probe with the first column: on a build without the codec this raises
+  -- `feature_not_supported` (0A000) and the whole block is skipped.
+  EXECUTE 'ALTER TABLE contract_events ALTER COLUMN value_xdr SET COMPRESSION lz4';
+  EXECUTE 'ALTER TABLE contract_events ALTER COLUMN topic_xdr SET COMPRESSION lz4';
+  EXECUTE 'ALTER TABLE contract_events ALTER COLUMN data SET COMPRESSION lz4';
+EXCEPTION WHEN feature_not_supported THEN
+  RAISE NOTICE 'LZ4 TOAST compression unavailable on this server; contract_events payload columns keep the default (pglz) compression';
+END;
+$$;
