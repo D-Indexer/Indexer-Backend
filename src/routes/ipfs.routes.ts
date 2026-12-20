@@ -64,14 +64,20 @@ function sniffContentType(path: string, upstreamType?: string | null): string {
   return 'application/octet-stream';
 }
 
+/**
+ * Strict CSP for user-uploaded content. `sandbox` (with no allow-* tokens)
+ * forces a unique opaque origin, so active content (HTML, SVG, PDF) can never
+ * run with the API origin's privileges (cookies, CORS trust, service workers).
+ */
+export const CONTENT_SECURITY_POLICY =
+  "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox";
+
 function setSecurityHeaders(res: Response, cid: string): void {
   res.setHeader('ETag', `"${cid}"`);
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader(
-    'Content-Security-Policy',
-    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
-  );
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 }
 
 function buildUpstreamUrl(cid: string, subPath: string): string {
@@ -159,6 +165,27 @@ async function streamFromKubo(
       res.destroy();
     }
   }
+}
+
+/**
+ * Host-routing guard: content is only ever served from CONTENT_ORIGIN.
+ * Requests arriving on any other host (e.g. the API host) are redirected to
+ * the content origin, preserving the path and query string.
+ */
+export function contentOriginGuard(contentOrigin: string | undefined) {
+  const target = contentOrigin ? new URL(contentOrigin) : null;
+  return (req: Request, res: Response, next: () => void): void => {
+    if (!target) {
+      next();
+      return;
+    }
+    const host = (req.headers.host ?? '').split(':')[0].toLowerCase();
+    if (host === target.hostname.toLowerCase()) {
+      next();
+      return;
+    }
+    res.redirect(302, `${target.origin}${req.originalUrl}`);
+  };
 }
 
 router.get('/:cid/*', async (req: Request, res: Response) => {
