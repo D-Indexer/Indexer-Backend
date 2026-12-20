@@ -1,9 +1,18 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import type { Pool, PoolClient } from 'pg';
+import {
+  activeSigningSecrets,
+  buildSignatureHeader,
+  decryptSecret,
+  loadWebhookSecretsKey,
+  signPayload,
+} from './webhookSecrets';
+
+export { signPayload, verifySignature, buildSignatureHeader } from './webhookSecrets';
 
 /**
  * Outbox row shape consumed by the webhook sink.
@@ -22,6 +31,10 @@ export interface WebhookSubscription {
   topics: string[];
   owner_filter: string | null;
   secret: string;
+  /** Secondary secret kept during a rotation overlap window. */
+  previous_secret?: string | null;
+  /** ISO timestamp after which `previous_secret` stops being used. */
+  previous_secret_expires_at?: string | Date | null;
   active: boolean;
   consecutive_failures: number;
 }
@@ -56,14 +69,6 @@ export interface WebhookSink {
 
 const DEFAULT_FAILURE_THRESHOLD = 10;
 const DEFAULT_TIMEOUT_MS = 10_000;
-
-/**
- * Compute the signature for a webhook delivery.
- * Algorithm: HMAC-SHA256(secret, `${timestamp}.${body}`) as lowercase hex.
- */
-export function signPayload(secret: string, timestamp: string, body: string): string {
-  return createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
-}
 
 /**
  * Parse an IPv4 address into its four octets, or null if invalid.
