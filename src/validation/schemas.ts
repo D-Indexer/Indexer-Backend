@@ -76,12 +76,34 @@ export const folderNameSchema = z
   .refine((v) => FOLDER_NAME_REGEX.test(v), 'Folder name contains unsupported characters')
   .refine((v) => !FOLDER_NAME_RESERVED.has(v), 'Folder name is reserved');
 
-/** Template ids are u32 on-chain. */
-export const templateIdSchema = z
-  .string()
-  .regex(/^\d+$/, 'Template ID must be a number')
-  .transform(Number)
-  .refine((n) => n <= 0xffffffff, 'Template ID must be at most 4294967295');
+/** Largest value representable by an unsigned 64-bit integer. */
+export const U64_MAX = 18446744073709551615n;
+
+/**
+ * Branded unsigned 64-bit integer, carried as a decimal string so values above
+ * `Number.MAX_SAFE_INTEGER` survive JSON serialisation losslessly.
+ */
+export const u64Schema = z
+  .union([z.string(), z.number().int()])
+  .transform((value, ctx) => {
+    const raw = typeof value === 'number' ? String(value) : value.trim();
+    if (!/^\d+$/.test(raw)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Must be an unsigned 64-bit integer' });
+      return z.NEVER;
+    }
+    const parsed = BigInt(raw);
+    if (parsed > U64_MAX) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Must be at most ${U64_MAX}` });
+      return z.NEVER;
+    }
+    return parsed.toString() as U64;
+  })
+  .brand<'U64'>();
+
+export type U64 = string & { readonly __brand: 'U64' };
+
+/** Template ids are u64 on-chain; accepted as decimal string or number, emitted as a string. */
+export const templateIdSchema = u64Schema;
 
 /** `?minLedger=<n>` / `X-Min-Ledger`: read-your-writes guard, a non-negative ledger sequence. */
 export const minLedgerSchema = z
