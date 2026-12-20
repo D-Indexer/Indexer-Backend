@@ -1,11 +1,13 @@
 import { Command } from 'commander';
 import { Pool } from 'pg';
 import { ModerationService, ModerationEntityType, ModerationState } from '../services/moderation.service';
+import { printDryRun, resolveAuditActor } from './operatorIdentity';
 
 interface CliOptions {
   actor?: string;
   reason?: string;
   databaseUrl?: string;
+  dryRun?: boolean;
 }
 
 function getPool(options: CliOptions): Pool {
@@ -22,12 +24,8 @@ function getPool(options: CliOptions): Pool {
   return new Pool({ connectionString });
 }
 
-function requireActor(options: CliOptions): string {
-  const actor = options.actor || process.env.MODERATION_ACTOR;
-  if (!actor || actor.trim().length === 0) {
-    throw new Error('An actor is required. Pass --actor or set MODERATION_ACTOR.');
-  }
-  return actor.trim();
+function requestedActor(options: CliOptions): string | undefined {
+  return options.actor || process.env.MODERATION_ACTOR;
 }
 
 function requireReason(options: CliOptions): string {
@@ -59,11 +57,22 @@ async function runAction(
   options: CliOptions
 ): Promise<void> {
   const entityType = parseEntityType(entityTypeRaw);
-  const actor = requireActor(options);
   const pool = getPool(options);
   const service = new ModerationService(pool);
 
   try {
+    const actor = await resolveAuditActor(pool, requestedActor(options));
+
+    if (options.dryRun) {
+      const state: ModerationState | null =
+        action === 'unhide' ? null : action === 'hide' ? 'hidden' : 'flagged';
+      printDryRun(`moderation ${action} ${entityType} "${key}"`, [
+        `UPDATE moderation SET state = ${state === null ? 'NULL' : `'${state}'`}, actor = '${actor}' WHERE entity_type = '${entityType}' AND entity_key = '${key}'`,
+        `INSERT INTO moderation_audit (entity_type, entity_key, action, state, actor, reason) VALUES ('${entityType}', '${key}', '${action}', ${state === null ? 'NULL' : `'${state}'`}, '${actor}', ${options.reason?.trim() ? `'${options.reason.trim()}'` : 'NULL'})`,
+      ]);
+      return;
+    }
+
     if (action === 'unhide') {
       await service.clearModeration(entityType, key, actor, options.reason?.trim());
       // eslint-disable-next-line no-console
