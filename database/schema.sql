@@ -266,3 +266,65 @@ DROP TRIGGER IF EXISTS trg_feature_flags_changed ON feature_flags;
 CREATE TRIGGER trg_feature_flags_changed
   AFTER INSERT OR UPDATE OR DELETE ON feature_flags
   FOR EACH ROW EXECUTE FUNCTION notify_feature_flags_changed();
+
+-- Operator action audit log. Every row is chained to its predecessor by
+-- `prev_hash` / `hash`, so editing or deleting a row breaks the chain and is
+-- detected by `doctor audit-verify`.
+CREATE TABLE IF NOT EXISTS operator_actions (
+  id          BIGSERIAL PRIMARY KEY,
+  action      TEXT NOT NULL,
+  target      TEXT,
+  details     JSONB NOT NULL DEFAULT '{}'::jsonb,
+  at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  prev_hash   TEXT,
+  hash        TEXT
+);
+
+ALTER TABLE operator_actions ADD COLUMN IF NOT EXISTS prev_hash TEXT;
+ALTER TABLE operator_actions ADD COLUMN IF NOT EXISTS hash TEXT;
+
+-- Canonical serialisation of a row, used for hashing. Kept in SQL so the
+-- trigger and `doctor audit-verify` compute identical digests.
+CREATE OR REPLACE FUNCTION operator_action_canonical(
+  p_id BIGINT,
+  p_action TEXT,
+  p_target TEXT,
+  p_details JSONB,
+  p_at TIMESTAMPTZ
+) RETURNS TEXT AS $$
+  SELECT concat_ws(
+    '|',
+    p_id::text,
+    p_action,
+    COALESCE(p_target, ''),
+    COALESCE(p_details::text, '{}'),
+    to_char(p_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+  );
+$$ LANGUAGE sql IMMUTABLE;
+
+-- Chain each new row onto the current head. A transaction-scoped advisory
+-- lock serialises concurrent writers so the chain stays linear.
+CREATE OR REPLACE FUNCTION operator_actions_chain() RETURNS TRIGGER AS $$
+DECLARE
+  head_hash TEXT;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('operator_actions_chain'));
+  SELECT hash INTO head_hash FROM operator_actions ORDER BY id DESC LIMIT 1;
+  NEW.prev_hash := head_hash;
+  NEW.hash := encode(
+    digest(
+      COALESCE(head_hash, '') || operator_action_canonical(
+        NEW.id, NEW.action, NEW.target, NEW.details, NEW.at
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_operator_actions_chain ON operator_actions;
+CREATE TRIGGER trg_operator_actions_chain
+  BEFORE INSERT ON operator_actions
+  FOR EACH ROW EXECUTE FUNCTION operator_actions_chain();
