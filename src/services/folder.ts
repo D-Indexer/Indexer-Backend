@@ -1,6 +1,8 @@
-import type { Pool } from 'pg';
+import pool from '../db/client';
+import { coalesce, readKey } from '../cache';
 import { Folder } from '../types';
 import { CursorOrder, ListCursor, encodeCursor } from '../http/cursor';
+import { FOLDER_NAME_MAX_LENGTH, FOLDER_NAME_REGEX, FOLDER_NAME_RESERVED } from '../validation/schemas';
 
 type FolderRow = {
   owner: string;
@@ -44,16 +46,30 @@ export const FOLDER_BY_NAME_QUERY = `SELECT ${COLUMNS} FROM folders WHERE name =
 export const FOLDER_BY_TEMPLATE_ID_QUERY = `SELECT ${COLUMNS} FROM folders WHERE template_id = $1`;
 export const FOLDER_BY_LEDGER_QUERY = `SELECT ${COLUMNS} FROM folders WHERE ledger = $1`;
 
-export async function getFolderByAddress(owner: string): Promise<Folder | null> {
-  const { rows } = await pool.query<FolderRow>(`SELECT ${COLUMNS} FROM folders WHERE owner = $1`, [owner]);
-  const row = rows[0];
-  return row ? mapFolder(row) : null;
+/** Concurrent identical calls share one query; `atLedger` and `network` keep different reads apart. */
+export function getFolderByAddress(
+  owner: string,
+  atLedger?: number,
+  network?: string
+): Promise<Folder | null> {
+  return coalesce(readKey('folders/address', network, owner, atLedger), async () => {
+    const { rows } = await pool.query<FolderRow>(FOLDER_BY_OWNER_QUERY, [owner]);
+    const row = rows[0];
+    return row ? mapFolder(row) : null;
+  });
 }
 
-export async function getFolderByName(name: string): Promise<FolderWithModeration | null> {
-  const { rows } = await pool.query<FolderRow>(`SELECT ${COLUMNS} FROM folders WHERE name = $1`, [name]);
-  const row = rows[0];
-  return row ? mapFolder(row) : null;
+/** Concurrent identical calls share one query; `atLedger` and `network` keep different reads apart. */
+export function getFolderByName(
+  name: string,
+  atLedger?: number,
+  network?: string
+): Promise<FolderWithModeration | null> {
+  return coalesce(readKey('folders/name', network, name, atLedger), async () => {
+    const { rows } = await pool.query<FolderRow>(FOLDER_BY_NAME_QUERY, [name]);
+    const row = rows[0];
+    return row ? mapFolder(row) : null;
+  });
 }
 
 export type FolderPage = {

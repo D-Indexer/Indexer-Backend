@@ -1,4 +1,5 @@
-import type { Pool } from 'pg';
+import pool from '../db/client';
+import { coalesce, readKey } from '../cache';
 import { Portfolio } from '../types';
 
 type PortfolioRow = {
@@ -71,11 +72,14 @@ function decodeVersionCursor(cursor: string): number {
   }
 }
 
-export async function getPortfolio(owner: string): Promise<Portfolio | null> {
-  const { rows } = await pool.query<PortfolioRow>(
-    'SELECT token_id, owner, template_id, ipfs_cid, minted_at, updated_at FROM portfolios WHERE owner = $1',
-    [owner]
-  );
-  const row = rows[0];
-  return row ? mapPortfolio(row) : null;
+/** Concurrent identical calls share one query; `network` keeps different reads apart. */
+export function getPortfolio(owner: string, network?: string): Promise<Portfolio | null> {
+  return coalesce(readKey('portfolios/address', network, owner), async () => {
+    const { rows } = await pool.query<PortfolioRow>(
+      'SELECT token_id, owner, template_id, ipfs_cid, minted_at, updated_at FROM portfolios WHERE owner = $1',
+      [owner]
+    );
+    const row = rows[0];
+    return row ? mapPortfolio(row) : null;
+  });
 }

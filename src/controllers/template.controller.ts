@@ -4,7 +4,7 @@ import { badRequest, notFound } from '../http/errors';
 import { templateIdSchema } from '../validation/schemas';
 
 export const list = async (_req: Request, res: Response): Promise<void> => {
-  const templates = await templateService.listTemplates();
+  const templates = await templateService.listTemplates(res.locals['network']);
   const newest = templates.reduce<Date | null>(
     (acc, template) => (acc === null || template.registeredAt > acc ? template.registeredAt : acc),
     null
@@ -32,7 +32,7 @@ export const getOne = async (req: Request, res: Response): Promise<void> => {
 
   let template;
   try {
-    template = await templateService.getTemplate(parsed.data, atLedger);
+    template = await templateService.getTemplate(parsed.data, atLedger, res.locals['network']);
   } catch (err) {
     if (isOutOfRangeError(err)) {
       const message =
