@@ -218,6 +218,12 @@ the earliest indexed ledger or after `last_ledger` are rejected with `400`.
   for conflicting redeploy state, events are applied in RPC ledger order, so the latest
   ledger-close event wins.
 
+- **Identical reads are coalesced.** Concurrent requests for the same folder, portfolio or
+  template share one database query (`coalesce` in `src/cache/index.ts`), so a burst on a
+  popular folder uses one pool connection. The key is the route, the selected network and the
+  normalised parameters. The result is not kept after the query settles, so this adds no
+  staleness. `getOrSet` coalesces cache misses the same way and keeps the TTL. The `coalesced`
+  counter in the cache `stats()` counts the reads that did not need their own query.
 - **The ledger is the source of truth.** Postgres is a rebuildable read model. Every
   applied event is kept in `contract_events` with its raw XDR.
 - **Side effects go through the outbox.** Nothing is emitted directly from the indexing

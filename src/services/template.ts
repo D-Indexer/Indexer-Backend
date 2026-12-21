@@ -1,6 +1,6 @@
-import type { Pool } from 'pg';
+import pool from '../db/client';
 import { Template } from '../types';
-import { cache } from '../cache';
+import { CacheTags, coalesce, readKey } from '../cache';
 
 type TemplateRow = {
   id: string; // BIGINT comes back as a string
@@ -25,14 +25,29 @@ const COLUMNS = 'id, metadata_uri, creator, registered_at';
 export const LIST_TEMPLATES_SQL = `SELECT ${COLUMNS} FROM templates ORDER BY id`;
 export const GET_TEMPLATE_SQL = `SELECT ${COLUMNS} FROM templates WHERE id = $1`;
 
-export async function listTemplates(): Promise<Template[]> {
-  const { rows } = await pool.query<TemplateRow>(LIST_TEMPLATES_SQL);
-  return rows.map(mapTemplate);
+const COALESCE_OPTIONS = { tags: [CacheTags.Templates] };
+
+/** Concurrent identical calls share one query. */
+export function listTemplates(network?: string): Promise<Template[]> {
+  return coalesce(
+    readKey('templates', network),
+    async () => {
+      const { rows } = await pool.query<TemplateRow>(LIST_TEMPLATES_SQL);
+      return rows.map(mapTemplate);
+    },
+    COALESCE_OPTIONS
+  );
 }
 
-export async function getTemplate(id: number, minLedger?: number): Promise<Template | null> {
-  const pool = await getReadPool(minLedger);
-  const { rows } = await pool.query<TemplateRow>(`SELECT ${COLUMNS} FROM templates WHERE id = $1`, [id]);
-  const row = rows[0];
-  return row ? mapTemplate(row) : null;
+/** Concurrent identical calls share one query; `atLedger` and `network` keep different reads apart. */
+export function getTemplate(id: number, atLedger?: number, network?: string): Promise<Template | null> {
+  return coalesce(
+    readKey('templates/id', network, id, atLedger),
+    async () => {
+      const { rows } = await pool.query<TemplateRow>(GET_TEMPLATE_SQL, [id]);
+      const row = rows[0];
+      return row ? mapTemplate(row) : null;
+    },
+    COALESCE_OPTIONS
+  );
 }
