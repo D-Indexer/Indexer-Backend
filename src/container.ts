@@ -5,6 +5,7 @@ import { createFolderService, type FolderService } from './services/folder.servi
 import { createPortfolioService, type PortfolioService } from './services/portfolio.service';
 import { createTemplateService, type TemplateService } from './services/template.service';
 import { createIpfsService, type IpfsService } from './services/ipfs';
+import type { IndexerDependencies } from './indexer/stellar';
 
 /**
  * The composition root.
@@ -100,5 +101,24 @@ export function toAppDeps(container: Container): AppDeps {
     portfolioService: container.portfolioService,
     templateService: container.templateService,
     ipfsService: container.ipfsService,
+  };
+}
+/**
+ * Builds the explicit dependency object for the indexer process from a
+ * container. Keeps `createIndexer` free of environment reads.
+ */
+export function toIndexerDeps(container: Container): IndexerDependencies {
+  const { env, pool, rpc } = container;
+  return {
+    db: pool,
+    rpc: rpc as unknown as IndexerDependencies['rpc'],
+    config: {
+      contractId: env.FOLDER_CONTRACT_ID,
+      network: env.STELLAR_NETWORK,
+      pollIntervalMs: env.INDEXER_POLL_INTERVAL_MS,
+      pageLimit: env.INDEXER_PAGE_LIMIT,
+      onRetentionGap: env.INDEXER_ON_RETENTION_GAP,
+      maxBackoffMs: env.INDEXER_MAX_BACKOFF_MS,
+    },
   };
 }

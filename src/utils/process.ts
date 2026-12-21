@@ -1,8 +1,11 @@
-import type { Logger } from './logger.js';
+import type { Logger } from './logger';
 
 export interface ProcessHandlersOptions {
   logger: Logger;
   shutdown: (reason: string) => Promise<void> | void;
+  /** Extra fields are accepted for backwards compatibility and ignored here. */
+  isProduction?: boolean;
+  errorReporter?: unknown;
 }
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -49,7 +52,7 @@ async function runShutdown(
   }
 }
 
-export function installProcessHandlers({ logger, shutdown }: ProcessHandlersOptions): void {
+export function installProcessHandlers({ logger, shutdown, isProduction: prodOverride }: ProcessHandlersOptions): void {
   process.on('uncaughtException', (err: Error) => {
     const { message, stack } = formatError(err);
     logger.error({ err: message, stack }, 'Uncaught exception; shutting down');
@@ -60,7 +63,7 @@ export function installProcessHandlers({ logger, shutdown }: ProcessHandlersOpti
 
   process.on('unhandledRejection', (reason: unknown) => {
     const { message, stack } = formatError(reason);
-    if (isProduction()) {
+    if (prodOverride ?? isProduction()) {
       logger.error({ err: message, stack }, 'Unhandled rejection; shutting down');
       void runShutdown(shutdown, 'unhandledRejection', logger).finally(() => {
         process.exit(1);
@@ -75,6 +78,3 @@ export function logStartupFailure(logger: Logger, err: unknown, context?: Record
   const { message, stack } = formatError(err);
   logger.error({ ...context, err: message, stack }, 'Startup failure');
 }
-```
-
-Note: the `Logger` import path assumes `src/utils/logger.ts` exports a `Logger` type. If the existing logger module uses a different name or path, adjust the import accordingly.
