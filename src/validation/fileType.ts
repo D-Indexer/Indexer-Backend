@@ -10,7 +10,44 @@ export function sniffContentType(buffer: Buffer): string | null {
   if (startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image/png';
   if (startsWith([0x52, 0x49, 0x46, 0x46]) && startsWith([0x57, 0x45, 0x42, 0x50], 8)) return 'image/webp';
   if (startsWith([0x25, 0x50, 0x44, 0x46, 0x2d])) return 'application/pdf';
+  if (looksLikeSvg(buffer)) return 'image/svg+xml';
   return null;
+}
+
+/**
+ * Detect SVG content from its leading bytes. SVG is text, so we look for an
+ * XML declaration, a doctype, or a root `<svg` element (optionally preceded by
+ * a UTF-8 BOM, whitespace, comments or processing instructions).
+ */
+export function looksLikeSvg(buffer: Buffer): boolean {
+  // Only inspect a bounded prefix; the root element appears near the start.
+  const prefix = buffer.subarray(0, 4096).toString('utf8');
+  // Strip a UTF-8 BOM if present.
+  const text = prefix.charCodeAt(0) === 0xfeff ? prefix.slice(1) : prefix;
+  // Skip leading whitespace, XML declarations, comments and doctypes.
+  let rest = text.trimStart();
+  for (;;) {
+    if (rest.startsWith('<?')) {
+      const end = rest.indexOf('?>');
+      if (end === -1) return false;
+      rest = rest.slice(end + 2).trimStart();
+      continue;
+    }
+    if (rest.startsWith('<!--')) {
+      const end = rest.indexOf('-->');
+      if (end === -1) return false;
+      rest = rest.slice(end + 3).trimStart();
+      continue;
+    }
+    if (/^<!doctype\s+svg/i.test(rest)) {
+      const end = rest.indexOf('>');
+      if (end === -1) return false;
+      rest = rest.slice(end + 1).trimStart();
+      continue;
+    }
+    break;
+  }
+  return /^<svg[\s>/]/i.test(rest);
 }
 
 export interface ImageDimensionLimits {
@@ -182,4 +219,20 @@ export function validatePdf(buffer: Buffer): string | null {
   return validatePdfContent(buffer);
 }
 
+/**
+ * Validate an SVG upload. SVG can carry script, event handlers, foreignObject
+ * and external references, so it is sanitised with a strict allow-list before
+ * it is accepted. Returns the sanitised SVG bytes, or an error message when the
+ * content is not a valid SVG or cannot be made safe.
+ */
+export function validateSvg(buffer: Buffer): { svg: Buffer } | { error: string } {
+  if (!looksLikeSvg(buffer)) {
+    return { error: 'File is not a valid SVG' };
+  }
+  const result = sanitizeSvg(buffer.toString('utf8'));
+  if ('error' in result) return result;
+  return { svg: Buffer.from(result.svg, 'utf8') };
+}
+
 import { validatePdfContent } from './pdf';
+import { sanitizeSvg } from '../services/imageSanitize';
