@@ -3,18 +3,27 @@ export class HttpError extends Error {
   readonly expose: boolean;
   /** Extra response headers (e.g. `Retry-After`). */
   readonly headers: Record<string, string>;
+  /** Optional structured details included in the JSON error response. */
+  readonly details: unknown;
 
-  constructor(statusCode: number, message: string, expose = statusCode < 500, headers: Record<string, string> = {}) {
+  constructor(
+    statusCode: number,
+    message: string,
+    expose = statusCode < 500,
+    headers: Record<string, string> = {},
+    details?: unknown
+  ) {
     super(message);
     this.name = 'HttpError';
     this.statusCode = statusCode;
     this.expose = expose;
     this.headers = headers;
+    this.details = details;
   }
 }
 
 export function badRequest(message: string, details?: unknown): HttpError {
-  return new HttpError(400, message, true, details);
+  return new HttpError(400, message, true, {}, details);
 }
 
 export function notFound(message: string): HttpError {

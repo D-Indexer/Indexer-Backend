@@ -9,9 +9,8 @@ import { errorHandler } from './middleware/errorHandler';
 import { multerErrorHandler } from './middleware/multerErrorHandler';
 import { notFoundHandler } from './middleware/notFound';
 import { requestId } from './middleware/requestId';
-import { readConsistency } from './middleware/readConsistency';
+import { bodyGuard, jsonBodyErrorHandler, verifyJsonBody } from './middleware/bodyGuard';
 import { securityHeaders } from './middleware/securityHeaders';
-import { noStore } from './middleware/conditionalGet';
 import { AppEnv } from './config/env';
 import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
 
@@ -40,10 +39,7 @@ const ROUTE_FLAGS: Record<string, FeatureFlagKey> = {
  * Builds middleware that rejects requests with 503 when the given feature flag
  * is disabled. The flag is evaluated per request (the service caches reads).
  */
-export function requireFeature(
-  featureFlags: FeatureFlagService,
-  flag: FeatureFlagKey,
-): RequestHandler {
+export function requireFeature(featureFlags: FeatureFlagService, flag: FeatureFlagKey): RequestHandler {
   return (_req, res, next) => {
     featureFlags
       .isEnabled(flag)
@@ -103,7 +99,11 @@ export function createApp(deps: AppDependencies) {
   });
   app.use(securityHeaders);
   app.use(cors({ origin: corsOrigin(env) }));
-  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT }));
+  // #366 – reject oversized nesting and prototype-polluting keys before any
+  // Zod/recursive validator sees the body, and flatten polluted query strings.
+  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT, verify: verifyJsonBody }));
+  app.use(jsonBodyErrorHandler);
+  app.use(bodyGuard);
   const defaultNetworkPassphrase = env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE;
   app.use(networkMiddleware(defaultNetworkPassphrase));
 
