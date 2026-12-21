@@ -14,6 +14,7 @@ import { securityHeaders } from './middleware/securityHeaders';
 import { noStore } from './middleware/conditionalGet';
 import { AppEnv } from './config/env';
 import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
+import { sendProblem } from './http/errors';
 
 /**
  * Dependencies required to build the HTTP app. Everything is passed in
@@ -52,11 +53,16 @@ export function requireFeature(
           next();
           return;
         }
-        res.status(503).json({
-          error: 'Service Unavailable',
-          message: `The '${flag}' feature is currently disabled.`,
-          feature: flag,
-        });
+        sendProblem(
+          res,
+          {
+            code: 'service_unavailable',
+            status: 503,
+            detail: `The '${flag}' feature is currently disabled.`,
+            extensions: { feature: flag },
+          },
+          res.req?.id ?? '',
+        );
       })
       .catch(next);
   };

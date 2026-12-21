@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { sendProblem } from '../http/errors';
 
 /**
  * Process-wide counting semaphore used to bound the number of concurrent
@@ -66,19 +67,21 @@ export function releaseUploadSlot(): void {
  * On saturation we respond `503` with `Retry-After` and destroy the socket
  * without reading the body.
  */
-export function uploadSemaphore(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): void {
+export function uploadSemaphore(req: Request, res: Response, next: NextFunction): void {
   if (!tryAcquireUploadSlot()) {
     // Tell the client to back off. `Retry-After` is in seconds.
-    res.setHeader('Retry-After', '1');
     res.setHeader('Connection', 'close');
-    res.status(503).json({
-      error: 'Too many concurrent uploads',
-      message: 'Server is busy processing uploads. Please retry shortly.',
-    });
+    sendProblem(
+      res,
+      {
+        code: 'service_unavailable',
+        status: 503,
+        detail: 'Server is busy processing uploads. Please retry shortly.',
+        headers: { 'Retry-After': '1' },
+        extensions: { reason: 'too_many_uploads' },
+      },
+      req.id ?? ''
+    );
 
     // Close the connection to avoid draining the (potentially large) body.
     // `req.destroy()` tears down the underlying socket.

@@ -14,6 +14,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { monitorEventLoopDelay } from 'perf_hooks';
 import { AppEnv } from '../config/env';
+import { sendProblem } from '../http/errors';
 
 // Augment Express Request so handlers can read the abort signal.
 declare global {
@@ -46,11 +47,17 @@ export function createOverloadMiddleware(
     const p99Ms = histogram.percentile(99) / 1e6;
 
     if (p99Ms > env.OVERLOAD_LAG_THRESHOLD_MS) {
-      res.set('Retry-After', String(env.OVERLOAD_RETRY_AFTER_S));
-      res.status(503).json({
-        error: 'Server temporarily overloaded — high event-loop lag. Please retry shortly.',
-        retryAfterSeconds: env.OVERLOAD_RETRY_AFTER_S,
-      });
+      sendProblem(
+        res,
+        {
+          code: 'service_unavailable',
+          status: 503,
+          detail: 'Server temporarily overloaded — high event-loop lag. Please retry shortly.',
+          headers: { 'Retry-After': String(env.OVERLOAD_RETRY_AFTER_S) },
+          extensions: { retryAfterSeconds: env.OVERLOAD_RETRY_AFTER_S },
+        },
+        req.id ?? ''
+      );
       return;
     }
 

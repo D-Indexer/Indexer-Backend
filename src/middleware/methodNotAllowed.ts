@@ -1,4 +1,5 @@
 import { Router, RequestHandler } from 'express';
+import { sendProblem } from '../http/errors';
 
 /**
  * Attaches a catch-all handler to `router` for all HTTP methods not already
@@ -28,21 +29,31 @@ export function attachMethodNotAllowed(router: Router): void {
 
     if (allowed.size === 0) {
       // Path doesn't match any route — fall through to 404 handler
-      res.status(404).json({
-        error: 'Route not found',
-        path: req.originalUrl,
-        requestId: req.id,
-      });
+      sendProblem(
+        res,
+        {
+          code: 'not_found',
+          status: 404,
+          detail: 'Route not found',
+          extensions: { path: req.originalUrl },
+        },
+        req.id ?? ''
+      );
       return;
     }
 
     const allowHeader = [...allowed].sort().join(', ');
-    res.setHeader('Allow', allowHeader);
-    res.status(405).json({
-      error: `Method ${req.method} is not allowed on ${req.path}`,
-      allow: allowHeader,
-      requestId: req.id,
-    });
+    sendProblem(
+      res,
+      {
+        code: 'method_not_allowed',
+        status: 405,
+        detail: `Method ${req.method} is not allowed on ${req.path}`,
+        headers: { Allow: allowHeader },
+        extensions: { allow: allowHeader },
+      },
+      req.id ?? ''
+    );
   };
 
   router.all('*', handler);

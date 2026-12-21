@@ -11,19 +11,26 @@
 import { Request, Response, NextFunction } from 'express';
 import { Pool } from 'pg';
 import { AppEnv } from '../config/env';
+import { sendProblem } from '../http/errors';
 
 export function dbLoadShedding(
   pool: Pool,
   env: Pick<AppEnv, 'DB_POOL_SHED_THRESHOLD' | 'DB_POOL_RETRY_AFTER_S'>
 ) {
-  return function dbLoadSheddingMiddleware(_req: Request, res: Response, next: NextFunction): void {
+  return function dbLoadSheddingMiddleware(req: Request, res: Response, next: NextFunction): void {
     const { waitingCount } = pool;
     if (waitingCount > env.DB_POOL_SHED_THRESHOLD) {
-      res.set('Retry-After', String(env.DB_POOL_RETRY_AFTER_S));
-      res.status(503).json({
-        error: 'Service temporarily overloaded — database pool saturated. Please retry shortly.',
-        retryAfterSeconds: env.DB_POOL_RETRY_AFTER_S,
-      });
+      sendProblem(
+        res,
+        {
+          code: 'service_unavailable',
+          status: 503,
+          detail: 'Service temporarily overloaded — database pool saturated. Please retry shortly.',
+          headers: { 'Retry-After': String(env.DB_POOL_RETRY_AFTER_S) },
+          extensions: { retryAfterSeconds: env.DB_POOL_RETRY_AFTER_S },
+        },
+        req.id ?? ''
+      );
       return;
     }
     next();
