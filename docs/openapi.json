@@ -1,0 +1,966 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "D-Indexer API",
+    "version": "1.0.0",
+    "description": "Read API for Folder. See docs/api.md for behaviour and examples.",
+    "license": { "name": "MIT", "identifier": "MIT" }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": { "type": "string" },
+          "message": { "type": "string" },
+          "details": {},
+          "requestId": { "type": "string", "description": "Same value as the x-request-id header" }
+        },
+        "required": ["error"]
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "enum": ["ok", "degraded", "shutting_down"] },
+          "db": { "type": "string", "enum": ["ok", "unreachable"] },
+          "indexer": {
+            "type": "object",
+            "properties": {
+              "status": { "type": "string" },
+              "stale": { "type": "boolean" },
+              "lagSeconds": { "type": ["number", "null"] },
+              "lastLedger": { "type": ["integer", "null"] },
+              "lastSuccessAt": { "type": ["string", "null"], "format": "date-time" },
+              "lastError": { "type": ["string", "null"] },
+              "leader": {
+                "type": ["object", "null"],
+                "properties": {
+                  "instanceId": { "type": "string" },
+                  "since": { "type": "string", "format": "date-time" },
+                  "heartbeatAt": { "type": "string", "format": "date-time" }
+                },
+                "required": ["instanceId", "since", "heartbeatAt"]
+              },
+              "cursorRecovered": {
+                "type": ["object", "null"],
+                "properties": {
+                  "invalidCursor": { "type": "string" },
+                  "resumedAt": {},
+                  "at": { "type": "string", "format": "date-time" }
+                },
+                "required": ["invalidCursor", "at"]
+              }
+            },
+            "required": ["status", "stale", "lastLedger", "lastSuccessAt", "lastError"]
+          },
+          "requestId": { "type": "string", "description": "Same value as the x-request-id header" }
+        },
+        "required": ["status", "db", "indexer", "requestId"]
+      },
+      "Readiness": {
+        "type": "object",
+        "properties": {
+          "status": { "type": "string", "enum": ["ok", "degraded", "shutting_down"] },
+          "dependencies": {
+            "type": "object",
+            "properties": {
+              "db": {
+                "type": "object",
+                "properties": {
+                  "status": { "type": "string", "enum": ["ok", "unreachable", "skipped"] },
+                  "latencyMs": { "type": ["number", "null"] }
+                },
+                "required": ["status", "latencyMs"]
+              },
+              "ipfs": {
+                "type": "object",
+                "properties": {
+                  "status": { "type": "string", "enum": ["ok", "unreachable", "skipped"] },
+                  "latencyMs": { "type": ["number", "null"] }
+                },
+                "required": ["status", "latencyMs"]
+              }
+            },
+            "required": ["db", "ipfs"]
+          },
+          "requestId": { "type": "string", "description": "Same value as the x-request-id header" }
+        },
+        "required": ["status", "dependencies", "requestId"]
+      },
+      "Archival": {
+        "type": "object",
+        "properties": {
+          "liveUntilLedger": { "type": ["integer", "null"] },
+          "archived": { "type": "boolean" }
+        },
+        "required": ["liveUntilLedger", "archived"]
+      },
+      "Moderation": {
+        "type": "object",
+        "properties": {
+          "hidden": { "type": "boolean" },
+          "flagged": { "type": "boolean" },
+          "reason": { "type": "string" }
+        },
+        "required": ["hidden"]
+      },
+      "Folder": {
+        "type": "object",
+        "properties": {
+          "owner": {
+            "type": "string",
+            "description": "Stellar address (G… or C…)",
+            "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+          },
+          "name": { "type": "string" },
+          "templateId": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295 },
+          "claimedAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "archival": { "$ref": "#/components/schemas/Archival" },
+          "moderation": { "$ref": "#/components/schemas/Moderation" }
+        },
+        "required": ["owner", "name", "templateId", "claimedAt", "updatedAt"]
+      },
+      "FolderPage": {
+        "type": "object",
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Folder" } },
+          "nextCursor": {
+            "type": ["string", "null"],
+            "description": "Pass as `cursor` to get the next page; null on the last page"
+          }
+        },
+        "required": ["items", "nextCursor"]
+      },
+      "Portfolio": {
+        "type": "object",
+        "properties": {
+          "tokenId": { "type": "integer" },
+          "owner": {
+            "type": "string",
+            "description": "Stellar address (G… or C…)",
+            "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+          },
+          "templateId": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "ipfsCid": {
+            "type": ["string", "null"],
+            "description": "CIDv1, or null when the on-chain value is invalid"
+          },
+          "ipfsCidRaw": { "type": "string", "description": "The CID exactly as stored on-chain" },
+          "cidValid": { "type": "boolean" },
+          "mintedAt": { "type": "string", "format": "date-time" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "archival": { "$ref": "#/components/schemas/Archival" },
+          "moderation": { "$ref": "#/components/schemas/Moderation" },
+          "contentRemoved": { "type": "boolean" }
+        },
+        "required": [
+          "tokenId",
+          "owner",
+          "templateId",
+          "ipfsCid",
+          "ipfsCidRaw",
+          "cidValid",
+          "mintedAt",
+          "updatedAt"
+        ]
+      },
+      "PortfolioPage": {
+        "type": "object",
+        "properties": {
+          "items": { "type": "array", "items": { "$ref": "#/components/schemas/Portfolio" } },
+          "nextCursor": {
+            "type": ["string", "null"],
+            "description": "Pass as `cursor` to get the next page; null on the last page"
+          }
+        },
+        "required": ["items", "nextCursor"]
+      },
+      "PortfolioVersion": {
+        "type": "object",
+        "properties": {
+          "version": { "type": "integer" },
+          "ipfsCid": { "type": ["string", "null"] },
+          "templateId": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "ledger": { "type": "integer" },
+          "at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["version", "ipfsCid", "templateId", "ledger", "at"]
+      },
+      "PortfolioVersionPage": {
+        "type": "object",
+        "properties": {
+          "versions": { "type": "array", "items": { "$ref": "#/components/schemas/PortfolioVersion" } },
+          "nextCursor": {
+            "type": ["string", "null"],
+            "description": "Pass as `cursor` to get the next page; null on the last page"
+          }
+        },
+        "required": ["versions", "nextCursor"]
+      },
+      "PortfoliosByCid": {
+        "type": "object",
+        "properties": {
+          "cid": { "type": "string" },
+          "current": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "string",
+                  "description": "Stellar address (G… or C…)",
+                  "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+                },
+                "templateId": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                "updatedAt": { "type": "string", "format": "date-time" }
+              },
+              "required": ["owner", "templateId", "updatedAt"]
+            }
+          },
+          "historical": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "owner": {
+                  "type": "string",
+                  "description": "Stellar address (G… or C…)",
+                  "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+                },
+                "version": { "type": "integer" },
+                "at": { "type": "string", "format": "date-time" }
+              },
+              "required": ["owner", "version", "at"]
+            }
+          }
+        },
+        "required": ["cid", "current"]
+      },
+      "ManifestError": {
+        "type": "object",
+        "properties": {
+          "error": { "type": "string" },
+          "valid": { "type": "boolean", "enum": [false] },
+          "schemaVersion": { "type": "integer" },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": { "path": { "type": "string" }, "message": { "type": "string" } },
+              "required": ["path", "message"]
+            }
+          },
+          "requestId": { "type": "string", "description": "Same value as the x-request-id header" }
+        },
+        "required": ["error", "valid", "errors", "requestId"]
+      },
+      "Template": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+          "metadataUri": { "type": "string" },
+          "creator": {
+            "type": ["string", "null"],
+            "description": "Stellar address (G… or C…)",
+            "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+          },
+          "registeredAt": { "type": "string", "format": "date-time" },
+          "archival": { "$ref": "#/components/schemas/Archival" }
+        },
+        "required": ["id", "metadataUri", "creator", "registeredAt"]
+      },
+      "Upload": {
+        "type": "object",
+        "properties": { "cid": { "type": "string" }, "size": { "type": "integer" } },
+        "required": ["cid", "size"]
+      }
+    },
+    "parameters": {}
+  },
+  "paths": {
+    "/": {
+      "get": {
+        "operationId": "getBanner",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "name": { "type": "string" },
+                    "status": { "type": "string" },
+                    "docs": { "type": "string" }
+                  },
+                  "required": ["name", "status", "docs"]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Database unreachable",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } }
+          }
+        }
+      }
+    },
+    "/health/live": {
+      "get": {
+        "operationId": "getLiveness",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": { "type": "string", "enum": ["ok"] },
+                    "requestId": { "type": "string", "description": "Same value as the x-request-id header" }
+                  },
+                  "required": ["status", "requestId"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "operationId": "getReadiness",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Readiness" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Not ready",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Readiness" } } }
+          }
+        }
+      }
+    },
+    "/folders": {
+      "get": {
+        "operationId": "listFolders",
+        "parameters": [
+          {
+            "schema": { "type": "string", "enum": ["claimed_at"] },
+            "required": false,
+            "name": "order",
+            "in": "query"
+          },
+          {
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": { "type": "string", "description": "`nextCursor` of the previous page" },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/FolderPage" } } }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/folders/{address}": {
+      "get": {
+        "operationId": "getFolder",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "Stellar address (G… or C…)",
+              "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+            },
+            "required": true,
+            "name": "address",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Return the state at the end of this ledger"
+            },
+            "required": false,
+            "name": "atLedger",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Folder" } } }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "404": {
+            "description": "Not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/folders/name/{name}": {
+      "get": {
+        "operationId": "getFolderByName",
+        "parameters": [
+          {
+            "schema": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "required": true,
+            "name": "name",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Return the state at the end of this ledger"
+            },
+            "required": false,
+            "name": "atLedger",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Folder" } } }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "404": {
+            "description": "Not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/folders/lookup": {
+      "post": {
+        "operationId": "lookupFolders",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "addresses": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "Stellar address (G… or C…)",
+                      "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+                    },
+                    "minItems": 1,
+                    "maxItems": 100
+                  }
+                },
+                "required": ["addresses"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Results keyed by address; null when nothing is indexed for it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "allOf": [{ "$ref": "#/components/schemas/Folder" }, { "type": ["object", "null"] }]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/portfolios": {
+      "get": {
+        "operationId": "listPortfolios",
+        "parameters": [
+          {
+            "schema": { "type": "string", "enum": ["minted_at", "updated_at"] },
+            "required": false,
+            "name": "order",
+            "in": "query"
+          },
+          {
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": { "type": "string", "description": "`nextCursor` of the previous page" },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PortfolioPage" } } }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/portfolios/{address}": {
+      "get": {
+        "operationId": "getPortfolio",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "Stellar address (G… or C…)",
+              "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+            },
+            "required": true,
+            "name": "address",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Return the state at the end of this ledger"
+            },
+            "required": false,
+            "name": "atLedger",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Portfolio" } } }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "404": {
+            "description": "Not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/portfolios/{address}/versions": {
+      "get": {
+        "operationId": "listPortfolioVersions",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "description": "Stellar address (G… or C…)",
+              "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+            },
+            "required": true,
+            "name": "address",
+            "in": "path"
+          },
+          {
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": { "type": "string", "description": "`nextCursor` of the previous page" },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PortfolioVersionPage" } }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "404": {
+            "description": "Not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/portfolios/by-cid/{cid}": {
+      "get": {
+        "operationId": "findPortfoliosByCid",
+        "parameters": [
+          { "schema": { "type": "string" }, "required": true, "name": "cid", "in": "path" },
+          { "schema": { "type": "boolean" }, "required": false, "name": "includeHistorical", "in": "query" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/PortfoliosByCid" } }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/portfolios/lookup": {
+      "post": {
+        "operationId": "lookupPortfolios",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "addresses": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "description": "Stellar address (G… or C…)",
+                      "example": "GAPAMTTVHB7RZ5DQHEINZN3GQYRCXXWNCQNQSY5YAU6RKQUYX2QJT2CM"
+                    },
+                    "minItems": 1,
+                    "maxItems": 100
+                  }
+                },
+                "required": ["addresses"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Results keyed by address; null when nothing is indexed for it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "allOf": [{ "$ref": "#/components/schemas/Portfolio" }, { "type": ["object", "null"] }]
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/portfolios/validate": {
+      "post": {
+        "operationId": "validateManifest",
+        "requestBody": {
+          "description": "A manifest following schemas/portfolio-manifest.v1.json",
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "additionalProperties": {} } } }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "valid": { "type": "boolean", "enum": [true] },
+                    "schemaVersion": { "type": "integer" }
+                  },
+                  "required": ["valid", "schemaVersion"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "422": {
+            "description": "The manifest is invalid",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ManifestError" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/templates": {
+      "get": {
+        "operationId": "listTemplates",
+        "parameters": [
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Return the state at the end of this ledger"
+            },
+            "required": false,
+            "name": "atLedger",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": { "type": "array", "items": { "$ref": "#/components/schemas/Template" } }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/templates/{id}": {
+      "get": {
+        "operationId": "getTemplate",
+        "parameters": [
+          {
+            "schema": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Return the state at the end of this ledger"
+            },
+            "required": false,
+            "name": "atLedger",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Template" } } }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "404": {
+            "description": "Not found",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    },
+    "/upload": {
+      "post": {
+        "operationId": "uploadFile",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": { "file": { "type": "string", "format": "binary" } },
+                "required": ["file"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Stored and pinned",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Upload" } } }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "500": {
+            "description": "Unexpected error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "502": {
+            "description": "IPFS node unreachable or returned an error",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "503": {
+            "description": "Overloaded or temporarily disabled; may send Retry-After",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          },
+          "504": {
+            "description": "IPFS node timed out",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {}
+}

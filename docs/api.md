@@ -22,6 +22,12 @@ responses from the local stack indexing the testnet contract.
 | `GET`  | [`/.well-known/stellar.toml`](#get-well-knownstellartoml) | SEP-1 stellar.toml          |
 | `GET`  | [`/federation`](#get-federation)                 | SEP-2 federation lookup               |
 
+The same contract is available as an OpenAPI 3.1 document, [`openapi.json`](openapi.json), and as a
+typed TypeScript client, [`@d-indexer/client`](../packages/client). Both are generated from
+`src/openapi/contract.ts`. They leave out `/.well-known/stellar.toml`, `/federation` and
+`/ipfs/:cid/*`, which are not part of the JSON API, and `/templates/:id/versions`, whose response is
+not documented yet.
+
 ## Moderation
 
 On-chain data can't be removed, but the API can choose what it promotes. Entries
@@ -648,8 +654,10 @@ curl -F "file=@avatar.png;type=image/png" localhost:3000/upload
 # or: examples/curl/upload.sh avatar.png
 ```
 
+`201` with the CID and the stored size in bytes:
+
 ```json
-{ "cid": "bafkreiacuprjr4kth5rfldcy4tdq5xfltl22kdlc3es72u4qsqqcb6ypxa" }
+{ "cid": "bafkreiacuprjr4kth5rfldcy4tdq5xfltl22kdlc3es72u4qsqqcb6ypxa", "size": 48213 }
 ```
 
 Errors: `400` (no file, type, size, content mismatch, image dimensions, PDF active

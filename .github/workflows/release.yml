@@ -1,0 +1,47 @@
+name: Release client
+
+# Publishes @d-indexer/client to npm when a version tag is pushed.
+# Needs an NPM_TOKEN secret that may publish to the @d-indexer scope.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish-client:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Install
+        run: npm ci
+
+      - name: Check that the tag matches the package versions
+        run: node scripts/check-client-version.mjs "$GITHUB_REF_NAME"
+
+      - name: Check the client
+        run: |
+          npm run client:generate
+          npm run client:check
+          git diff --exit-code -- docs/openapi.json packages/client/src/generated
+
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          # A pre-release such as v1.1.0-rc.1 must not become `latest`.
+          case "$GITHUB_REF_NAME" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
+          npm publish --workspace @d-indexer/client --provenance --access public --tag "$dist_tag"
