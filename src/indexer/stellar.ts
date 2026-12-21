@@ -64,23 +64,30 @@ function scannedLedger(page: GetEventsResult): number {
   }
 }
 
-export async function readState(db: Pick<Pool, 'query'>): Promise<Partial<Record<string, string>>> {
-  const { rows } = await db.query<{ key: string; value: string }>('SELECT key, value FROM indexer_state');
+export async function readState(
+  db: Pick<Pool, 'query'>,
+  network = 'default'
+): Promise<Partial<Record<string, string>>> {
+  const { rows } = await db.query<{ key: string; value: string }>(
+    'SELECT key, value FROM indexer_state WHERE network = $1',
+    [network]
+  );
   return Object.fromEntries(rows.map((row) => [row.key, row.value]));
 }
 
 export async function writeState(
   db: Pick<Pool, 'query'>,
-  entries: Partial<Record<string, string | null>>
+  entries: Partial<Record<string, string | null>>,
+  network = 'default'
 ): Promise<void> {
   for (const [key, value] of Object.entries(entries)) {
     if (value === null || value === undefined) {
-      await db.query('DELETE FROM indexer_state WHERE key = $1', [key]);
+      await db.query('DELETE FROM indexer_state WHERE network = $1 AND key = $2', [network, key]);
     } else {
       await db.query(
-        `INSERT INTO indexer_state (key, value, updated_at) VALUES ($1, $2, NOW())
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-        [key, value]
+        `INSERT INTO indexer_state (network, key, value, updated_at) VALUES ($1, $2, $3, NOW())
+         ON CONFLICT (network, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        [network, key, value]
       );
     }
   }
@@ -146,7 +153,7 @@ async function storeEvent(
   // loss, etc.) aborts the page so it is retried.
   await client.query('SAVEPOINT apply_event');
   try {
-    await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
+    await applyEvent(client, decoded, new Date(event.ledgerClosedAt), event.id, event.ledger);
     await client.query('RELEASE SAVEPOINT apply_event');
     return 'applied';
   } catch (err) {

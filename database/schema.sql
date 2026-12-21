@@ -57,9 +57,41 @@ CREATE TABLE IF NOT EXISTS admins (
   added_at  TIMESTAMPTZ NOT NULL
 );
 
--- Indexer cursor and status, written in the same transaction as event data.
-CREATE TABLE IF NOT EXISTS indexer_state (
-  key         TEXT PRIMARY KEY,
-  value       TEXT NOT NULL,
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+-- Audit log for every admin membership change (init, adm_add, adm_rm).
+-- Enables point-in-time queries via admins_at_ledger().
+CREATE TABLE IF NOT EXISTS admin_changes (
+  event_id  TEXT PRIMARY KEY,
+  ledger    INTEGER NOT NULL,
+  action    TEXT NOT NULL CHECK (action IN ('init', 'add', 'remove')),
+  actor     TEXT,
+  target    TEXT NOT NULL,
+  at        TIMESTAMPTZ NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_admin_changes_ledger ON admin_changes (ledger);
+
+-- Returns the set of admin addresses that were active at the end of p_ledger.
+CREATE OR REPLACE FUNCTION admins_at_ledger(p_ledger int)
+RETURNS TABLE(address TEXT, action TEXT, ledger INTEGER, at TIMESTAMPTZ)
+LANGUAGE sql STABLE AS $$
+  SELECT DISTINCT ON (target)
+    target     AS address,
+    action,
+    ledger,
+    at
+  FROM admin_changes
+  WHERE ledger <= p_ledger
+  ORDER BY target, ledger DESC, event_id DESC
+$$;
+
+-- Indexer cursor and status, written in the same transaction as event data.
+-- Keyed by (network, key) so a single database can track multiple networks.
+CREATE TABLE IF NOT EXISTS indexer_state (
+  network     TEXT NOT NULL DEFAULT 'default',
+  key         TEXT NOT NULL,
+  value       TEXT NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (network, key)
+);
+
+ALTER TABLE indexer_state ADD COLUMN IF NOT EXISTS network TEXT NOT NULL DEFAULT 'default';

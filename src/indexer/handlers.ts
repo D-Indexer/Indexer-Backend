@@ -4,19 +4,47 @@ import type { DecodedEvent } from './decode';
 export type Queryable = Pick<PoolClient, 'query'>;
 
 /**
+ * Append one row to admin_changes for audit / point-in-time queries.
+ * ON CONFLICT DO NOTHING makes it idempotent when replaying a page.
+ */
+async function recordAdminChange(
+  db: Queryable,
+  eventId: string,
+  ledger: number,
+  action: 'init' | 'add' | 'remove',
+  actor: string | null,
+  target: string,
+  at: Date
+): Promise<void> {
+  await db.query(
+    `INSERT INTO admin_changes (event_id, ledger, action, actor, target, at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (event_id) DO NOTHING`,
+    [eventId, ledger, action, actor, target, at]
+  );
+}
+
+/**
  * Apply one decoded contract event to the read model. Runs inside the page
  * transaction (see processPage); `at` is the ledger close time of the event.
  * Each event id is applied at most once, so handlers don't need to be
  * idempotent on their own, but they are written as upserts anyway so a manual
  * cursor rewind (docs/operations.md) converges to the same state.
  */
-export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): Promise<void> {
+export async function applyEvent(
+  db: Queryable,
+  event: DecodedEvent,
+  at: Date,
+  eventId: string,
+  ledger: number
+): Promise<void> {
   switch (event.topic) {
     case 'init':
       await db.query(
         'INSERT INTO admins (address, added_at) VALUES ($1, $2) ON CONFLICT (address) DO NOTHING',
         [event.admin, at]
       );
+      await recordAdminChange(db, eventId, ledger, 'init', null, event.admin, at);
       return;
 
     case 'adm_add':
@@ -24,10 +52,12 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         'INSERT INTO admins (address, added_at) VALUES ($1, $2) ON CONFLICT (address) DO NOTHING',
         [event.newAdmin, at]
       );
+      await recordAdminChange(db, eventId, ledger, 'add', event.admin, event.newAdmin, at);
       return;
 
     case 'adm_rm':
       await db.query('DELETE FROM admins WHERE address = $1', [event.target]);
+      await recordAdminChange(db, eventId, ledger, 'remove', event.admin, event.target, at);
       return;
 
     case 'folder_cl':
