@@ -117,6 +117,32 @@ jobs:
           kill "$SERVER_PID" || true
           exit 1
 
+  # Regenerates the API contract and compiles @d-indexer/client against it, so a
+  # breaking response change fails here. Needs no database.
+  client:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Generate the OpenAPI document and client types
+        run: npm run client:generate
+
+      - name: Compile and smoke-test the client
+        run: npm run client:check
+
+      - name: Check that the generated files are committed
+        run: git diff --exit-code -- docs/openapi.json packages/client/src/generated
+
   # Runs the Postgres-backed test suite through PgBouncer in transaction mode,
   # the way managed deployments are fronted. Catches session-state leaks
   # (session SET, LISTEN, session advisory locks, named prepared statements)

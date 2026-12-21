@@ -106,6 +106,10 @@ What we expect from a change:
 - Indexer changes that touch SQL get a case in `indexer.db.test.ts`.
 - New endpoints validate their input with Zod (`src/validation/schemas.ts`) and are
   documented in [`docs/api.md`](docs/api.md) with request, response and error examples.
+- Changes to a response or a parameter also go in `src/openapi/contract.ts`. Then run
+  `npm run client:generate` and `npm run client:check`, and commit the generated files. CI fails when
+  a change breaks `@d-indexer/client`; if that is intended, update
+  `packages/client/test/contract.ts` and release a new major version.
 - New configuration goes in `src/config/env.ts`, `.env.example`,
   [`docs/configuration.md`](docs/configuration.md) and `env.test.ts`.
 
@@ -116,6 +120,14 @@ The event format is owned by Indexer-Contract
 When it changes, update `src/indexer/decode.ts`, `src/indexer/handlers.ts`,
 `database/schema.sql`, the tests and the event table in
 [`docs/architecture.md`](docs/architecture.md#events) in one PR.
+
+## Releases
+
+`@d-indexer/client` has the same version as the API. Set the new version in `package.json` and
+`packages/client/package.json`, run `npm install` and `npm run client:generate`, and merge. Pushing
+the tag (`v1.2.0`) then publishes the client to npm with provenance
+([`release.yml`](.github/workflows/release.yml)). This needs an `NPM_TOKEN` repository secret that
+can publish to the `@d-indexer` scope.
 
 ## Pull requests
 
