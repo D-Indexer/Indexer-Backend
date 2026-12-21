@@ -2,7 +2,14 @@ import { Router, Request, Response } from 'express';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { logger } from '../utils/logger';
-import { isCidReferenced } from '../services/ipfs';
+import { once } from 'node:events';
+import {
+  isCidReferenced,
+  fetchVerifiedFromGateway,
+  IpfsNotFoundError,
+  IpfsVerificationError,
+  trustUpstreamFromEnv,
+} from '../services/ipfs';
 
 const router = Router();
 
@@ -70,7 +77,7 @@ function setSecurityHeaders(res: Response, cid: string): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
   );
 }
 
@@ -84,12 +91,7 @@ function buildUpstreamUrl(cid: string, subPath: string): string {
   return encodedPath ? `${base}/${encodedPath}` : base;
 }
 
-async function streamFromKubo(
-  req: Request,
-  res: Response,
-  cid: string,
-  subPath: string,
-): Promise<void> {
+async function streamFromKubo(req: Request, res: Response, cid: string, subPath: string): Promise<void> {
   const url = buildUpstreamUrl(cid, subPath);
 
   const headers: Record<string, string> = {};
@@ -147,7 +149,7 @@ async function streamFromKubo(
   }
 
   const nodeStream = Readable.fromWeb(
-    upstream.body as unknown as import('stream/web').ReadableStream<Uint8Array>,
+    upstream.body as unknown as import('stream/web').ReadableStream<Uint8Array>
   );
 
   try {
@@ -158,6 +160,76 @@ async function streamFromKubo(
     if (!res.writableEnded) {
       res.destroy();
     }
+  }
+}
+
+async function serveContent(req: Request, res: Response, cid: string, subPath: string): Promise<void> {
+  // Local Kubo is trusted and uses its streaming `cat` endpoint directly.
+  if (trustUpstreamFromEnv(process.env, IPFS_API)) {
+    await streamFromKubo(req, res, cid, subPath);
+    return;
+  }
+
+  // Remote gateways must prove the bytes match the CID via a verified CAR.
+  let chunks: AsyncGenerator<Uint8Array>;
+  try {
+    const response = await fetchVerifiedFromGateway({
+      gateway: IPFS_GATEWAY,
+      cid,
+      subPath,
+      ...(req.headers.range ? {} : {}),
+    });
+    chunks = response.chunks;
+  } catch (err) {
+    if (err instanceof IpfsNotFoundError) {
+      if (!res.headersSent) res.status(404).json({ error: 'Content not found' });
+      return;
+    }
+    logger.error({ err, cid }, 'Failed to fetch verified IPFS content');
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'IPFS gateway unavailable' });
+    }
+    return;
+  }
+
+  // Pull the first verified chunk before sending headers so a tampered root
+  // block is rejected with a clean error response.
+  let first: IteratorResult<Uint8Array> | null = null;
+  try {
+    first = await chunks.next();
+  } catch (err) {
+    if (err instanceof IpfsNotFoundError) {
+      if (!res.headersSent) res.status(404).json({ error: 'Content not found' });
+      return;
+    }
+    logger.warn({ err, cid }, 'IPFS content failed verification before first byte');
+    if (!res.headersSent) {
+      res.status(502).json({
+        error:
+          err instanceof IpfsVerificationError ? 'IPFS content verification failed' : 'IPFS gateway error',
+      });
+    }
+    return;
+  }
+
+  const contentType = sniffContentType(subPath, null);
+  setSecurityHeaders(res, cid);
+  res.setHeader('Content-Type', contentType);
+  res.status(200);
+
+  try {
+    if (!first.done) {
+      if (!res.write(first.value)) await once(res, 'drain');
+      for await (const chunk of chunks) {
+        if (!res.write(chunk)) await once(res, 'drain');
+      }
+    }
+    res.end();
+  } catch (err) {
+    // Verification failed mid-stream (or the client disconnected). Abort the
+    // transfer so the client never receives a complete tampered response.
+    logger.warn({ err, cid }, 'IPFS verified stream aborted');
+    if (!res.writableEnded) res.destroy();
   }
 }
 
@@ -193,7 +265,7 @@ router.get('/:cid/*', async (req: Request, res: Response) => {
     return;
   }
 
-  await streamFromKubo(req, res, cid, safeSubPath);
+  await serveContent(req, res, cid, safeSubPath);
 });
 
 // Also support the bare CID (no sub-path) case.
@@ -219,7 +291,7 @@ router.get('/:cid', async (req: Request, res: Response) => {
     return;
   }
 
-  await streamFromKubo(req, res, rawCid, '');
+  await serveContent(req, res, rawCid, '');
 });
 
 export default router;

@@ -1,5 +1,16 @@
 import { HttpError } from '../http/errors';
-import { getContext, recordTiming } from '../utils/context';
+
+export {
+  IpfsVerificationError,
+  IpfsNotFoundError,
+  fetchVerifiedFromGateway,
+  verifyCarSource,
+  parseCidString,
+  computeCid,
+  isLocalKuboUrl,
+  trustUpstreamFromEnv,
+  ipfsVerificationStats,
+} from './ipfsVerify';
 
 export interface IpfsServiceDeps {
   apiUrl: string;
@@ -64,8 +75,14 @@ export function createIpfsService(deps: IpfsServiceDeps): IpfsService {
  * Probe the Kubo node (`/api/v0/version`) for readiness checks. Resolves when
  * the node answers 2xx, rejects otherwise; never throws an HttpError.
  */
-export async function checkKuboReachable(timeoutMs: number): Promise<void> {
-  const versionUrl = new URL('/api/v0/version', env.IPFS_API_URL);
+export async function checkKuboReachable(
+  timeoutMs: number,
+  apiUrl = process.env.IPFS_API_URL
+): Promise<void> {
+  if (!apiUrl) {
+    throw new Error('IPFS_API_URL is not configured');
+  }
+  const versionUrl = new URL('/api/v0/version', apiUrl);
   const response = await fetch(versionUrl, {
     method: 'POST',
     signal: AbortSignal.timeout(timeoutMs),
@@ -73,4 +90,43 @@ export async function checkKuboReachable(timeoutMs: number): Promise<void> {
   if (!response.ok) {
     throw new Error(`Kubo version check failed with status ${response.status}`);
   }
+}
+
+/**
+ * Whether a CID is referenced by an indexed portfolio. The IPFS proxy only
+ * serves referenced CIDs; unreferenced ones are never fetched from upstream.
+ */
+export async function isCidReferenced(
+  cid: string,
+  db?: { query: (text: string, params?: unknown[]) => Promise<{ rows: unknown[] }> }
+): Promise<boolean> {
+  const queryable = db ?? (await import('../db/client')).default;
+  const { rows } = await queryable.query(
+    `SELECT 1 FROM portfolios
+      WHERE ipfs_cid = $1 OR ipfs_cid_raw = $1 OR cid_normalized = $1
+      LIMIT 1`,
+    [cid]
+  );
+  return rows.length > 0;
+}
+
+/** Module-level helpers retained for existing callers/tests. */
+let defaultService: IpfsService | null = null;
+function getDefaultService(): IpfsService {
+  if (!defaultService) {
+    defaultService = createIpfsService({
+      apiUrl: process.env.IPFS_API_URL ?? 'http://127.0.0.1:5001',
+      gateway: process.env.IPFS_GATEWAY ?? 'https://ipfs.io/ipfs',
+      timeoutMs: Number(process.env.IPFS_TIMEOUT_MS ?? 30000),
+    });
+  }
+  return defaultService;
+}
+
+export function pinFile(buffer: Buffer, filename: string): Promise<string> {
+  return getDefaultService().pinFile(buffer, filename);
+}
+
+export function resolveUrl(cid: string): Promise<string> {
+  return getDefaultService().resolveUrl(cid);
 }
