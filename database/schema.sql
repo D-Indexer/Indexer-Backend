@@ -248,6 +248,23 @@ CREATE TABLE IF NOT EXISTS feature_flags (
   note        TEXT
 );
 
+-- Image rendition cache. Keyed by the source CID plus the rendition settings
+-- (width, format, quality) so repeated uploads of the same image reuse the
+-- already-pinned renditions instead of regenerating them. `rendition_cid` is
+-- deterministic for a given source CID and settings.
+CREATE TABLE IF NOT EXISTS image_renditions (
+  source_cid     TEXT NOT NULL,
+  width          INTEGER NOT NULL CHECK (width > 0),
+  format         TEXT NOT NULL CHECK (format IN ('webp', 'avif')),
+  quality        INTEGER NOT NULL CHECK (quality > 0 AND quality <= 100),
+  rendition_cid  TEXT NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (source_cid, width, format, quality)
+);
+
+CREATE INDEX IF NOT EXISTS idx_image_renditions_source_cid
+  ON image_renditions (source_cid);
+
 -- NOTIFY-based cache invalidation: every insert/update/delete on feature_flags
 -- broadcasts the affected key on the `feature_flags_changed` channel so
 -- replicas can drop their cached value immediately instead of waiting for the

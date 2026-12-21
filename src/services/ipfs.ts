@@ -10,6 +10,18 @@ export interface IpfsServiceDeps {
 export interface IpfsService {
   pinFile(buffer: Buffer, filename: string): Promise<string>;
   resolveUrl(cid: string): Promise<string>;
+  /**
+   * Fetch the full content for a CID from Kubo (`/api/v0/cat`).
+   */
+  catFile(cid: string): Promise<Buffer>;
+  /**
+   * Fetch a byte range for a CID from Kubo using `offset`/`length` on `/api/v0/cat`.
+   */
+  catRange(cid: string, offset: number, length: number): Promise<Buffer>;
+  /**
+   * Determine the total content length for a CID (via Kubo `stat`/`size`).
+   */
+  getContentLength(cid: string): Promise<number>;
 }
 
 export function createIpfsService(deps: IpfsServiceDeps): IpfsService {
@@ -57,7 +69,74 @@ export function createIpfsService(deps: IpfsServiceDeps): IpfsService {
     return new URL(cid, `${gateway.replace(/\/$/, '')}/`).toString();
   }
 
-  return { pinFile, resolveUrl };
+  async function catRequest(cid: string, params?: Record<string, string>): Promise<Buffer> {
+    const catUrl = new URL('/api/v0/cat', apiUrl);
+    catUrl.searchParams.set('arg', cid);
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        catUrl.searchParams.set(key, value);
+      }
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(catUrl, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'TimeoutError') {
+        throw new HttpError(504, 'IPFS node timed out', true);
+      }
+      throw new HttpError(502, 'IPFS node unreachable', true);
+    }
+
+    if (!response.ok) {
+      throw new HttpError(502, `IPFS cat failed with status ${response.status}`, true);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    return Buffer.from(arrayBuffer);
+  }
+
+  async function catFile(cid: string): Promise<Buffer> {
+    return catRequest(cid);
+  }
+
+  async function catRange(cid: string, offset: number, length: number): Promise<Buffer> {
+    return catRequest(cid, { offset: String(offset), length: String(length) });
+  }
+
+  async function getContentLength(cid: string): Promise<number> {
+    const statUrl = new URL('/api/v0/files/stat', apiUrl);
+    statUrl.searchParams.set('arg', `/ipfs/${cid}`);
+
+    let response: Response;
+    try {
+      response = await fetch(statUrl, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'TimeoutError') {
+        throw new HttpError(504, 'IPFS node timed out', true);
+      }
+      throw new HttpError(502, 'IPFS node unreachable', true);
+    }
+
+    if (!response.ok) {
+      throw new HttpError(502, `IPFS stat failed with status ${response.status}`, true);
+    }
+
+    const statResult = (await response.json()) as { Size?: number };
+    if (typeof statResult.Size !== 'number') {
+      throw new HttpError(502, 'IPFS stat response did not include a size', true);
+    }
+
+    return statResult.Size;
+  }
+
+  return { pinFile, resolveUrl, catFile, catRange, getContentLength };
 }
 
 /**
