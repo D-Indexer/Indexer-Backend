@@ -56,6 +56,21 @@ export type IndexerConfig = {
    * ledger keeps moving forward. Defaults to 5.
    */
   maxGapResumeAttempts?: number;
+  /** Network passphrase expected from the RPC at startup. */
+  networkPassphrase?: string;
+  /** Per-tick deadline in ms. */
+  tickTimeoutMs?: number;
+  /** Grace period for stopping an in-flight tick in ms. */
+  shutdownTimeoutMs?: number;
+  /** Enable transaction enrichment (default true when RPC supports it). */
+  enrichTransactions?: boolean;
+  enrichBatchSize?: number;
+  /** WASM upgrade policy and allow-list. */
+  onWasmUpgrade?: 'halt' | 'warn' | 'allow';
+  wasmAllowList?: string[];
+  /** Adaptive catch-up delay floor in ms. */
+  catchUpIntervalMs?: number;
+  ledgerCloseTimeMs?: number;
 };
 
 export type IndexerDependencies = {
@@ -63,6 +78,16 @@ export type IndexerDependencies = {
   rpc: EventSource;
   config: IndexerConfig;
   onCidApplied?: (cid: string) => void | Promise<void>;
+  /** Optional cooperative stop signal (e.g. from the entrypoint). */
+  signal?: AbortSignal;
+  /** Called after every completed tick; `ok` is false when the tick failed. */
+  onTick?: (ok: boolean) => void;
+  /**
+   * When false, `createIndexer` does not schedule the first tick until
+   * `start()` is called. Entrypoints use this to finish wiring health and locks
+   * before polling begins.
+   */
+  autoStart?: boolean;
 };
 
 export type PageResult = {
@@ -709,6 +734,7 @@ async function storeEvent(
   // contract_events is range-partitioned on ledger; the primary key is
   // (ledger, id) and a separate unique index on id preserves idempotent
   // inserts. ON CONFLICT (id) targets that unique index.
+  const { toid, txOrder, opOrder, eventIndex } = parseEventId(event.id);
   const inserted = await client.query(
     `INSERT INTO contract_events
        (id, ledger, ledger_closed_at, tx_hash, contract_id, topic, topic_xdr, value_xdr, data, status, error,
@@ -734,13 +760,10 @@ async function storeEvent(
       eventIndex,
     ]
   );
-  return new Set(rows.map((row) => row.id));
-}
-
-  if (inserted.rowCount === 0) return { outcome: 'duplicate', tags: [] };
+  if (inserted.rowCount === 0) return 'duplicate';
   if (!decoded) {
     if (error) logger.warn('Rejected malformed contract event', { id: event.id, topic, error });
-    return { outcome: status as 'ignored' | 'rejected', tags: [] };
+    return status as 'ignored' | 'rejected';
   }
 
   await client.query('SAVEPOINT apply_event');
@@ -748,19 +771,17 @@ async function storeEvent(
     await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
     await enqueueOutbox(client, event, decoded);
     await client.query('RELEASE SAVEPOINT apply_event');
-    return { outcome: 'applied', tags: cacheTagsFor(decoded) };
+    return 'applied';
   } catch (err) {
     if (!isDeterministicDbError(err)) throw err;
     await client.query('ROLLBACK TO SAVEPOINT apply_event');
     const message = err instanceof Error ? err.message : String(err);
     await client.query(
-      network
-        ? "UPDATE contract_events SET status = 'rejected', error = $3 WHERE network = $1 AND id = $2"
-        : "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
-      network ? [network, event.id, message] : [event.id, message]
+      "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
+      [event.id, message]
     );
     logger.warn('Rejected contract event the database refused', { id: event.id, topic, error: message });
-    return { outcome: 'rejected', tags: [] };
+    return 'rejected';
   }
 }
 
@@ -1127,6 +1148,8 @@ export async function pollOnce(deps: IndexerDependencies): Promise<{ events: num
   return { events: discarded ? 0 : page.events.length, result };
 }
 export type RunningIndexer = {
+  /** Begin polling. Idempotent; called by the entrypoint after startup wiring. */
+  start: () => void;
   /** Stop polling; resolves once any in-flight poll has finished. */
   stop: () => Promise<void>;
 };
@@ -1333,9 +1356,11 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
         if (polled.events < deps.config.pageLimit) break; // caught up
       }
       failures = 0;
+      deps.onTick?.(true);
     } catch (err) {
       if (isAbortError(err) || stopped) return; // shutting down: no error state, no retry
       failures++;
+      deps.onTick?.(false);
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof FatalDbError) {
         stopped = true;
@@ -1415,15 +1440,25 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
   };
   deps.signal?.addEventListener('abort', onAbort, { once: true });
 
-  logger.info('Indexer started', {
-    contractId: deps.config.contractId,
-    pollIntervalMs: deps.config.pollIntervalMs,
-    pageLimit: deps.config.pageLimit,
-    maxPagesPerTick: maxPages,
-  });
-  schedule(0);
+  let started = false;
+  const start = () => {
+    if (started || stopped) return;
+    started = true;
+    logger.info('Indexer started', {
+      contractId: deps.config.contractId,
+      pollIntervalMs: deps.config.pollIntervalMs,
+      pageLimit: deps.config.pageLimit,
+      maxPagesPerTick: maxPages,
+    });
+    schedule(0);
+  };
+
+  if (deps.autoStart !== false) {
+    start();
+  }
 
   return {
+    start,
     stop: async () => {
       stopped = true;
       if (timer) clearTimeout(timer);

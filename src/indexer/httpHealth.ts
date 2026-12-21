@@ -50,7 +50,7 @@ export function loadHealthConfig(env: NodeJS.ProcessEnv = process.env): HealthCo
     pollIntervalMs: parsePositiveInt(env.INDEXER_POLL_INTERVAL_MS, 5000),
     tickWindowMultiplier: parsePositiveInt(
       env.INDEXER_TICK_WINDOW_MULTIPLIER,
-      DEFAULT_TICK_WINDOW_MULTIPLIER,
+      DEFAULT_TICK_WINDOW_MULTIPLIER
     ),
     staleAfterMs: parsePositiveInt(env.INDEXER_STALE_AFTER_MS, 300_000),
   };
@@ -67,9 +67,13 @@ export function createHealthState(): HealthState {
   };
 }
 
+export type HealthPhase = 'starting' | 'ok' | 'unhealthy';
+
 export interface HealthReport {
   ok: boolean;
   state: HealthState;
+  /** Lifecycle phase: `starting` until the first successful tick. */
+  status: HealthPhase;
   /** Reason the check failed, if any. */
   reason?: string;
   /** Age of the last tick in ms, or null if none. */
@@ -92,22 +96,22 @@ function ageOf(timestamp: number | null, now: number): number | null {
 export function evaluateHealth(
   state: HealthState,
   config: HealthConfig,
-  now: number = Date.now(),
+  now: number = Date.now()
 ): HealthReport {
   const tickAgeMs = ageOf(state.lastTickAt, now);
   const pageAgeMs = ageOf(state.lastPageAt, now);
   const windowMs = config.pollIntervalMs * config.tickWindowMultiplier;
 
   if (state.halted) {
-    return { ok: false, state, reason: 'halted', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'halted', tickAgeMs, pageAgeMs };
   }
   if (tickAgeMs === null) {
-    return { ok: false, state, reason: 'no-tick-yet', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'starting', reason: 'starting', tickAgeMs, pageAgeMs };
   }
   if (tickAgeMs > windowMs) {
-    return { ok: false, state, reason: 'tick-stale', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'tick-stale', tickAgeMs, pageAgeMs };
   }
-  return { ok: true, state, tickAgeMs, pageAgeMs };
+  return { ok: true, state, status: 'ok', tickAgeMs, pageAgeMs };
 }
 
 /**
@@ -117,21 +121,23 @@ export function evaluateHealth(
 export function evaluateReadiness(
   state: HealthState,
   config: HealthConfig,
-  now: number = Date.now(),
+  now: number = Date.now()
 ): HealthReport {
   const tickAgeMs = ageOf(state.lastTickAt, now);
   const pageAgeMs = ageOf(state.lastPageAt, now);
 
   if (state.halted) {
-    return { ok: false, state, reason: 'halted', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'halted', tickAgeMs, pageAgeMs };
   }
   if (pageAgeMs === null) {
-    return { ok: false, state, reason: 'no-page-yet', tickAgeMs, pageAgeMs };
+    // Until the first successful tick the process is still starting, not
+    // unhealthy: readiness must stay false so no traffic is routed here.
+    return { ok: false, state, status: 'starting', reason: 'starting', tickAgeMs, pageAgeMs };
   }
   if (pageAgeMs > config.staleAfterMs) {
-    return { ok: false, state, reason: 'page-stale', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'page-stale', tickAgeMs, pageAgeMs };
   }
-  return { ok: true, state, tickAgeMs, pageAgeMs };
+  return { ok: true, state, status: 'ok', tickAgeMs, pageAgeMs };
 }
 
 /**
@@ -213,7 +219,7 @@ function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): 
 export function startHealthServer(
   tracker: HealthTracker,
   port: number = parsePositiveInt(process.env.INDEXER_HTTP_PORT, 8081),
-  host: string = '0.0.0.0',
+  host: string = '0.0.0.0'
 ): Promise<HealthServer> {
   const server = http.createServer((req, res) => {
     const url = req.url ?? '/';

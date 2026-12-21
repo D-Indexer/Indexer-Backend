@@ -223,6 +223,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         [event.templateId]
       );
       return;
+    }
 
     case 'port_mint': {
       // mint_portfolio also sets the owner's selected template.
@@ -302,6 +303,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         [cid, event.eventId, at]
       );
       return;
+    }
 
     default: {
       // Exhaustiveness check: if a new topic is added to DecodedEvent without a
