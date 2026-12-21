@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { sendProblem } from '../http/errors';
 
 /**
  * Minimal queryable interface so tests can inject a fake DB / clock.
@@ -100,7 +101,7 @@ export function createUploadQuotaMiddleware(deps: UploadQuotaDeps) {
   return async function uploadQuotaMiddleware(
     req: Request,
     res: Response,
-    next: NextFunction,
+    next: NextFunction
   ): Promise<void> {
     try {
       const now = clock();
@@ -111,15 +112,20 @@ export function createUploadQuotaMiddleware(deps: UploadQuotaDeps) {
       const buffer = getUploadBuffer(req);
       if (buffer) {
         const contentHash = hashContent(buffer);
-        const blockRes = await db.query(
-          `SELECT 1 FROM content_blocklist WHERE content_hash = $1 LIMIT 1`,
-          [contentHash],
-        );
+        const blockRes = await db.query(`SELECT 1 FROM content_blocklist WHERE content_hash = $1 LIMIT 1`, [
+          contentHash,
+        ]);
         if (blockRes.rows.length > 0) {
-          res.status(403).json({
-            error: 'content_blocked',
-            message: 'This content is not permitted on this node.',
-          });
+          sendProblem(
+            res,
+            {
+              code: 'forbidden',
+              status: 403,
+              detail: 'This content is not permitted on this node.',
+              extensions: { reason: 'content_blocked' },
+            },
+            req.id ?? ''
+          );
           return;
         }
       }
@@ -132,7 +138,7 @@ export function createUploadQuotaMiddleware(deps: UploadQuotaDeps) {
         `SELECT bytes_uploaded, file_count
            FROM upload_usage
           WHERE client_hash = $1 AND day = $2`,
-        [clientHash, dayStart.toISOString()],
+        [clientHash, dayStart.toISOString()]
       );
 
       const currentBytes = usageRes.rows.length > 0 ? Number(usageRes.rows[0].bytes_uploaded) : 0;
@@ -141,28 +147,28 @@ export function createUploadQuotaMiddleware(deps: UploadQuotaDeps) {
       const incomingBytes = buffer ? buffer.length : 0;
       const incomingFiles = 1;
 
-      const byteExceeded =
-        config.dailyByteQuota > 0 && currentBytes + incomingBytes > config.dailyByteQuota;
-      const fileExceeded =
-        config.dailyFileQuota > 0 && currentFiles + incomingFiles > config.dailyFileQuota;
+      const byteExceeded = config.dailyByteQuota > 0 && currentBytes + incomingBytes > config.dailyByteQuota;
+      const fileExceeded = config.dailyFileQuota > 0 && currentFiles + incomingFiles > config.dailyFileQuota;
 
       if (byteExceeded || fileExceeded) {
         const retryAfter = Math.max(0, Math.ceil((resetAt.getTime() - now) / 1000));
-        res.setHeader('Retry-After', String(retryAfter));
-        res.status(429).json({
-          error: 'upload_quota_exceeded',
-          message: 'Daily upload quota exceeded.',
-          resetAt: resetAt.toISOString(),
-          retryAfter,
-          quota: {
-            bytes: config.dailyByteQuota,
-            files: config.dailyFileQuota,
+        sendProblem(
+          res,
+          {
+            code: 'rate_limited',
+            status: 429,
+            detail: 'Daily upload quota exceeded.',
+            headers: { 'Retry-After': String(retryAfter) },
+            extensions: {
+              reason: 'upload_quota_exceeded',
+              resetAt: resetAt.toISOString(),
+              retryAfter,
+              quota: { bytes: config.dailyByteQuota, files: config.dailyFileQuota },
+              usage: { bytes: currentBytes, files: currentFiles },
+            },
           },
-          usage: {
-            bytes: currentBytes,
-            files: currentFiles,
-          },
-        });
+          req.id ?? ''
+        );
         return;
       }
 
@@ -175,7 +181,7 @@ export function createUploadQuotaMiddleware(deps: UploadQuotaDeps) {
               bytes_uploaded = upload_usage.bytes_uploaded + EXCLUDED.bytes_uploaded,
               file_count = upload_usage.file_count + EXCLUDED.file_count
          RETURNING bytes_uploaded, file_count`,
-        [clientHash, dayStart.toISOString(), incomingBytes, incomingFiles],
+        [clientHash, dayStart.toISOString(), incomingBytes, incomingFiles]
       );
 
       if (updated.rows.length > 0) {

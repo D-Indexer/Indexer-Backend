@@ -1,7 +1,7 @@
 {
   "name": "d-indexer-backend",
   "version": "1.0.0",
-  "description": "Core API and indexing engine for Folder — handles off-chain data, IPFS uploads, metadata caching, and Stellar ledger hooks",
+  "description": "Core API and indexing engine for Folder \u2014 handles off-chain data, IPFS uploads, metadata caching, and Stellar ledger hooks",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -24,7 +24,8 @@
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write . && eslint --fix .",
     "check": "npm run typecheck && npm run lint && npm test",
-    "db:migrate": "tsx src/db/migrate.ts"
+    "db:migrate": "tsx src/db/migrate.ts",
+    "docs:errors": "tsx scripts/gen-error-docs.ts"
   },
   "dependencies": {
     "@stellar/stellar-base": "12.1.1",

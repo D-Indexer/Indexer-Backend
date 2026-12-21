@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { Request, Response, NextFunction, RequestHandler } from 'express';
 import pool from '../db/client';
 import { logger } from '../utils/logger';
+import { sendProblem } from '../http/errors';
 
 /** Max key length mirrors x-request-id constraints. */
 const VALID_IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -39,7 +40,11 @@ export function idempotency(ttlHours = 24): RequestHandler {
     if (!keyHeader) return next();
 
     if (!VALID_IDEMPOTENCY_KEY.test(keyHeader)) {
-      res.status(400).json({ error: 'Invalid Idempotency-Key format', requestId: req.id });
+      sendProblem(
+        res,
+        { code: 'bad_request', status: 400, detail: 'Invalid Idempotency-Key format' },
+        req.id ?? ''
+      );
       return;
     }
 
@@ -62,19 +67,29 @@ export function idempotency(ttlHours = 24): RequestHandler {
 
         // Concurrent duplicate: first request still in progress
         if (row.in_progress) {
-          res.status(409).json({
-            error: 'A request with this Idempotency-Key is already in progress',
-            requestId: req.id,
-          });
+          sendProblem(
+            res,
+            {
+              code: 'conflict',
+              status: 409,
+              detail: 'A request with this Idempotency-Key is already in progress',
+            },
+            req.id ?? ''
+          );
           return;
         }
 
         // Fingerprint mismatch: different payload with same key
         if (row.fingerprint !== fingerprint) {
-          res.status(422).json({
-            error: 'Idempotency-Key reused with a different request payload',
-            requestId: req.id,
-          });
+          sendProblem(
+            res,
+            {
+              code: 'unprocessable_entity',
+              status: 422,
+              detail: 'Idempotency-Key reused with a different request payload',
+            },
+            req.id ?? ''
+          );
           return;
         }
 
