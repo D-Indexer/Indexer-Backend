@@ -56,6 +56,8 @@ export interface DoctorDeps {
   kubo: KuboProbe;
   /** Query indexer state. */
   indexer: IndexerProbe;
+  /** Query pin replication state (issue #378). */
+  replication: ReplicationProbe;
   /** Clock for deterministic timing in tests. */
   now: () => number;
 }
@@ -82,6 +84,41 @@ export interface RpcProbe {
 export interface KuboProbe {
   reachable(): Promise<{ version: string }>;
   authOk(): Promise<boolean>;
+  /**
+   * Inspect Kubo's reprovider configuration (issue #380).
+   * Returns whether the reprovider is enabled and announcing to the DHT.
+   */
+  reproviderConfig?(): Promise<ReproviderConfig>;
+}
+
+export interface ReproviderConfig {
+  /** Whether the reprovider is enabled at all. */
+  enabled: boolean;
+  /** Announce strategy, e.g. "all", "pinned", "roots", "none". */
+  strategy: string;
+  /** Interval string as reported by Kubo, e.g. "12h". */
+  interval?: string;
+}
+
+export interface ReplicationProbe {
+  /**
+   * Report CIDs whose pinned provider count is below the replication target
+   * (issue #378). `target` is the configured IPFS_REPLICATION value.
+   */
+  underReplicated(target: number): Promise<UnderReplicatedReport>;
+}
+
+export interface UnderReplicatedReport {
+  /** Configured replication target (IPFS_REPLICATION). */
+  target: number;
+  /** Total CIDs tracked in pin_replicas. */
+  totalCids: number;
+  /** CIDs with fewer pinned providers than the target. */
+  underReplicated: Array<{
+    cid: string;
+    pinnedProviders: number;
+    expectedProviders: number;
+  }>;
 }
 
 export interface IndexerProbe {
@@ -170,7 +207,17 @@ export function createDefaultDeps(env: NodeJS.ProcessEnv): DoctorDeps {
     rpc: createDefaultRpcProbe(env),
     kubo: createDefaultKuboProbe(env),
     indexer: createDefaultIndexerProbe(env),
+    replication: createDefaultReplicationProbe(env),
   };
+}
+
+/** Parse IPFS_REPLICATION, defaulting to 1 (primary only). */
+export function parseReplicationTarget(env: NodeJS.ProcessEnv): number {
+  const raw = env.IPFS_REPLICATION;
+  if (!raw || raw.trim() === '') return 1;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 1;
+  return parsed;
 }
 
 const REQUIRED_ENV = [
@@ -318,6 +365,57 @@ function createDefaultKuboProbe(env: NodeJS.ProcessEnv): KuboProbe {
     async authOk() {
       const res = await fetch(`${base}/api/v0/id`, { method: 'POST', headers });
       return res.ok;
+    },
+    async reproviderConfig() {
+      const res = await fetch(
+        `${base}/api/v0/config?arg=Reprovider.Strategy`,
+        { method: 'POST', headers },
+      );
+      if (!res.ok) throw new Error(`Kubo HTTP ${res.status}`);
+      const body = (await res.json()) as any;
+      const strategy = String(body?.Key ?? body?.Value ?? 'unknown');
+      const enabled = strategy !== 'none' && strategy !== 'unknown';
+      return { enabled, strategy };
+    },
+  };
+}
+
+function createDefaultReplicationProbe(env: NodeJS.ProcessEnv): ReplicationProbe {
+  const pg = loadOptional<{ Client: new (cfg: { connectionString: string }) => any }>('pg');
+  const connectionString = env.DATABASE_URL ?? '';
+  const getClient = async () => {
+    if (!pg) throw new Error('pg module not installed');
+    const client = new pg.Client({ connectionString });
+    await client.connect();
+    return client;
+  };
+  return {
+    async underReplicated(target: number) {
+      const client = await getClient();
+      try {
+        const res = await client.query(
+          `SELECT cid,
+                  COUNT(*) FILTER (WHERE status = 'pinned') AS pinned_providers
+             FROM pin_replicas
+            GROUP BY cid`,
+        );
+        const rows: Array<{ cid: string; pinned_providers: string | number }> =
+          res.rows ?? [];
+        const underReplicated = rows
+          .map((row) => ({
+            cid: String(row.cid),
+            pinnedProviders: Number(row.pinned_providers ?? 0),
+            expectedProviders: target,
+          }))
+          .filter((row) => row.pinnedProviders < target);
+        return {
+          target,
+          totalCids: rows.length,
+          underReplicated,
+        };
+      } finally {
+        await client.end();
+      }
     },
   };
 }
@@ -549,6 +647,60 @@ export const checks: Check[] = [
         };
       }
       return { status: 'pass', message: 'Kubo auth accepted' };
+    },
+  },
+  {
+    id: 'kubo.reprovider',
+    name: 'Kubo reprovider configuration',
+    async run({ deps }) {
+      if (!deps.kubo.reproviderConfig) {
+        return {
+          status: 'skip',
+          message: 'reprovider probe not available',
+        };
+      }
+      const cfg = await deps.kubo.reproviderConfig();
+      const details = { ...cfg };
+      if (!cfg.enabled) {
+        return {
+          status: 'warn',
+          message: `reprovider disabled (strategy=${cfg.strategy})`,
+          hint: 'Enable the reprovider (Reprovider.Strategy=all or pinned) so pinned CIDs are announced to the DHT.',
+          details,
+        };
+      }
+      return {
+        status: 'pass',
+        message: `reprovider enabled (strategy=${cfg.strategy})`,
+        details,
+      };
+    },
+  },
+  {
+    id: 'ipfs.replication',
+    name: 'IPFS pin replication',
+    async run({ env, deps }) {
+      const target = parseReplicationTarget(env);
+      const report = await deps.replication.underReplicated(target);
+      const details = {
+        target: report.target,
+        totalCids: report.totalCids,
+        underReplicatedCount: report.underReplicated.length,
+        underReplicated: report.underReplicated.slice(0, 20),
+      };
+      if (report.underReplicated.length > 0) {
+        return {
+          status: 'warn',
+          message: `${report.underReplicated.length} of ${report.totalCids} CID(s) under-replicated (target=${target})`,
+          hint: 'Run the replication reconciler; check secondary providers are reachable.',
+          details,
+        };
+      }
+      return {
+        status: 'pass',
+        message: `all ${report.totalCids} CID(s) replicated to ${target} provider(s)`,
+        details,
+      };
     },
   },
   {

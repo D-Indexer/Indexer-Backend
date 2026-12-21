@@ -20,8 +20,17 @@
 //
 // The runner is intentionally small and dependency-light. It relies on a
 // `pg`-compatible Pool passed in by the caller.
+//
+// Built-in jobs registered by `registerDefaultJobs()`:
+//  - `ipfs-pin-replication` (#378): replicates pins to secondary providers
+//    tracked in `pin_replicas`, retrying with exponential backoff.
+//  - `ipfs-retrievability-monitor` (#380): samples on-chain-referenced CIDs
+//    and checks retrievability via public gateways and DHT provider lookups,
+//    recording a time series and alerting when retrievability drops.
 
 import type { Pool, PoolClient } from 'pg';
+import { reconcilePinReplicas } from '../ipfs/reconcile';
+import { monitorRetrievability } from '../ipfs/reconcile';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -111,6 +120,53 @@ export function registerJob(def: JobDefinition): void {
 
 export function clearJobs(): void {
   registry.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Built-in jobs (#378, #380)
+// ---------------------------------------------------------------------------
+
+export const PIN_REPLICATION_JOB = 'ipfs-pin-replication';
+export const RETRIEVABILITY_MONITOR_JOB = 'ipfs-retrievability-monitor';
+
+/**
+ * Registers the built-in IPFS background jobs. Idempotent: re-registering
+ * overwrites the definition in the in-memory registry.
+ *
+ * Both jobs are queue-only (no cron) by default; they are enqueued by the
+ * upload path / scheduler. Pass `cron` overrides to schedule them.
+ */
+export function registerDefaultJobs(opts?: {
+  replicationCron?: string;
+  retrievabilityCron?: string;
+}): void {
+  registerJob({
+    name: PIN_REPLICATION_JOB,
+    cron: opts?.replicationCron,
+    maxAttempts: 8,
+    backoffBaseMs: 5_000,
+    backoffMaxMs: 30 * 60 * 1000,
+    concurrency: 1,
+    leaseMs: 120_000,
+    handler: async (ctx) => {
+      if (!runnerPool) throw new Error('runner pool is not initialized');
+      await reconcilePinReplicas(runnerPool, { jobRunId: ctx.runId });
+    },
+  });
+
+  registerJob({
+    name: RETRIEVABILITY_MONITOR_JOB,
+    cron: opts?.retrievabilityCron,
+    maxAttempts: 3,
+    backoffBaseMs: 10_000,
+    backoffMaxMs: 10 * 60 * 1000,
+    concurrency: 1,
+    leaseMs: 120_000,
+    handler: async (ctx) => {
+      if (!runnerPool) throw new Error('runner pool is not initialized');
+      await monitorRetrievability(runnerPool, { jobRunId: ctx.runId });
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -411,6 +467,47 @@ export async function ensureSchema(pool: Pool): Promise<void> {
       ON job_runs (job_name, status)
       WHERE status = 'running';
   `);
+
+  // #378: per-provider pin replication status.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS pin_replicas (
+      id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      cid               TEXT NOT NULL,
+      provider          TEXT NOT NULL,
+      status            TEXT NOT NULL DEFAULT 'pending',
+      attempts          INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+      last_error        TEXT,
+      pinned_at         TIMESTAMPTZ,
+      created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+      UNIQUE (cid, provider)
+    );
+
+    CREATE INDEX IF NOT EXISTS pin_replicas_due_idx
+      ON pin_replicas (status, next_attempt_at)
+      WHERE status IN ('pending', 'retrying');
+  `);
+
+  // #380: retrievability time series per CID class.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS retrievability_samples (
+      id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      cid               TEXT NOT NULL,
+      cid_class         TEXT NOT NULL,
+      sampled_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+      gateway_ok        BOOLEAN NOT NULL DEFAULT false,
+      dht_ok            BOOLEAN NOT NULL DEFAULT false,
+      retrievable       BOOLEAN NOT NULL DEFAULT false,
+      details           JSONB
+    );
+
+    CREATE INDEX IF NOT EXISTS retrievability_samples_cid_idx
+      ON retrievability_samples (cid, sampled_at DESC);
+
+    CREATE INDEX IF NOT EXISTS retrievability_samples_class_idx
+      ON retrievability_samples (cid_class, sampled_at DESC);
+  `);
 }
 
 async function syncJobDefinitions(pool: Pool): Promise<void> {
@@ -426,6 +523,36 @@ async function syncJobDefinitions(pool: Pool): Promise<void> {
       [def.name, def.cron ?? null, def.maxAttempts ?? 5, def.concurrency ?? 1],
     );
   }
+}
+
+/**
+ * Enqueues a single run of a registered job (idempotent per `dedupeKey` when
+ * provided). Used by upload paths to trigger replication/monitoring.
+ */
+export async function enqueueJob(
+  pool: Pool,
+  name: string,
+  opts?: { runAt?: Date; dedupeKey?: string },
+): Promise<void> {
+  if (!registry.has(name)) {
+    throw new Error(`job ${name} is not registered`);
+  }
+  const runAt = opts?.runAt ?? new Date();
+  if (opts?.dedupeKey) {
+    // Reuse scheduled_for as the dedupe key so the unique index prevents
+    // duplicate enqueues for the same logical trigger.
+    await pool.query(
+      `INSERT INTO job_runs (job_name, scheduled_for, status, run_at)
+       VALUES ($1, $2, 'pending', $3)
+       ON CONFLICT (job_name, scheduled_for) DO NOTHING`,
+      [name, opts.dedupeKey, runAt],
+    );
+    return;
+  }
+  await pool.query(
+    `INSERT INTO job_runs (job_name, status, run_at) VALUES ($1, 'pending', $2)`,
+    [name, runAt],
+  );
 }
 
 // ---------------------------------------------------------------------------

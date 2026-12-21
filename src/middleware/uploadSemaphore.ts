@@ -2,16 +2,18 @@ import { Request, Response, NextFunction } from 'express';
 
 /**
  * Process-wide counting semaphore used to bound the number of concurrent
- * in-memory uploads. Each upload buffers up to 10 MB in memory (via
- * `multer.memoryStorage()`) and then copies it into a `Blob`/`FormData`, so
- * unbounded concurrency can exhaust the heap and get the container OOM-killed.
+ * uploads. Uploads are streamed directly to Kubo (busboy pipeline) rather than
+ * buffered in memory, so the limit no longer protects the heap from per-file
+ * buffers. Instead it bounds the number of simultaneous streaming pipelines
+ * and, in particular, the number of bounded temp-file spools used for
+ * sanitisation paths that need the full file (images, PDFs).
  *
- * The semaphore is acquired *before* multer starts buffering. When saturated,
+ * The semaphore is acquired *before* the request body is read. When saturated,
  * we respond `503` with `Retry-After` and destroy the socket without reading
  * the request body, so we don't pay the cost of draining it.
  */
 
-const DEFAULT_UPLOAD_MAX_CONCURRENT = 4;
+const DEFAULT_UPLOAD_MAX_CONCURRENT = 16;
 
 function resolveMaxConcurrent(): number {
   const raw = process.env.UPLOAD_MAX_CONCURRENT;
@@ -62,9 +64,9 @@ export function releaseUploadSlot(): void {
 /**
  * Express middleware that gates uploads behind the process-wide semaphore.
  *
- * Must run *before* multer so we never start buffering a body we can't serve.
- * On saturation we respond `503` with `Retry-After` and destroy the socket
- * without reading the body.
+ * Must run *before* the body is parsed so we never start streaming a body we
+ * can't serve. On saturation we respond `503` with `Retry-After` and destroy
+ * the socket without reading the body.
  */
 export function uploadSemaphore(
   req: Request,
@@ -97,9 +99,14 @@ export function uploadSemaphore(
     releaseUploadSlot();
   };
 
-  // Release the slot once the response is fully sent or the connection closes.
+  // Release the slot once the response is fully sent, the connection closes,
+  // or the request stream is aborted/closed (e.g. oversize abort, client
+  // disconnect, or a Kubo-side failure tearing down the pipeline).
   res.once('finish', release);
   res.once('close', release);
+  req.once('aborted', release);
+  req.once('close', release);
+  req.once('error', release);
 
   next();
 }
