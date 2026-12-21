@@ -209,8 +209,10 @@ the earliest indexed ledger or after `last_ledger` are rejected with `400`.
 
 - **Network isolation.** Each process derives a SHA-256 network id from
   `STELLAR_NETWORK_PASSPHRASE`. Database primary keys for events and read-model rows include
-  that network id. API selection uses `X-Stellar-Network`, then a `testnet` subdomain/path
-  prefix, then `API_NETWORK_DEFAULT`; every read is filtered by the selected network.
+  that network id. API selection uses `?network=`, then `X-Stellar-Network`, then a `testnet`
+  subdomain/path prefix, then `API_NETWORK_DEFAULT`; every read is filtered by the selected network.
+  Responses carry `Vary: X-Stellar-Network, X-Forwarded-Host`, and the network is part of ETags
+  and surrogate keys, so a shared cache never serves one network's response for another.
 - **Multiple contracts.** `FOLDER_CONTRACT_IDS` is an ordered, comma-separated contract list.
   `FOLDER_CONTRACT_IDS=C1:ledger,C2:ledger` and `FOLDER_CONTRACT_START_LEDGERS=C1=ledger,C2=ledger`
   provide per-contract starting ledgers. The RPC receives all contracts in one filter and

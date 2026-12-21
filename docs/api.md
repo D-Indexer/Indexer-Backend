@@ -105,6 +105,21 @@ Every response carries an `x-request-id` header, also echoed as `requestId` in e
 and server logs. Send your own `x-request-id` (1–128 characters of `A-Z a-z 0-9 . _ : -`)
 to correlate; anything else is replaced with a UUID.
 
+### Choosing a network
+
+When one deployment serves several networks, pick one per request:
+
+- `?network=testnet` (recommended): the network is part of the URL, so every cache keeps
+  networks apart, including CDNs that ignore `Vary`.
+- `X-Stellar-Network: testnet`: same values, sent as a header. `?network=` wins if both are set.
+- a `testnet.` subdomain.
+
+The value is a network name (`testnet`, `mainnet`, `futurenet`, `local`), a passphrase, or a
+network id (SHA-256 of the passphrase, in hex). Without one, the deployment's default is used.
+
+Responses send `Vary: X-Stellar-Network, X-Forwarded-Host`, and ETags differ between networks. If
+your CDN ignores `Vary`, use `?network=` or add both headers to its cache key.
+
 ### Validation rules
 
 - `:address` is a Stellar strkey: `G…` (account) or `C…` (contract), 56 characters.
