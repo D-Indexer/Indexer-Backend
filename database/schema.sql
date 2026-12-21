@@ -266,3 +266,101 @@ DROP TRIGGER IF EXISTS trg_feature_flags_changed ON feature_flags;
 CREATE TRIGGER trg_feature_flags_changed
   AFTER INSERT OR UPDATE OR DELETE ON feature_flags
   FOR EACH ROW EXECUTE FUNCTION notify_feature_flags_changed();
+
+-- Perceptual denylist (#377): 64-bit perceptual hashes (pHash/dHash) of images
+-- that must be rejected even when re-encoded, resized or slightly cropped.
+-- `hash` is stored as bit(64) so Hamming distance can be computed with
+-- bit_count(hash # $1) and indexed with a btree for exact lookups.
+CREATE TABLE IF NOT EXISTS perceptual_denylist (
+  id           BIGSERIAL PRIMARY KEY,
+  hash         BIT(64) NOT NULL UNIQUE,
+  algorithm    TEXT NOT NULL DEFAULT 'phash',
+  reason       TEXT,
+  reference    TEXT,
+  created_by   TEXT,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_perceptual_denylist_hash
+  ON perceptual_denylist (hash);
+
+-- Audit trail for perceptual denylist decisions (adds, removals and rejected
+-- uploads). Kept append-only so moderation actions remain reviewable.
+CREATE TABLE IF NOT EXISTS perceptual_denylist_audit (
+  id             BIGSERIAL PRIMARY KEY,
+  action         TEXT NOT NULL CHECK (action IN ('add', 'remove', 'reject')),
+  hash           BIT(64),
+  matched_hash   BIT(64),
+  distance       INTEGER,
+  cid            TEXT,
+  actor          TEXT,
+  detail         JSONB,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_perceptual_denylist_audit_hash
+  ON perceptual_denylist_audit (hash);
+CREATE INDEX IF NOT EXISTS idx_perceptual_denylist_audit_created_at
+  ON perceptual_denylist_audit (created_at);
+
+-- Perceptual hash of each accepted upload, so uploads can be matched against
+-- the denylist and re-checked if the denylist changes (#377, #379).
+CREATE TABLE IF NOT EXISTS upload_records (
+  cid           TEXT PRIMARY KEY,
+  perceptual_hash BIT(64),
+  content_type  TEXT,
+  size_bytes    BIGINT,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE upload_records ADD COLUMN IF NOT EXISTS perceptual_hash BIT(64);
+ALTER TABLE upload_records ADD COLUMN IF NOT EXISTS content_type TEXT;
+ALTER TABLE upload_records ADD COLUMN IF NOT EXISTS size_bytes BIGINT;
+
+CREATE INDEX IF NOT EXISTS idx_upload_records_perceptual_hash
+  ON upload_records (perceptual_hash) WHERE perceptual_hash IS NOT NULL;
+
+-- Pin replication tracking (#378): one row per (cid, provider) with retry
+-- state for asynchronous secondary pins.
+CREATE TABLE IF NOT EXISTS pin_replicas (
+  cid            TEXT NOT NULL,
+  provider       TEXT NOT NULL,
+  status         TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending', 'pinned', 'failed', 'unpinned')),
+  attempts       INTEGER NOT NULL DEFAULT 0,
+  last_error     TEXT,
+  next_retry_at  TIMESTAMPTZ,
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (cid, provider)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pin_replicas_status
+  ON pin_replicas (status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_pin_replicas_cid
+  ON pin_replicas (cid);
+
+-- Retrievability samples (#380): time series of public gateway / DHT provider
+-- checks for on-chain-referenced CIDs.
+CREATE TABLE IF NOT EXISTS retrievability_samples (
+  id              BIGSERIAL PRIMARY KEY,
+  cid             TEXT NOT NULL,
+  cid_class       TEXT NOT NULL DEFAULT 'unknown',
+  gateway         TEXT,
+  provider_found  BOOLEAN,
+  reachable       BOOLEAN,
+  latency_ms      INTEGER,
+  checked_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_retrievability_samples_cid_checked
+  ON retrievability_samples (cid, checked_at DESC);
+CREATE INDEX IF NOT EXISTS idx_retrievability_samples_class_checked
+  ON retrievability_samples (cid_class, checked_at DESC);
+
+-- Threshold configuration for retrievability alerts (#380).
+CREATE TABLE IF NOT EXISTS retrievability_thresholds (
+  cid_class       TEXT PRIMARY KEY,
+  min_success_rate DOUBLE PRECISION NOT NULL DEFAULT 0.95,
+  window_minutes  INTEGER NOT NULL DEFAULT 60,
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
