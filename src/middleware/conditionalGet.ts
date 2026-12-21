@@ -22,6 +22,16 @@ export function collectionEtag(items: Array<{ marker: string | Date | null | und
   return resourceEtag(`count=${items.length};newest=${newest ?? 'none'}`);
 }
 
+/**
+ * Tie an ETag to the selected network. The same entity can have the same change
+ * marker on two networks, and a cache revalidating with the wrong network's ETag
+ * must not get a 304.
+ */
+function networkEtag(etag: string, res: Response): string {
+  const network: unknown = res.locals['network'];
+  return typeof network === 'string' ? etag.replace(/"$/, `-${network.slice(0, 16)}"`) : etag;
+}
+
 function etagMatches(header: string, etag: string): boolean {
   if (header.trim() === '*') return true;
   return header
@@ -39,11 +49,20 @@ function notModifiedSince(header: string, lastModified: Date): boolean {
 
 /**
  * Conditional GET for read endpoints: sets `Cache-Control`, `ETag` and
- * `Last-Modified`, and answers `304 Not Modified` (no body) when the client's
- * `If-None-Match` / `If-Modified-Since` still matches.
+ * `Last-Modified`, and sets the status to `304 Not Modified` when the client's
+ * `If-None-Match` / `If-Modified-Since` still matches. The caller sends the
+ * response as usual; Express drops the body of a 304.
  */
-export function conditionalGet(etag: string, lastModified: Date | null, req: Request, res: Response): void {
+export function conditionalGet(
+  entityEtag: string,
+  lastModified: Date | null,
+  req: Request,
+  res: Response
+): void {
   const env = getEnv();
+  const etag = networkEtag(entityEtag, res);
+  // Append: the network middleware and CORS have already added their own fields.
+  res.vary('Origin');
   res.setHeader(
     'Cache-Control',
     env.API_CACHE_MAX_AGE_S > 0
@@ -62,12 +81,7 @@ export function conditionalGet(etag: string, lastModified: Date | null, req: Req
       ? notModifiedSince(ifModifiedSince, lastModified)
       : false;
 
-  if (fresh) {
-    res.status(304).end();
-    return;
-  }
-
-  res.setHeader('Vary', 'Origin');
+  if (fresh) res.status(304);
 }
 
 /** `Cache-Control: no-store` for endpoints whose responses must never be cached. */

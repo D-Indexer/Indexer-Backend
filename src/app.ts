@@ -12,6 +12,7 @@ import { requestId } from './middleware/requestId';
 import { readConsistency } from './middleware/readConsistency';
 import { securityHeaders } from './middleware/securityHeaders';
 import { noStore } from './middleware/conditionalGet';
+import { networkMiddleware } from './middleware/network';
 import { AppEnv } from './config/env';
 import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
 
