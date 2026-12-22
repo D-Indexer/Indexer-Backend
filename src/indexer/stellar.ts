@@ -3,6 +3,7 @@ import { Contract, xdr } from '@stellar/stellar-sdk';
 import { decodeEvent, decodeTopic, DecodedEvent, EventDecodeError } from './decode';
 import { applyEvent, reapplyOrphans } from './handlers';
 import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent } from './rpc';
+import { DEFAULT_MAX_PAGE_BYTES, getEffectivePageLimit, splitByBytes, withAdaptivePageLimit } from './pageBudget';
 import { logger } from '../utils/logger';
 import { runWithContext } from '../utils/context';
 
@@ -45,6 +46,8 @@ export type IndexerConfig = {
   startLedgers?: Record<string, number>;
   pollIntervalMs: number;
   pageLimit: number;
+  /** Approximate byte budget for one page. Defaults to DEFAULT_MAX_PAGE_BYTES. */
+  maxPageBytes?: number;
   /** First ledger to index when there is no saved cursor. Defaults to the RPC's oldest ledger. */
   startLedger?: number;
   onRetentionGap: RetentionGapPolicy;
@@ -734,8 +737,6 @@ async function storeEvent(
       eventIndex,
     ]
   );
-  return new Set(rows.map((row) => row.id));
-}
 
   if (inserted.rowCount === 0) return { outcome: 'duplicate', tags: [] };
   if (!decoded) {
@@ -795,13 +796,23 @@ async function enqueueOutbox(client: PoolClient, event: RawEvent, decoded: Decod
  * Events already stored (same RPC event id) are skipped, so replaying a page
  * after a crash or a manual cursor rewind is safe.
  */
-export async function processPage(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+export async function processPage(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  maxPageBytes = DEFAULT_MAX_PAGE_BYTES
+): Promise<PageResult> {
   return runWithContext({ pageId: page.cursor, cursor: page.cursor }, () =>
-    processPageInContext(db, contractId, page)
+    processPageInContext(db, contractId, page, maxPageBytes)
   );
 }
 
-async function processPageInContext(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+async function processPageInContext(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  maxPageBytes: number
+): Promise<PageResult> {
   const result: PageResult = { applied: 0, ignored: 0, rejected: 0, duplicates: 0 };
   const affectedKeys = new Set<string>();
   const client = await db.connect();
@@ -817,23 +828,25 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       [STATE.version]
     );
     const expectedVersion = Number(rows[0]?.value ?? 0) || 0;
-    for (const event of page.events) {
-      if (event.contractId !== contractId) continue;
-      const outcome = await storeEvent(client, contractId, event);
-      if (outcome === 'applied') {
-        try {
-          const decoded = decodeEvent(event);
-          if (decoded && (decoded.topic === 'port_mint' || decoded.topic === 'port_upd')) {
-            appliedCids.add(decoded.ipfsCid);
+    for (const batch of splitByBytes(page.events, maxPageBytes)) {
+      for (const event of batch) {
+        if (event.contractId !== contractId) continue;
+        const outcome = await storeEvent(client, contractId, event);
+        if (outcome === 'applied') {
+          try {
+            const decoded = decodeEvent(event);
+            if (decoded && (decoded.topic === 'port_mint' || decoded.topic === 'port_upd')) {
+              appliedCids.add(decoded.ipfsCid);
+            }
+          } catch {
+            // The event is already handled by storeEvent; malformed events are recorded as rejected.
           }
-        } catch {
-          // The event is already handled by storeEvent; malformed events are recorded as rejected.
         }
-      }
-      if (outcome === 'duplicate') result.duplicates++;
-      else result[outcome]++;
-      if (outcome === 'applied') {
-        for (const key of affectedEntityKeys(event)) affectedKeys.add(key);
+        if (outcome === 'duplicate') result.duplicates++;
+        else result[outcome]++;
+        if (outcome === 'applied') {
+          for (const key of affectedEntityKeys(event)) affectedKeys.add(key);
+        }
       }
     }
     // The paging cursor encodes how far the RPC scanned (the chain tip for a
@@ -1109,7 +1122,7 @@ export async function pollOnce(deps: IndexerDependencies): Promise<{ events: num
   // the page is empty (e.g. a caught-up poll at the chain tip).
   await ensurePartitions(deps.db, Math.max(scannedLedger(page), page.latestLedger));
 
-  const result = await processPage(deps.db, deps.config.contractId, page);
+  const result = await processPage(deps.db, deps.config.contractId, page, deps.config.maxPageBytes);
   assertRejectionRate(result, deps.config);
   if (page.events.length > 0) {
     logger.info('Indexed events', {
@@ -1312,7 +1325,9 @@ function withDeadline<T>(
   });
 }
 
-export function createIndexer(deps: IndexerDependencies): RunningIndexer {
+export function createIndexer(baseDeps: IndexerDependencies): RunningIndexer {
+  const maxPageBytes = baseDeps.config.maxPageBytes ?? DEFAULT_MAX_PAGE_BYTES;
+  const deps = { ...baseDeps, rpc: withAdaptivePageLimit(baseDeps.rpc, baseDeps.db, maxPageBytes) };
   const maxPages = deps.config.maxPagesPerTick ?? 50;
   const tickTimeoutMs = deps.config.tickTimeoutMs ?? DEFAULT_TICK_TIMEOUT_MS;
   const shutdownTimeoutMs = deps.config.shutdownTimeoutMs ?? tickTimeoutMs;
@@ -1330,7 +1345,7 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       for (let page = 0; page < maxPages && !stopped; page++) {
         const polled = await pollOnce(deps);
         lag = polled.lag;
-        if (polled.events < deps.config.pageLimit) break; // caught up
+        if (polled.events < (getEffectivePageLimit() ?? deps.config.pageLimit)) break; // caught up
       }
       failures = 0;
     } catch (err) {

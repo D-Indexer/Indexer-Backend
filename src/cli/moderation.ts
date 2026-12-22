@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 import { Pool } from 'pg';
+import { backfillSkeletons, clearConfusable, listConfusables } from '../services/confusables';
 import { ModerationService, ModerationEntityType, ModerationState } from '../services/moderation.service';
 
 interface CliOptions {
@@ -177,6 +178,48 @@ export function buildModerationCommand(): Command {
       }
     }
   );
+
+  const confusables = program.command('confusables').description('Review visually confusable folder names');
+
+  addCommonOptions(confusables.command('list').description('List names awaiting review')).action(
+    async (options: CliOptions) => {
+      const pool = getPool(options);
+      try {
+        for (const flag of await listConfusables(pool)) {
+          // eslint-disable-next-line no-console
+          console.log(`${flag.name}\t${flag.owner}\t${flag.confusable_with.join(',')}`);
+        }
+      } finally {
+        await pool.end();
+      }
+    }
+  );
+
+  addCommonOptions(
+    confusables.command('clear <name>').description('Mark a name as reviewed so federation resolves it again')
+  ).action(async (name: string, options: CliOptions) => {
+    const actor = requireActor(options);
+    const pool = getPool(options);
+    try {
+      if (!(await clearConfusable(pool, name, actor))) throw new Error(`"${name}" has no open confusable flag.`);
+      // eslint-disable-next-line no-console
+      console.log(`Cleared "${name}" (actor: ${actor}).`);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  addCommonOptions(
+    confusables.command('backfill').description('Index folders stored before confusable detection existed')
+  ).action(async (options: CliOptions) => {
+    const pool = getPool(options);
+    try {
+      // eslint-disable-next-line no-console
+      console.log(`Indexed ${await backfillSkeletons(pool)} folders.`);
+    } finally {
+      await pool.end();
+    }
+  });
 
   return program;
 }

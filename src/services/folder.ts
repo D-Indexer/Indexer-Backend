@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { Folder } from '../types';
+import { findConfusables } from './confusables';
 import { CursorOrder, ListCursor, encodeCursor } from '../http/cursor';
 
 type FolderRow = {
@@ -47,13 +48,13 @@ export const FOLDER_BY_LEDGER_QUERY = `SELECT ${COLUMNS} FROM folders WHERE ledg
 export async function getFolderByAddress(owner: string): Promise<Folder | null> {
   const { rows } = await pool.query<FolderRow>(`SELECT ${COLUMNS} FROM folders WHERE owner = $1`, [owner]);
   const row = rows[0];
-  return row ? mapFolder(row) : null;
+  return row ? { ...mapFolder(row), confusableWith: await findConfusables(pool, row.name) } : null;
 }
 
 export async function getFolderByName(name: string): Promise<FolderWithModeration | null> {
   const { rows } = await pool.query<FolderRow>(`SELECT ${COLUMNS} FROM folders WHERE name = $1`, [name]);
   const row = rows[0];
-  return row ? mapFolder(row) : null;
+  return row ? { ...mapFolder(row), confusableWith: await findConfusables(pool, row.name) } : null;
 }
 
 export type FolderPage = {

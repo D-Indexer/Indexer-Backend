@@ -3,6 +3,7 @@ import { CID } from 'multiformats/cid';
 import { base32 } from 'multiformats/bases/base32';
 import type { DecodedEvent } from './decode';
 import { normaliseCid } from '../services/cid';
+import { indexFolderSkeleton } from '../services/confusables';
 
 export type Queryable = Pick<PoolClient, 'query'>;
 
@@ -154,6 +155,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
                updated_at = EXCLUDED.updated_at`,
         [event.owner, event.folderName, at]
       );
+      await indexFolderSkeleton(db, event.owner, event.folderName);
       await openRange(db, 'folder_versions', 'owner', event.owner, event.ledger, ['name'], [
         event.folderName,
       ]);
@@ -223,6 +225,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         [event.templateId]
       );
       return;
+    }
 
     case 'port_mint': {
       // mint_portfolio also sets the owner's selected template.
@@ -302,6 +305,7 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         [cid, event.eventId, at]
       );
       return;
+    }
 
     default: {
       // Exhaustiveness check: if a new topic is added to DecodedEvent without a
