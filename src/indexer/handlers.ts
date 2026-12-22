@@ -2,7 +2,6 @@ import type { PoolClient } from 'pg';
 import { CID } from 'multiformats/cid';
 import { base32 } from 'multiformats/bases/base32';
 import type { DecodedEvent } from './decode';
-import { normaliseCid } from '../services/cid';
 
 export type Queryable = Pick<PoolClient, 'query'>;
 
@@ -34,8 +33,6 @@ export function normaliseCid(raw: string): NormalisedCid {
  * validity-range helpers below can close/open ranges without threading the
  * ledger through every call site.
  */
-let currentLedger = 0;
-
 /**
  * Close the open validity range for an entity and open a new one starting at
  * `ledger`. Ranges are half-open `[from_ledger, to_ledger)`. The close is a
@@ -96,6 +93,8 @@ export function cacheTagsFor(event: DecodedEvent): string[] {
       return [`portfolio:${event.owner}`, `folder:${event.owner}`, `template:${event.templateId}`];
     case 'port_upd':
       return [`portfolio:${event.owner}`];
+    case 'port_transfer':
+      return [`portfolio:${event.tokenId}`, `portfolio-owner:${event.from}`, `portfolio-owner:${event.to}`];
   }
 }
 
@@ -106,33 +105,30 @@ export function cacheTagsFor(event: DecodedEvent): string[] {
  * idempotent on their own, but they are written as upserts anyway so a manual
  * cursor rewind (docs/operations.md) converges to the same state.
  */
-export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): Promise<void> {
-  currentLedger = event.ledger;
+export async function applyEvent(
+  db: Queryable,
+  event: DecodedEvent,
+  at: Date,
+  metadata: { eventId: string; ledger: number }
+): Promise<void> {
   switch (event.topic) {
     case 'init':
-      await recordAdminChange(db, eventId, ledger, 'init', null, event.admin, at);
       await db.query(
-        network
-          ? 'INSERT INTO admins (network, contract_id, address, added_at) VALUES ($1, $2, $3, $4) ON CONFLICT (network, address) DO NOTHING'
-          : 'INSERT INTO admins (address, added_at) VALUES ($1, $2) ON CONFLICT (address) DO NOTHING',
-        network ? [network, contractId, event.admin, at] : [event.admin, at]
+        'INSERT INTO admins (address, added_at, last_event_id) VALUES ($1, $2, $3) ON CONFLICT (address) DO UPDATE SET added_at = EXCLUDED.added_at, removed_at = NULL, last_event_id = EXCLUDED.last_event_id',
+        [event.admin, at, metadata.eventId]
       );
-      return 'applied';
+      return;
 
     case 'adm_add':
-      await recordAdminChange(db, eventId, ledger, 'add', event.admin, event.newAdmin, at);
       await db.query(
-        network
-          ? 'INSERT INTO admins (network, contract_id, address, added_at) VALUES ($1, $2, $3, $4) ON CONFLICT (network, address) DO NOTHING'
-          : 'INSERT INTO admins (address, added_at) VALUES ($1, $2) ON CONFLICT (address) DO NOTHING',
-        network ? [network, contractId, event.newAdmin, at] : [event.newAdmin, at]
+        'INSERT INTO admins (address, added_at, last_event_id) VALUES ($1, $2, $3) ON CONFLICT (address) DO UPDATE SET added_at = EXCLUDED.added_at, removed_at = NULL, last_event_id = EXCLUDED.last_event_id',
+        [event.newAdmin, at, metadata.eventId]
       );
-      return 'applied';
+      return;
 
     case 'adm_rm':
-      await recordAdminChange(db, eventId, ledger, 'remove', event.admin, event.target, at);
-      await db.query('DELETE FROM admins WHERE address = $1', [event.target]);
-      return 'applied';
+      await db.query('UPDATE admins SET removed_at = $2, last_event_id = $3 WHERE address = $1', [event.target, at, metadata.eventId]);
+      return;
 
     case 'folder_cl':
       // A name belongs to exactly one owner: drop it from any previous owner
@@ -148,30 +144,25 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         event.owner,
       ]);
       await db.query(
-        `INSERT INTO folders (owner, name, claimed_at, updated_at) VALUES ($1, $2, $3, $3)
+        `INSERT INTO folders (owner, name, claimed_at, updated_at, last_event_id) VALUES ($1, $2, $3, $3, $4)
          ON CONFLICT (owner) DO UPDATE
            SET name = EXCLUDED.name, claimed_at = EXCLUDED.claimed_at,
-               updated_at = EXCLUDED.updated_at`,
-        [event.owner, event.folderName, at]
+               updated_at = EXCLUDED.updated_at, last_event_id = EXCLUDED.last_event_id`,
+        [event.owner, event.folderName, at, metadata.eventId]
       );
-      await openRange(db, 'folder_versions', 'owner', event.owner, event.ledger, ['name'], [
+      await openRange(db, 'folder_versions', 'owner', event.owner, metadata.ledger, ['name'], [
         event.folderName,
       ]);
       return;
 
     case 'tmpl_reg':
       await db.query(
-        network
-          ? `INSERT INTO templates (network, contract_id, id, metadata_uri, creator, registered_at) VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (network, id) DO UPDATE
-               SET metadata_uri = EXCLUDED.metadata_uri, creator = EXCLUDED.creator,
-                   contract_id = EXCLUDED.contract_id`
-          : `INSERT INTO templates (id, metadata_uri, creator, registered_at) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (id) DO UPDATE
-               SET metadata_uri = EXCLUDED.metadata_uri, creator = EXCLUDED.creator`,
-        network
-          ? [network, contractId, event.templateId, event.metadataUri, event.creator, at]
-          : [event.templateId, event.metadataUri, event.creator, at]
+        `INSERT INTO templates (id, metadata_uri, creator, registered_at, last_event_id, from_ledger, to_ledger)
+         VALUES ($1, $2, $3, $4, $5, $6, NULL)
+         ON CONFLICT (id) DO UPDATE SET metadata_uri = EXCLUDED.metadata_uri,
+           creator = EXCLUDED.creator, registered_at = EXCLUDED.registered_at,
+           last_event_id = EXCLUDED.last_event_id`,
+        [event.templateId, event.metadataUri, event.creator, at, metadata.eventId, metadata.ledger]
       );
       // Dense, replay-stable version number: count of prior versions + 1.
       await db.query(
@@ -185,32 +176,34 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
            SET metadata_uri = EXCLUDED.metadata_uri, creator = EXCLUDED.creator,
                event_id = EXCLUDED.event_id, at = EXCLUDED.at,
                from_ledger = EXCLUDED.from_ledger, to_ledger = NULL`,
-        [event.templateId, event.metadataUri, event.creator, event.eventId, at, event.ledger]
+        [event.templateId, event.metadataUri, event.creator, metadata.eventId, at, metadata.ledger]
       );
       await openRange(
         db,
         'template_versions',
         'id',
-        event.templateId,
-        event.ledger,
+        String(event.templateId),
+        metadata.ledger,
         ['metadata_uri', 'creator', 'event_id', 'at'],
-        [event.metadataUri, event.creator, event.eventId, at]
+        [event.metadataUri, event.creator, metadata.eventId, at]
       );
       return;
 
     case 'tmpl_set': {
       // set_user_template also re-points an already-minted portfolio.
-      await db.query('UPDATE folders SET template_id = $2, updated_at = $3 WHERE owner = $1', [
+      await db.query('UPDATE folders SET template_id = $2, updated_at = $3, last_event_id = $4 WHERE owner = $1', [
         event.owner,
         event.templateId,
         at,
+        metadata.eventId,
       ]);
-      await db.query('UPDATE portfolios SET template_id = $2, updated_at = $3 WHERE owner = $1', [
+      await db.query('UPDATE portfolios SET template_id = $2, updated_at = $3, last_event_id = $4 WHERE owner = $1', [
         event.owner,
         event.templateId,
         at,
+        metadata.eventId,
       ]);
-      await openRange(db, 'folder_versions', 'owner', event.owner, event.ledger, ['template_id'], [
+      await openRange(db, 'folder_versions', 'owner', event.owner, metadata.ledger, ['template_id'], [
         event.templateId,
       ]);
       await openRange(
@@ -218,53 +211,57 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
         'portfolio_versions',
         'owner',
         event.owner,
-        event.ledger,
+        metadata.ledger,
         ['template_id'],
         [event.templateId]
       );
       return;
+    }
 
     case 'port_mint': {
       // mint_portfolio also sets the owner's selected template.
       const cid = normaliseCid(event.ipfsCid);
       await db.query(
         `INSERT INTO portfolios
-           (owner, template_id, ipfs_cid, ipfs_cid_raw, cid_valid, minted_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $6)
+           (owner, template_id, ipfs_cid, ipfs_cid_raw, cid_valid, minted_at, updated_at, last_event_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7)
          ON CONFLICT (owner) DO UPDATE
            SET template_id = EXCLUDED.template_id, ipfs_cid = EXCLUDED.ipfs_cid,
                ipfs_cid_raw = EXCLUDED.ipfs_cid_raw, cid_valid = EXCLUDED.cid_valid,
-               updated_at = EXCLUDED.updated_at`,
-        [event.owner, event.templateId, cid, at]
+               updated_at = EXCLUDED.updated_at, last_event_id = EXCLUDED.last_event_id`,
+        [event.owner, event.templateId, cid.cid, cid.raw, cid.valid, at, metadata.eventId]
       );
-      await db.query('UPDATE folders SET template_id = $2, updated_at = $3 WHERE owner = $1', [
+      await db.query('UPDATE folders SET template_id = $2, updated_at = $3, last_event_id = $4 WHERE owner = $1', [
         event.owner,
         event.templateId,
         at,
+        metadata.eventId,
       ]);
       await db.query(
         `INSERT INTO portfolio_versions
-           (owner, version, cid, template_id, event_id, at, from_ledger, to_ledger)
+           (owner, version, ipfs_cid, ipfs_cid_raw, cid_valid, cid_normalized, template_id, event_id, at, from_ledger, to_ledger)
          VALUES (
            $1,
            (SELECT COALESCE(MAX(version), 0) + 1 FROM portfolio_versions WHERE owner = $1),
-           $2, $3, $4, $5, $6, NULL)
+           $2, $3, $4, $2, $5, $6, $7, $8, NULL)
          ON CONFLICT (owner, version) DO UPDATE
-           SET cid = EXCLUDED.cid, template_id = EXCLUDED.template_id,
+           SET ipfs_cid = EXCLUDED.ipfs_cid, ipfs_cid_raw = EXCLUDED.ipfs_cid_raw,
+               cid_valid = EXCLUDED.cid_valid, cid_normalized = EXCLUDED.cid_normalized,
+               template_id = EXCLUDED.template_id,
                event_id = EXCLUDED.event_id, at = EXCLUDED.at,
                from_ledger = EXCLUDED.from_ledger, to_ledger = NULL`,
-        [event.owner, cid, event.templateId, event.eventId, at, event.ledger]
+        [event.owner, cid.cid, cid.raw, cid.valid, event.templateId, metadata.eventId, at, metadata.ledger]
       );
       await openRange(
         db,
         'portfolio_versions',
         'owner',
         event.owner,
-        event.ledger,
-        ['cid', 'template_id', 'event_id', 'at'],
-        [cid, event.templateId, event.eventId, at]
+        metadata.ledger,
+        ['ipfs_cid', 'ipfs_cid_raw', 'cid_valid', 'cid_normalized', 'template_id', 'event_id', 'at'],
+        [cid.cid, cid.raw, cid.valid, cid.cid, event.templateId, metadata.eventId, at]
       );
-      await openRange(db, 'folder_versions', 'owner', event.owner, event.ledger, ['template_id'], [
+      await openRange(db, 'folder_versions', 'owner', event.owner, metadata.ledger, ['template_id'], [
         event.templateId,
       ]);
       return;
@@ -272,35 +269,45 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
 
     case 'port_upd': {
       const cid = normaliseCid(event.ipfsCid);
-      await db.query('UPDATE portfolios SET ipfs_cid = $2, updated_at = $3 WHERE owner = $1', [
+      await db.query('UPDATE portfolios SET ipfs_cid = $2, ipfs_cid_raw = $3, cid_valid = $4, cid_normalized = $2, updated_at = $5, last_event_id = $6 WHERE owner = $1', [
         event.owner,
-        cid,
+        cid.cid,
+        cid.raw,
+        cid.valid,
         at,
+        metadata.eventId,
       ]);
       await db.query(
         `INSERT INTO portfolio_versions
-           (owner, version, cid, template_id, event_id, at, from_ledger, to_ledger)
+           (owner, version, ipfs_cid, ipfs_cid_raw, cid_valid, cid_normalized, template_id, event_id, at, from_ledger, to_ledger)
          VALUES (
            $1,
            (SELECT COALESCE(MAX(version), 0) + 1 FROM portfolio_versions WHERE owner = $1),
            $2,
+           $3, $4, $2,
            (SELECT template_id FROM portfolios WHERE owner = $1),
-           $3, $4, $5, NULL)
+           $5, $6, $7, NULL)
          ON CONFLICT (owner, version) DO UPDATE
-           SET cid = EXCLUDED.cid, template_id = EXCLUDED.template_id,
+           SET ipfs_cid = EXCLUDED.ipfs_cid, ipfs_cid_raw = EXCLUDED.ipfs_cid_raw,
+               cid_valid = EXCLUDED.cid_valid, cid_normalized = EXCLUDED.cid_normalized,
+               template_id = EXCLUDED.template_id,
                event_id = EXCLUDED.event_id, at = EXCLUDED.at,
                from_ledger = EXCLUDED.from_ledger, to_ledger = NULL`,
-        [event.owner, cid, event.eventId, at, event.ledger]
+        [event.owner, cid.cid, cid.raw, cid.valid, metadata.eventId, at, metadata.ledger]
       );
       await openRange(
         db,
         'portfolio_versions',
         'owner',
         event.owner,
-        event.ledger,
-        ['cid', 'event_id', 'at'],
-        [cid, event.eventId, at]
+        metadata.ledger,
+        ['ipfs_cid', 'ipfs_cid_raw', 'cid_valid', 'cid_normalized', 'event_id', 'at'],
+        [cid.cid, cid.raw, cid.valid, cid.cid, metadata.eventId, at]
       );
+      return;
+    }
+
+    case 'port_transfer':
       return;
 
     default: {
@@ -310,5 +317,4 @@ export async function applyEvent(db: Queryable, event: DecodedEvent, at: Date): 
       throw new Error(`unhandled event topic: ${JSON.stringify(unhandled)}`);
     }
   }
-  return reapplied;
 }

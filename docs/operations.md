@@ -418,8 +418,12 @@ Fix the credentials or create the database, then restart.
 
 `contract_events` is range-partitioned by `ledger`, one partition per
 `CONTRACT_EVENTS_PARTITION_SIZE` ledgers (default 1,000,000, roughly two months). The
-primary key is `(ledger, id)`; a unique index on `id` keeps event ids unique across
-partitions, so `ON CONFLICT (id) DO NOTHING` still makes duplicate events no-ops.
+primary key is `(ledger, id)`. PostgreSQL requires every unique key on a partitioned
+table to include the partition key, so event replay uses `ON CONFLICT (ledger, id) DO
+NOTHING`. RPC event IDs encode their ledger; retaining the ledger in the key makes replay
+idempotent while keeping the partition key explicit. Read-model provenance IDs intentionally
+do not have foreign keys to `contract_events`, because `id` alone is not globally unique in
+the partitioned table.
 
 The indexer creates partitions ahead of the cursor: before each poll it ensures partitions
 exist up to `latestLedger + CONTRACT_EVENTS_PARTITION_LOOKAHEAD` ledgers. A `DEFAULT`

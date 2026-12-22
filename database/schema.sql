@@ -8,12 +8,15 @@
 -- Declaratively range-partitioned on `ledger` (one partition per
 -- CONTRACT_EVENTS_PARTITION_SIZE ledgers, see src/indexer/stellar.ts). The
 -- primary key must include the partition key, so it is (ledger, id); a
--- separate unique index on `id` keeps idempotent inserts working via
--- ON CONFLICT (id) DO NOTHING. A DEFAULT partition is the safety net for any
+-- idempotent inserts use the composite partition key. A DEFAULT partition is the safety net for any
 -- ledger range that has not had a partition created ahead of time.
 CREATE TABLE IF NOT EXISTS contract_events (
   id                TEXT NOT NULL,
   ledger            INTEGER NOT NULL,
+  toid              BIGINT,
+  tx_order          INTEGER,
+  op_order          INTEGER,
+  event_index       INTEGER,
   ledger_closed_at  TIMESTAMPTZ NOT NULL,
   tx_hash           TEXT NOT NULL,
   contract_id       TEXT NOT NULL,
@@ -27,12 +30,15 @@ CREATE TABLE IF NOT EXISTS contract_events (
   PRIMARY KEY (ledger, id)
 ) PARTITION BY RANGE (ledger);
 
+ALTER TABLE contract_events ADD COLUMN IF NOT EXISTS toid BIGINT;
+ALTER TABLE contract_events ADD COLUMN IF NOT EXISTS tx_order INTEGER;
+ALTER TABLE contract_events ADD COLUMN IF NOT EXISTS op_order INTEGER;
+ALTER TABLE contract_events ADD COLUMN IF NOT EXISTS event_index INTEGER;
+
 -- Safety net: rows whose ledger has no dedicated partition land here.
 CREATE TABLE IF NOT EXISTS contract_events_default
   PARTITION OF contract_events DEFAULT;
 
--- Unique lookup on id (the RPC event id) so duplicate events remain no-ops.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_contract_events_id ON contract_events (id);
 CREATE INDEX IF NOT EXISTS idx_contract_events_ledger ON contract_events (ledger);
 -- Canonical event ordering: matches RPC getEvents delivery order.
 CREATE INDEX IF NOT EXISTS idx_contract_events_toid_event_index
@@ -51,7 +57,7 @@ CREATE TABLE IF NOT EXISTS folders (
   template_id    BIGINT,
   claimed_at     TIMESTAMPTZ NOT NULL,
   updated_at     TIMESTAMPTZ NOT NULL,
-  last_event_id  TEXT NOT NULL REFERENCES contract_events (id)
+  last_event_id  TEXT NOT NULL
 );
 
 -- Moderation: a hidden folder/portfolio is excluded from the listing endpoints.
@@ -78,8 +84,10 @@ CREATE TABLE IF NOT EXISTS templates (
   metadata_uri   TEXT NOT NULL,
   creator        TEXT,
   registered_at  TIMESTAMPTZ NOT NULL,
-  last_event_id  TEXT NOT NULL REFERENCES contract_events (id)
+  last_event_id  TEXT NOT NULL
 );
+ALTER TABLE templates ADD COLUMN IF NOT EXISTS from_ledger INTEGER;
+ALTER TABLE templates ADD COLUMN IF NOT EXISTS to_ledger INTEGER;
 
 -- port_mint / port_upd / tmpl_set. No foreign key to folders: the indexer can
 -- start partway through history, so a portfolio may arrive before its folder.
@@ -89,7 +97,7 @@ CREATE TABLE IF NOT EXISTS portfolios (
   ipfs_cid       TEXT NOT NULL,
   minted_at      TIMESTAMPTZ NOT NULL,
   updated_at     TIMESTAMPTZ NOT NULL,
-  last_event_id  TEXT NOT NULL REFERENCES contract_events (id)
+  last_event_id  TEXT NOT NULL
 );
 
 -- init / adm_add / adm_rm. `removed_at` is set by adm_rm instead of deleting the
@@ -98,8 +106,24 @@ CREATE TABLE IF NOT EXISTS admins (
   address        TEXT PRIMARY KEY,
   added_at       TIMESTAMPTZ NOT NULL,
   removed_at     TIMESTAMPTZ,
-  last_event_id  TEXT NOT NULL REFERENCES contract_events (id)
+  last_event_id  TEXT NOT NULL
 );
+
+-- Partitioned event IDs are only globally unique when paired with their ledger.
+-- Keep provenance IDs in read models without an invalid FK to a non-unique key.
+DO $$
+DECLARE constraint_row RECORD;
+BEGIN
+  FOR constraint_row IN
+    SELECT conrelid::regclass AS relation, conname FROM pg_constraint
+    WHERE confrelid = 'contract_events'::regclass AND contype = 'f'
+  LOOP
+    EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I',
+      constraint_row.relation, constraint_row.conname);
+  END LOOP;
+END;
+$$;
+DROP INDEX IF EXISTS idx_contract_events_id;
 
 -- Upgrade a database created before last_event_id existed. Rows written by the old
 -- indexer have no provenance, so they are dropped and rebuilt from contract_events
@@ -126,7 +150,7 @@ CREATE TABLE IF NOT EXISTS folders (
   template_id    BIGINT,
   claimed_at     TIMESTAMPTZ NOT NULL,
   updated_at     TIMESTAMPTZ NOT NULL,
-  last_event_id  TEXT NOT NULL REFERENCES contract_events (id)
+  last_event_id  TEXT NOT NULL
 );
 
 -- Every folder_cl claim, including names later moved to another owner.
@@ -167,7 +191,9 @@ CREATE INDEX IF NOT EXISTS idx_templates_live_until
 CREATE TABLE IF NOT EXISTS portfolios (
   owner           TEXT PRIMARY KEY,
   template_id     BIGINT NOT NULL,
-  ipfs_cid        TEXT NOT NULL,
+  ipfs_cid        TEXT,
+  ipfs_cid_raw    TEXT NOT NULL,
+  cid_valid       BOOLEAN NOT NULL,
   cid_normalized  TEXT,
   minted_at       TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL,
@@ -175,13 +201,27 @@ CREATE TABLE IF NOT EXISTS portfolios (
   to_ledger       INTEGER
 );
 
+ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS ipfs_cid_raw TEXT;
+ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS cid_valid BOOLEAN;
+ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS cid_normalized TEXT;
+ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS from_ledger INTEGER;
+ALTER TABLE portfolios ADD COLUMN IF NOT EXISTS to_ledger INTEGER;
+ALTER TABLE portfolios ALTER COLUMN ipfs_cid DROP NOT NULL;
+UPDATE portfolios SET ipfs_cid_raw = COALESCE(ipfs_cid_raw, ipfs_cid),
+  cid_valid = COALESCE(cid_valid, cid_normalized IS NOT NULL),
+  ipfs_cid = cid_normalized;
+ALTER TABLE portfolios ALTER COLUMN ipfs_cid_raw SET NOT NULL;
+ALTER TABLE portfolios ALTER COLUMN cid_valid SET NOT NULL;
+
 -- Version history for portfolio content (port_mint / port_upd / tmpl_set).
 -- Version numbers are dense per owner and stable under replay: the handler
 -- derives the next version from the current max inside the page transaction.
 CREATE TABLE IF NOT EXISTS portfolio_versions (
   owner           TEXT NOT NULL,
   version         INTEGER NOT NULL,
-  ipfs_cid        TEXT NOT NULL,
+  ipfs_cid        TEXT,
+  ipfs_cid_raw    TEXT NOT NULL,
+  cid_valid       BOOLEAN NOT NULL,
   cid_normalized  TEXT,
   template_id     BIGINT NOT NULL,
   event_id        TEXT,
@@ -189,6 +229,26 @@ CREATE TABLE IF NOT EXISTS portfolio_versions (
   from_ledger     INTEGER,
   to_ledger       INTEGER,
   PRIMARY KEY (owner, version)
+);
+
+ALTER TABLE portfolio_versions ADD COLUMN IF NOT EXISTS ipfs_cid_raw TEXT;
+ALTER TABLE portfolio_versions ADD COLUMN IF NOT EXISTS cid_valid BOOLEAN;
+ALTER TABLE portfolio_versions ALTER COLUMN ipfs_cid DROP NOT NULL;
+UPDATE portfolio_versions SET ipfs_cid_raw = COALESCE(ipfs_cid_raw, ipfs_cid),
+  cid_valid = COALESCE(cid_valid, cid_normalized IS NOT NULL),
+  ipfs_cid = cid_normalized;
+ALTER TABLE portfolio_versions ALTER COLUMN ipfs_cid_raw SET NOT NULL;
+ALTER TABLE portfolio_versions ALTER COLUMN cid_valid SET NOT NULL;
+
+-- Version history for folder claims and template selections.
+CREATE TABLE IF NOT EXISTS folder_versions (
+  owner         TEXT NOT NULL,
+  from_ledger   INTEGER NOT NULL,
+  to_ledger     INTEGER,
+  name          TEXT,
+  template_id   BIGINT,
+  PRIMARY KEY (owner, from_ledger),
+  CHECK (to_ledger IS NULL OR to_ledger > from_ledger)
 );
 
 -- Version history for template metadata (tmpl_reg re-registration).
@@ -215,7 +275,7 @@ CREATE TABLE IF NOT EXISTS admins (
   address        TEXT PRIMARY KEY,
   added_at       TIMESTAMPTZ NOT NULL,
   removed_at     TIMESTAMPTZ,
-  last_event_id  TEXT NOT NULL REFERENCES contract_events (id)
+  last_event_id  TEXT NOT NULL
 );
 
 -- Membership as of the end of `ledger`: the last change per address at or
