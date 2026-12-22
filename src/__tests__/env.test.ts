@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadEnv, TESTNET_CONTRACT_ID } from '../config/env';
+import { loadEnv, rpcHeaders, rpcUrls, TESTNET_CONTRACT_ID } from '../config/env';
 
 const validEnv = {
   NODE_ENV: 'test',
+  STELLAR_NETWORK: 'testnet',
   PORT: '3000',
   DATABASE_URL: 'postgresql://user:password@localhost:5432/folder_test',
   STELLAR_RPC_URL: 'https://soroban-testnet.stellar.org',
@@ -30,12 +31,8 @@ describe('environment configuration', () => {
 
   it('validates the indexer tick and Postgres statement timeouts', () => {
     expect(loadEnv({ ...validEnv, INDEXER_TICK_TIMEOUT_MS: '5000' }).INDEXER_TICK_TIMEOUT_MS).toBe(5000);
-    expect(() => loadEnv({ ...validEnv, INDEXER_TICK_TIMEOUT_MS: '0' })).toThrow(
-      /INDEXER_TICK_TIMEOUT_MS/
-    );
-    expect(() => loadEnv({ ...validEnv, DB_STATEMENT_TIMEOUT_MS: '-1' })).toThrow(
-      /DB_STATEMENT_TIMEOUT_MS/
-    );
+    expect(() => loadEnv({ ...validEnv, INDEXER_TICK_TIMEOUT_MS: '0' })).toThrow(/INDEXER_TICK_TIMEOUT_MS/);
+    expect(() => loadEnv({ ...validEnv, DB_STATEMENT_TIMEOUT_MS: '-1' })).toThrow(/DB_STATEMENT_TIMEOUT_MS/);
     expect(() => loadEnv({ ...validEnv, DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: '0' })).toThrow(
       /DB_IDLE_IN_TRANSACTION_TIMEOUT_MS/
     );
@@ -51,7 +48,8 @@ describe('environment configuration', () => {
     );
   });
 
-  it('rejects invalid urls', () => {    expect(() => loadEnv({ ...validEnv, STELLAR_RPC_URL: 'not-a-url' })).toThrow(/STELLAR_RPC_URL/);
+  it('rejects invalid urls', () => {
+    expect(() => loadEnv({ ...validEnv, STELLAR_RPC_URL: 'not-a-url' })).toThrow(/STELLAR_RPC_URL/);
   });
 
   it('accepts a comma-separated STELLAR_RPC_URLS list', () => {
@@ -61,6 +59,36 @@ describe('environment configuration', () => {
     });
     expect(rpcUrls(env)).toEqual(['https://a.example.org', 'https://b.example.org']);
     expect(rpcUrls(loadEnv(validEnv))).toEqual(['https://soroban-testnet.stellar.org']);
+  });
+
+  it('maps a deprecated RPC_URL alias and warns only once', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const legacy = { ...validEnv, RPC_URL: validEnv.STELLAR_RPC_URL } as Record<string, string>;
+      delete legacy['STELLAR_RPC_URL'];
+      expect(loadEnv(legacy).STELLAR_RPC_URL).toBe(validEnv.STELLAR_RPC_URL);
+      expect(loadEnv(legacy).STELLAR_RPC_URL).toBe(validEnv.STELLAR_RPC_URL);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toContain('RPC_URL is deprecated');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('converts deprecated split database settings to the canonical URL and pool size', () => {
+    const legacy: Record<string, string> = {
+      ...validEnv,
+      DB_HOST: 'db.example.org',
+      DB_PORT: '5433',
+      DB_USER: 'folder',
+      DB_PASSWORD: 'secret',
+      DB_NAME: 'folder_test',
+      DB_POOL_MAX: '6',
+    };
+    delete legacy['DATABASE_URL'];
+    const env = loadEnv(legacy);
+    expect(env.DATABASE_URL).toBe('postgresql://folder:secret@db.example.org:5433/folder_test');
+    expect(env.DB_MAX_CONNECTIONS).toBe(6);
   });
 
   it('rejects an invalid URL inside STELLAR_RPC_URLS', () => {
@@ -146,7 +174,9 @@ describe('environment configuration', () => {
     expect(env.INDEXER_ON_RETENTION_GAP).toBe('skip');
     expect(loadEnv({ ...validEnv, INDEXER_START_LEDGER: '' }).INDEXER_START_LEDGER).toBeUndefined();
     expect(() => loadEnv({ ...validEnv, INDEXER_ON_RETENTION_GAP: 'ignore' })).toThrow();
-    expect(loadEnv({ ...validEnv, INDEXER_MAX_GAP_RESUME_ATTEMPTS: '2' }).INDEXER_MAX_GAP_RESUME_ATTEMPTS).toBe(2);
+    expect(
+      loadEnv({ ...validEnv, INDEXER_MAX_GAP_RESUME_ATTEMPTS: '2' }).INDEXER_MAX_GAP_RESUME_ATTEMPTS
+    ).toBe(2);
     expect(() => loadEnv({ ...validEnv, INDEXER_MAX_GAP_RESUME_ATTEMPTS: '0' })).toThrow();
   });
 
@@ -214,7 +244,7 @@ describe('environment configuration', () => {
       const secret = 'postgresql://user:file-password@localhost:5432/folder_test';
       const file = writeSecret('database_url', `  ${secret}\n`);
       const env: Record<string, string> = { ...validEnv };
-      delete env.DATABASE_URL;
+      delete env['DATABASE_URL'];
 
       expect(loadEnv({ ...env, DATABASE_URL_FILE: file }).DATABASE_URL).toBe(secret);
     });
@@ -232,7 +262,7 @@ describe('environment configuration', () => {
 
     it('errors when the secret file does not exist', () => {
       const env: Record<string, string> = { ...validEnv };
-      delete env.DATABASE_URL;
+      delete env['DATABASE_URL'];
       expect(() => loadEnv({ ...env, DATABASE_URL_FILE: join(dir, 'missing') })).toThrow(/DATABASE_URL_FILE/);
     });
 

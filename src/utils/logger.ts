@@ -13,7 +13,7 @@ const LEVELS: Record<LogLevel | 'silent', number> = { debug: 10, info: 20, warn:
  * default to `info` when it is unset or unrecognized.
  */
 function threshold(): number {
-  const configured = (process.env.LOG_LEVEL ?? 'info').toLowerCase() as keyof typeof LEVELS;
+  const configured = (process.env['LOG_LEVEL'] ?? 'info').toLowerCase() as keyof typeof LEVELS;
   return LEVELS[configured] ?? LEVELS.info;
 }
 

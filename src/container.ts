@@ -49,23 +49,19 @@ export function createContainer(source: NodeJS.ProcessEnv = process.env): Contai
   const env = loadEnv(source);
 
   const pool = new Pool({
-    host: env.DB_HOST,
-    port: env.DB_PORT,
-    user: env.DB_USER,
-    password: env.DB_PASSWORD,
-    database: env.DB_NAME,
-    max: env.DB_POOL_MAX,
+    connectionString: env.API_DATABASE_URL ?? env.DATABASE_URL,
+    max: env.DB_MAX_CONNECTIONS,
   });
 
   const rpc = createRpcClient({
-    url: env.RPC_URL,
-    timeoutMs: env.RPC_TIMEOUT_MS,
+    url: env.STELLAR_RPC_URL,
+    timeoutMs: env.STELLAR_RPC_TIMEOUT_MS,
   });
 
   const folderService = createFolderService({ db: pool });
   const portfolioService = createPortfolioService({ db: pool, rpc });
   const templateService = createTemplateService({ db: pool });
-  const ipfsService = createIpfsService({ url: env.IPFS_URL });
+  const ipfsService = createIpfsService({ url: env.IPFS_API_URL });
 
   return {
     env,

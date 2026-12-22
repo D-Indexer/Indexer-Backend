@@ -1,6 +1,61 @@
+import { readFileSync } from 'node:fs';
 import { StrKey } from '@stellar/stellar-base';
 import { z } from 'zod';
+import { logger } from '../utils/logger';
 import networksJson from './networks.json';
+
+export type StellarNetwork = keyof typeof networksJson;
+interface NetworkProfile {
+  passphrase: string;
+  rpcUrl: string;
+  contractId: string;
+}
+const networkProfiles = Object.fromEntries(
+  Object.entries(networksJson).map(([name, profile]) => [
+    name,
+    {
+      passphrase: profile.networkPassphrase,
+      rpcUrl: profile.defaultRpcUrl,
+      contractId: profile.contractId,
+    },
+  ])
+) as Record<StellarNetwork, NetworkProfile>;
+const STELLAR_NETWORKS = Object.keys(networkProfiles) as StellarNetwork[];
+export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
+export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
+export const TESTNET_PASSPHRASE = networkProfiles.testnet.passphrase;
+const REDACTED = '[REDACTED]';
+const SECRET_FIELD = /(PASSWORD|PASS|AUTH|TOKEN|SECRET|SALT|KEY)/i;
+const warnedAliases = new Set<string>();
+
+function isSecretField(path: PropertyKey[]): boolean {
+  return SECRET_FIELD.test(String(path[0] ?? ''));
+}
+
+function resolveSecretFiles(source: NodeJS.ProcessEnv): {
+  env: NodeJS.ProcessEnv;
+  issues: Array<{ path: string[]; message: string }>;
+} {
+  const env = { ...source };
+  const issues: Array<{ path: string[]; message: string }> = [];
+  for (const [key, value] of Object.entries(source)) {
+    if (!key.endsWith('_FILE') || !value) continue;
+    const target = key.slice(0, -5);
+    if (source[target] !== undefined) {
+      issues.push({
+        path: [key],
+        message: `${target} cannot be set both directly and through a secret file`,
+      });
+      continue;
+    }
+    try {
+      env[target] = readFileSync(value, 'utf8').trim();
+    } catch {
+      issues.push({ path: [key], message: 'could not read the configured secret file' });
+    }
+  }
+  return { env, issues };
+}
 
 const optionalPositiveInt = z
   .union([z.literal('').transform((): undefined => undefined), z.coerce.number().int().positive()])
@@ -29,7 +84,7 @@ export interface EnvVarMeta {
   required?: boolean;
 }
 
-export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
+export const envVarMeta = {
   NODE_ENV: {
     description: 'Runtime environment. Controls production-only validation rules.',
     default: 'development',
@@ -90,8 +145,7 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
     example: '30000',
   },
   CORS_ORIGIN: {
-    description:
-      'Comma-separated list of allowed CORS origins, or * to allow all. Required in production.',
+    description: 'Comma-separated list of allowed CORS origins, or * to allow all. Required in production.',
     example: 'https://app.example.com',
   },
   REQUEST_BODY_LIMIT: {
@@ -160,10 +214,93 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
   },
 };
 
-/** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
-export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
-export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
-export const TESTNET_PASSPHRASE = networkProfiles.testnet.passphrase;
+Object.assign(envVarMeta, {
+  STELLAR_RPC_URL: {
+    description: 'Soroban RPC endpoint. Deprecated alias: RPC_URL.',
+    example: TESTNET_RPC_URL,
+    required: true,
+  },
+  STELLAR_RPC_TIMEOUT_MS: {
+    description:
+      'Timeout in milliseconds for individual Stellar RPC requests. Deprecated alias: RPC_TIMEOUT_MS.',
+    default: '10000',
+    example: '10000',
+  },
+  IPFS_API_URL: {
+    description: 'IPFS HTTP API endpoint. Deprecated aliases: IPFS_URL, KUBO_URL and IPFS_API.',
+    example: 'http://localhost:5001/api/v0',
+    required: true,
+  },
+  DB_MAX_CONNECTIONS: {
+    description: 'Maximum number of PostgreSQL connections. Deprecated alias: DB_POOL_MAX.',
+    default: '10',
+    example: '10',
+  },
+  STELLAR_NETWORK: {
+    description: 'Stellar network profile used to resolve RPC, passphrase and contract defaults.',
+    example: 'testnet',
+  },
+  API_DATABASE_URL: { description: 'Optional database URL dedicated to API reads and writes.', secret: true },
+  INDEXER_DATABASE_URL: { description: 'Optional database URL dedicated to indexer writes.', secret: true },
+  STELLAR_RPC_URLS: {
+    description: 'Comma-separated ordered failover RPC endpoints.',
+    example: TESTNET_RPC_URL,
+  },
+  STELLAR_RPC_HEADERS: { description: 'JSON object of headers sent to Stellar RPC endpoints.', secret: true },
+  STELLAR_RPC_HEADERS_FILE: {
+    description: 'Path to a JSON file containing Stellar RPC headers.',
+    secret: true,
+  },
+  ERROR_TRACKING_DSN: { description: 'Optional error reporting service endpoint.', secret: true },
+  RELEASE_VERSION: { description: 'Release identifier attached to error reports.' },
+  API_CACHE_MAX_AGE_S: { description: 'Public API cache max age in seconds.', default: '0' },
+  API_CACHE_SWR_S: { description: 'Public API stale-while-revalidate window in seconds.', default: '0' },
+  DB_POOL_SHED_THRESHOLD: {
+    description: 'Waiting database operations that trigger request shedding.',
+    default: '10',
+  },
+  DB_POOL_RETRY_AFTER_S: {
+    description: 'Retry-After value returned when database load shedding is active.',
+    default: '1',
+  },
+  DB_WAIT_TIMEOUT_MS: {
+    description: 'Maximum time to wait for database availability during startup.',
+    default: '10000',
+  },
+  DB_WAIT_MAX_DELAY_MS: { description: 'Maximum delay between database readiness retries.', default: '250' },
+  API_NETWORK_DEFAULT: { description: 'Network passphrase used by API responses when not overridden.' },
+  TRUST_PROXY: {
+    description: 'Express trusted proxy hop count or comma-separated CIDR list.',
+    default: 'false',
+  },
+  IPFS_VERIFY_CID: { description: 'Verify uploaded IPFS content identifiers.', default: 'true' },
+  HEALTHCHECK_IPFS_TIMEOUT_MS: { description: 'Timeout for the Kubo health probe.', default: '2000' },
+  HEALTHCHECK_CACHE_MS: {
+    description: 'Duration to reuse dependency health probe results.',
+    default: '5000',
+  },
+  DB_STATEMENT_TIMEOUT_MS: { description: 'Postgres statement timeout in milliseconds.', default: '30000' },
+  DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: {
+    description: 'Postgres idle-in-transaction timeout in milliseconds.',
+    default: '30000',
+  },
+  INDEXER_TICK_TIMEOUT_MS: { description: 'Maximum duration for one indexer tick.', default: '30000' },
+  FOLDER_CONTRACT_IDS: {
+    description: 'Optional comma-separated contract identifiers with per-contract start ledgers.',
+  },
+  UPLOAD_MAX_IMAGE_PIXELS: {
+    description: 'Maximum decoded image pixel count accepted for upload processing.',
+    default: '40000000',
+  },
+  UPLOAD_MAX_IMAGE_SIDE: {
+    description: 'Maximum width or height accepted for uploaded images.',
+    default: '10000',
+  },
+  UPLOAD_MAX_CONCURRENT: { description: 'Maximum simultaneous upload operations.', default: '4' },
+  UPLOAD_BUNDLE_MAX_FILES: { description: 'Maximum number of files in an upload bundle.', default: '20' },
+  UPLOAD_BUNDLE_MAX_BYTES: { description: 'Maximum total bytes in an upload bundle.', default: '52428800' },
+  PDF_PARSE_TIMEOUT_MS: { description: 'Maximum duration for PDF metadata parsing.', default: '30000' },
+});
 
 /** Network used when STELLAR_NETWORK is not set outside production. */
 export const DEFAULT_STELLAR_NETWORK: StellarNetwork = 'testnet';
@@ -196,17 +333,61 @@ export const envSchema = z
       .enum(['development', 'test', 'production'])
       .default('development')
       .describe(envVarMeta.NODE_ENV.description),
-    PORT: z.coerce
+    STELLAR_NETWORK: z.enum(['testnet', 'mainnet', 'futurenet', 'local']).optional(),
+    API_DATABASE_URL: z.string().url().optional(),
+    INDEXER_DATABASE_URL: z.string().url().optional(),
+    STELLAR_RPC_URLS: z.string().optional(),
+    STELLAR_RPC_HEADERS: z.string().optional(),
+    STELLAR_RPC_HEADERS_FILE: z.string().optional(),
+    RELEASE_VERSION: z.string().optional(),
+    ERROR_TRACKING_DSN: z.string().url().optional(),
+    API_CACHE_MAX_AGE_S: z.coerce.number().int().min(0).default(0),
+    API_CACHE_SWR_S: z.coerce.number().int().min(0).default(0),
+    DB_POOL_SHED_THRESHOLD: z.coerce.number().int().positive().default(10),
+    DB_POOL_RETRY_AFTER_S: z.coerce.number().int().positive().default(1),
+    DB_WAIT_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+    DB_WAIT_MAX_DELAY_MS: z.coerce.number().int().positive().default(250),
+    TRUST_PROXY: z.preprocess(
+      (value) => {
+        if (value === undefined || value === '' || value === 'false') return false;
+        if (typeof value === 'string' && /^\d+$/.test(value)) return Number(value);
+        if (typeof value === 'string' && value.includes(',')) {
+          const entries = value.split(',').map((entry) => entry.trim());
+          if (
+            entries.every((entry) => /^(?:\d{1,3}\.){3}\d{1,3}\/\d{1,2}$|^[0-9a-f:]+\/\d{1,3}$/i.test(entry))
+          )
+            return entries;
+        }
+        return value;
+      },
+      z.union([z.boolean(), z.number().int().min(1), z.array(z.string())]).default(false)
+    ),
+    API_NETWORK_DEFAULT: z.string().optional(),
+    IPFS_VERIFY_CID: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((value) => value === 'true' || value === '1'),
+    HEALTHCHECK_IPFS_TIMEOUT_MS: z.coerce.number().int().positive().default(2000),
+    HEALTHCHECK_CACHE_MS: z.coerce.number().int().positive().default(5000),
+    DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    INDEXER_TICK_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
+    FOLDER_CONTRACT_IDS: z
+      .string()
+      .optional()
+      .transform((value) => value?.split(',').map((entry) => entry.trim().split(':')[0] ?? '') ?? []),
+    UPLOAD_MAX_IMAGE_PIXELS: z.coerce.number().int().positive().default(40_000_000),
+    UPLOAD_MAX_IMAGE_SIDE: z.coerce.number().int().positive().default(10_000),
+    UPLOAD_MAX_CONCURRENT: z.coerce.number().int().positive().default(4),
+    UPLOAD_BUNDLE_MAX_FILES: z.coerce.number().int().positive().default(20),
+    UPLOAD_BUNDLE_MAX_BYTES: z.coerce
       .number()
       .int()
       .positive()
-      .max(65535)
-      .default(3000)
-      .describe(envVarMeta.PORT.description),
-    DATABASE_URL: z
-      .string()
-      .min(1, 'DATABASE_URL is required')
-      .describe(envVarMeta.DATABASE_URL.description),
+      .default(50 * 1024 * 1024),
+    PDF_PARSE_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
+    PORT: z.coerce.number().int().positive().max(65535).default(3000).describe(envVarMeta.PORT.description),
+    DATABASE_URL: z.string().min(1, 'DATABASE_URL is required').describe(envVarMeta.DATABASE_URL.description),
     DATABASE_DIRECT_URL: z
       .union([
         z.literal('').transform(() => undefined),
@@ -230,11 +411,15 @@ export const envSchema = z
       .default(TESTNET_PASSPHRASE)
       .describe(envVarMeta.STELLAR_NETWORK_PASSPHRASE.description),
     FOLDER_CONTRACT_ID: z
-      .string()
-      .refine(
-        (value) => StrKey.isValidContract(value),
-        'FOLDER_CONTRACT_ID must be a contract address (C..., 56 characters)'
-      )
+      .union([
+        z.literal('').transform(() => undefined),
+        z
+          .string()
+          .refine(
+            (value) => StrKey.isValidContract(value),
+            'FOLDER_CONTRACT_ID must be a contract address (C..., 56 characters)'
+          ),
+      ])
       .optional(),
     IPFS_API_URL: z.string().url('IPFS_API_URL must be a valid URL'),
     IPFS_API_AUTH: z.string().min(1).optional(),
@@ -260,14 +445,15 @@ export const envSchema = z
     DB_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().default(30000),
     DB_CONNECTION_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
     DATABASE_READ_URL: z
-      .union([z.literal('').transform(() => undefined), z.string().url('DATABASE_READ_URL must be a valid URL')])
+      .union([
+        z.literal('').transform(() => undefined),
+        z.string().url('DATABASE_READ_URL must be a valid URL'),
+      ])
       .optional(),
     DB_REPLICA_MAX_LAG_MS: z.coerce.number().int().positive().default(5000),
     UPLOAD_DAILY_BYTES_QUOTA: optionalPositiveInt,
     UPLOAD_DAILY_FILE_QUOTA: optionalPositiveInt,
-    UPLOAD_IP_HASH_SALT: z
-      .union([z.literal('').transform(() => undefined), z.string().min(1)])
-      .optional(),
+    UPLOAD_IP_HASH_SALT: z.union([z.literal('').transform(() => undefined), z.string().min(1)]).optional(),
     SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
     SHUTDOWN_FORCE_CLOSE_MS: z.coerce.number().int().positive().default(8000),
     HEALTHCHECK_DATABASE_TIMEOUT_MS: z.coerce.number().int().positive().default(2000),
@@ -277,6 +463,32 @@ export const envSchema = z
       .transform((value) => value === 'true' || value === '1'),
   })
   .superRefine((env, ctx) => {
+    if (!env.FOLDER_CONTRACT_ID && env.FOLDER_CONTRACT_IDS.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['FOLDER_CONTRACT_ID'],
+        message: `FOLDER_CONTRACT_ID is required (testnet: ${TESTNET_CONTRACT_ID})`,
+      });
+    }
+    if (env.STELLAR_RPC_URLS) {
+      const urls = env.STELLAR_RPC_URLS.split(',').map((url) => url.trim());
+      if (
+        urls.some((url) => {
+          try {
+            new URL(url);
+            return false;
+          } catch {
+            return true;
+          }
+        })
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['STELLAR_RPC_URLS'],
+          message: 'STELLAR_RPC_URLS must be a comma-separated list of URLs',
+        });
+      }
+    }
     const corsOrigin = env.CORS_ORIGIN;
     if (env.NODE_ENV === 'production' && !(corsOrigin !== undefined && corsOrigin.trim() !== '')) {
       ctx.addIssue({
@@ -334,6 +546,19 @@ export const envSchema = z
     }
   });
 
+export interface EnvVarMetadata extends EnvVarMeta {
+  name: string;
+}
+
+/** Complete schema-derived list used by the configuration doc generator. */
+const envShape = envSchema._def.schema.shape;
+const metadataByName = envVarMeta as Record<string, EnvVarMeta>;
+export const envSchemaMetadata: EnvVarMetadata[] = Object.keys(envShape).map((name) => ({
+  name,
+  description: metadataByName[name]?.description ?? `${name} configuration value.`,
+  ...metadataByName[name],
+}));
+
 export type AppEnv = z.infer<typeof envSchema> & {
   /** Resolved network profile name (STELLAR_NETWORK or the default). */
   STELLAR_NETWORK: StellarNetwork;
@@ -344,6 +569,7 @@ export type AppEnv = z.infer<typeof envSchema> & {
   /** Resolved Folder contract id (override or profile default). */
   FOLDER_CONTRACT_ID: string;
 };
+export type Env = AppEnv;
 
 /** Upload abuse-control settings; `null` when quotas are disabled. */
 export interface UploadQuotaConfig {
@@ -376,9 +602,7 @@ export function getIndexerDatabaseUrl(env: AppEnv): string {
  * mode pooler. Falls back to DATABASE_URL when no direct URL is configured.
  * See docs/database-connections.md.
  */
-export function getDirectDatabaseUrl(
-  env: Pick<AppEnv, 'DATABASE_URL' | 'DATABASE_DIRECT_URL'>
-): string {
+export function getDirectDatabaseUrl(env: Pick<AppEnv, 'DATABASE_URL' | 'DATABASE_DIRECT_URL'>): string {
   return env.DATABASE_DIRECT_URL ?? env.DATABASE_URL;
 }
 
@@ -472,7 +696,9 @@ export function rpcHeaders(
       try {
         content = readFile(raw.trim());
       } catch {
-        throw new Error(`Invalid environment configuration: ${key} could not be read. See docs/configuration.md`);
+        throw new Error(
+          `Invalid environment configuration: ${key} could not be read. See docs/configuration.md`
+        );
       }
     }
     const result = parseRpcHeaders(content);
@@ -485,7 +711,38 @@ export function rpcHeaders(
 }
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
-  const { env, issues } = resolveSecretFiles(source);
+  const normalized = { ...source };
+  const aliases: Record<string, string> = {
+    RPC_URL: 'STELLAR_RPC_URL',
+    RPC_TIMEOUT_MS: 'STELLAR_RPC_TIMEOUT_MS',
+    IPFS_URL: 'IPFS_API_URL',
+    KUBO_URL: 'IPFS_API_URL',
+    IPFS_API: 'IPFS_API_URL',
+    DB_POOL_MAX: 'DB_MAX_CONNECTIONS',
+  };
+  const warned = warnedAliases;
+  for (const [alias, canonical] of Object.entries(aliases)) {
+    if (normalized[canonical] === undefined && normalized[alias] !== undefined)
+      normalized[canonical] = normalized[alias];
+    if (normalized[alias] !== undefined && !warned.has(alias)) {
+      logger.warn(`Environment variable ${alias} is deprecated; use ${canonical}.`);
+      warned.add(alias);
+    }
+  }
+  if (normalized['DATABASE_URL'] === undefined && normalized['DB_HOST'] && normalized['DB_NAME']) {
+    const user = encodeURIComponent(normalized['DB_USER'] ?? 'postgres');
+    const password = encodeURIComponent(normalized['DB_PASSWORD'] ?? '');
+    const auth = password ? `${user}:${password}` : user;
+    normalized['DATABASE_URL'] =
+      `postgresql://${auth}@${normalized['DB_HOST']}:${normalized['DB_PORT'] ?? '5432'}/${normalized['DB_NAME']}`;
+  }
+  for (const alias of ['DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME']) {
+    if (normalized[alias] !== undefined && !warned.has(alias)) {
+      logger.warn(`Environment variable ${alias} is deprecated; use DATABASE_URL.`);
+      warned.add(alias);
+    }
+  }
+  const { env, issues } = resolveSecretFiles(normalized);
   const parsed = envSchema.safeParse(env);
 
   const formatIssue = (issue: z.ZodIssue): string => {
@@ -494,14 +751,17 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     return `${field}: ${message}`;
   };
 
-  const details = [
-    ...issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`),
-    ...(parsed.success ? [] : parsed.error.errors.map(formatIssue)),
-  ];
-
-  if (details.length > 0) {
+  if (issues.length > 0) {
+    const details = issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`);
     throw new Error(`Invalid environment configuration: ${details.join('; ')}. See docs/configuration.md`);
   }
+  if (!parsed.success) {
+    const details = parsed.error.errors.map(formatIssue);
+    throw new Error(`Invalid environment configuration: ${details.join('; ')}. See docs/configuration.md`);
+  }
+
+  const headerResult = rpcHeaders(parsed.data);
+  void headerResult;
 
   const network = parsed.data.STELLAR_NETWORK ?? DEFAULT_STELLAR_NETWORK;
   const profile = networkProfiles[network];
@@ -535,7 +795,7 @@ export function resetEnvCacheForTests(): void {
  * schema default when the value is missing or invalid.
  */
 export function getLogLevel(source: NodeJS.ProcessEnv = process.env): LogLevel {
-  const raw = source.LOG_LEVEL?.trim().toLowerCase();
+  const raw = source['LOG_LEVEL']?.trim().toLowerCase();
   if (raw && (LOG_LEVELS as readonly string[]).includes(raw)) {
     return raw as LogLevel;
   }
