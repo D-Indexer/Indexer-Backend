@@ -1,5 +1,6 @@
 import http from 'http';
 import { AddressInfo } from 'net';
+import { renderMetrics } from './metrics';
 
 /**
  * In-memory health state for the indexer process.
@@ -209,6 +210,7 @@ function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): 
  * Exposes:
  *   GET /healthz - liveness (process loop alive, not halted)
  *   GET /readyz  - readiness (recent successful page, not halted)
+ *   GET /metrics - Prometheus counters
  */
 export function startHealthServer(
   tracker: HealthTracker,
@@ -233,6 +235,12 @@ export function startHealthServer(
     if (path === '/readyz') {
       const report = tracker.readiness();
       sendJson(res, report.ok ? 200 : 503, report);
+      return;
+    }
+
+    if (path === '/metrics') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' });
+      res.end(renderMetrics());
       return;
     }
 
