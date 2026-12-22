@@ -99,6 +99,16 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
     default: '1mb',
     example: '1mb',
   },
+  STELLAR_RPC_RPS: {
+    description: 'Maximum sustained requests per second sent to each Stellar RPC endpoint.',
+    default: '10',
+    example: '10',
+  },
+  STELLAR_RPC_BURST: {
+    description: 'Requests that may be sent back-to-back to an RPC endpoint after an idle period.',
+    default: '1',
+    example: '1',
+  },
   INDEXER_POLL_INTERVAL_MS: {
     description: 'Interval in milliseconds between indexer polls for new ledgers.',
     default: '5000',
@@ -245,6 +255,8 @@ export const envSchema = z
       .optional()
       .transform((value) => value),
     REQUEST_BODY_LIMIT: z.string().default('1mb'),
+    STELLAR_RPC_RPS: z.coerce.number().positive().default(10),
+    STELLAR_RPC_BURST: z.coerce.number().int().positive().default(1),
     INDEXER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
     INDEXER_PAGE_LIMIT: z.coerce.number().int().min(1).max(10000).default(200),
     INDEXER_MAX_PAGES_PER_TICK: z.coerce.number().int().min(1).max(1000).default(50),

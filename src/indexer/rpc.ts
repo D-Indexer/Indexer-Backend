@@ -9,6 +9,7 @@
 import { Address, xdr } from '@stellar/stellar-sdk';
 import { z } from 'zod';
 import { logger } from '../utils/logger';
+import { limiterFor, parseRetryAfter, RateLimiter } from './rateLimiter';
 
 /** Event exactly as returned by the RPC `getEvents` method. */
 export type RawEvent = {
@@ -20,7 +21,21 @@ export type RawEvent = {
   txHash: string;
   topic: string[];
   value: string;
+  /** Only returned by older RPC versions. */
+  inSuccessfulContractCall?: boolean;
 };
+
+/**
+ * Why an event must not reach the handlers, or null when it may. Diagnostic and
+ * system events, and events of failed calls, describe state the chain rolled back.
+ */
+export function ignoreReason(
+  event: Pick<RawEvent, 'type' | 'inSuccessfulContractCall'>
+): 'non_contract_event' | 'failed_contract_call' | null {
+  if (event.type !== 'contract') return 'non_contract_event';
+  if (event.inSuccessfulContractCall === false) return 'failed_contract_call';
+  return null;
+}
 
 export type GetEventsResult = {
   events: RawEvent[];
@@ -94,6 +109,25 @@ export class LedgerRangeError extends RpcError {
     super(message, -32600, false);
     this.name = 'LedgerRangeError';
   }
+}
+
+/** The caller's signal aborted the request. */
+export class RpcAbortError extends RpcError {
+  constructor() {
+    super('RPC request aborted', undefined, false);
+    this.name = 'RpcAbortError';
+  }
+}
+
+/** Settle with `promise`, or reject with RpcAbortError as soon as `signal` aborts. */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new RpcAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new RpcAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 const RANGE_RE = /ledger range:\s*(\d+)\s*-\s*(\d+)/;
@@ -176,7 +210,12 @@ export type RpcClientOptions = {
   sleep?: (ms: number) => Promise<void>;
   /** Extra HTTP headers sent with every request (e.g. paid provider API keys). Never logged. */
   headers?: Record<string, string>;
+  /** Defaults to the limiter shared by every client of the same URL. */
+  limiter?: RateLimiter;
 };
+
+/** Methods that yield to indexing when the rate limit is contended. */
+const LOW_PRIORITY_METHODS = new Set(['getLedgerEntries', 'getTransaction']);
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -196,6 +235,7 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
   const maxAttempts = options.maxAttempts ?? 3;
   const baseDelayMs = options.baseDelayMs ?? 500;
   const safeUrl = redactUrl(options.url);
+  const limiter = options.limiter ?? limiterFor(options.url);
   const headers: Record<string, string> = { 'content-type': 'application/json', ...options.headers };
   let nextId = 1;
 
@@ -203,6 +243,7 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
     if (signal?.aborted) throw new RpcAbortError();
     let response: Response;
     try {
+      await limiter.acquire(LOW_PRIORITY_METHODS.has(method) ? 'low' : 'high', signal);
       response = await fetchImpl(options.url, {
         method: 'POST',
         headers,
@@ -218,6 +259,10 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
     }
 
     if (!response.ok) {
+      if (response.status === 429) {
+        const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+        if (retryAfterMs !== null) limiter.pause(retryAfterMs);
+      }
       const retryable = response.status === 429 || response.status >= 500;
       throw new RpcError(`${method} to ${safeUrl} returned HTTP ${response.status}`, undefined, retryable);
     }
