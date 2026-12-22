@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import { getEnv } from '../config/env';
 
 /**
  * Payload emitted on the `folder_indexed` Postgres channel after each
@@ -82,14 +83,11 @@ function parsePayload(raw: string): FolderIndexedPayload | null {
  */
 export function subscribeIndexed(
   handler: IndexedHandler,
-  options: SubscribeIndexedOptions = {},
+  options: SubscribeIndexedOptions = {}
 ): IndexedSubscription {
   // LISTEN is session state, so default to the direct (non-pooled) URL.
   // See docs/database-connections.md.
-  const connectionString =
-    options.connectionString ??
-    (process.env.DATABASE_DIRECT_URL || undefined) ??
-    process.env.DATABASE_URL;
+  const connectionString = options.connectionString ?? getEnv().DATABASE_DIRECT_URL ?? getEnv().DATABASE_URL;
   const baseDelay = options.reconnectBaseDelayMs ?? 1000;
   const maxDelay = options.reconnectMaxDelayMs ?? 30000;
   const logger = options.logger ?? console;
@@ -182,9 +180,7 @@ export function subscribeIndexed(
       }
       await current.query(`LISTEN ${CHANNEL}`);
       attempt = 0;
-      const reason: 'connected' | 'reconnected' = hasConnectedOnce
-        ? 'reconnected'
-        : 'connected';
+      const reason: 'connected' | 'reconnected' = hasConnectedOnce ? 'reconnected' : 'connected';
       hasConnectedOnce = true;
       try {
         handler({ type: 'resync', reason });

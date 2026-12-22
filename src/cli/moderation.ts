@@ -1,5 +1,6 @@
 import { Command } from 'commander';
 import { Pool } from 'pg';
+import { getEnv } from '../config/env';
 import { ModerationService, ModerationEntityType, ModerationState } from '../services/moderation.service';
 
 interface CliOptions {
@@ -9,21 +10,16 @@ interface CliOptions {
 }
 
 function getPool(options: CliOptions): Pool {
-  const connectionString =
-    options.databaseUrl ||
-    process.env.DATABASE_URL ||
-    process.env.POSTGRES_URL ||
-    '';
+  const env = getEnv();
+  const connectionString = options.databaseUrl || env.DATABASE_URL || '';
   if (!connectionString) {
-    throw new Error(
-      'Database connection string required. Set DATABASE_URL or pass --database-url.'
-    );
+    throw new Error('Database connection string required. Set DATABASE_URL or pass --database-url.');
   }
   return new Pool({ connectionString });
 }
 
 function requireActor(options: CliOptions): string {
-  const actor = options.actor || process.env.MODERATION_ACTOR;
+  const actor = options.actor || getEnv().MODERATION_ACTOR;
   if (!actor || actor.trim().length === 0) {
     throw new Error('An actor is required. Pass --actor or set MODERATION_ACTOR.');
   }
@@ -40,16 +36,10 @@ function requireReason(options: CliOptions): string {
 
 function parseEntityType(value: string): ModerationEntityType {
   const normalized = value.toLowerCase();
-  if (
-    normalized === 'folder' ||
-    normalized === 'portfolio' ||
-    normalized === 'template'
-  ) {
+  if (normalized === 'folder' || normalized === 'portfolio' || normalized === 'template') {
     return normalized as ModerationEntityType;
   }
-  throw new Error(
-    `Invalid entity type "${value}". Expected one of: folder, portfolio, template.`
-  );
+  throw new Error(`Invalid entity type "${value}". Expected one of: folder, portfolio, template.`);
 }
 
 async function runAction(
@@ -73,9 +63,7 @@ async function runAction(
       const state: ModerationState = action === 'hide' ? 'hidden' : 'flagged';
       await service.setModeration(entityType, key, state, reason, actor);
       // eslint-disable-next-line no-console
-      console.log(
-        `Set ${entityType} "${key}" to "${state}" (actor: ${actor}, reason: ${reason}).`
-      );
+      console.log(`Set ${entityType} "${key}" to "${state}" (actor: ${actor}, reason: ${reason}).`);
     }
   } finally {
     await pool.end();
@@ -97,9 +85,7 @@ export function buildModerationCommand(): Command {
       .option('--database-url <url>', 'Database connection string');
 
   addCommonOptions(
-    program
-      .command('hide <entityType> <key>')
-      .description('Hide an entry from listings and the directory')
+    program.command('hide <entityType> <key>').description('Hide an entry from listings and the directory')
   ).action(async (entityType: string, key: string, options: CliOptions) => {
     await runAction('hide', entityType, key, options);
   });
@@ -147,36 +133,28 @@ export function buildModerationCommand(): Command {
   });
 
   addCommonOptions(
-    program
-      .command('audit [entityType] [key]')
-      .description('Show the moderation audit trail')
-  ).action(
-    async (
-      entityType: string | undefined,
-      key: string | undefined,
-      options: CliOptions
-    ) => {
-      const pool = getPool(options);
-      const service = new ModerationService(pool);
-      try {
-        const filter = entityType ? parseEntityType(entityType) : undefined;
-        const entries = await service.listAudit(filter, key);
-        if (entries.length === 0) {
-          // eslint-disable-next-line no-console
-          console.log('No audit entries.');
-          return;
-        }
-        for (const entry of entries) {
-          // eslint-disable-next-line no-console
-          console.log(
-            `${entry.createdAt.toISOString()}\t${entry.entityType}\t${entry.entityKey}\t${entry.action}\t${entry.state ?? ''}\t${entry.actor}\t${entry.reason ?? ''}`
-          );
-        }
-      } finally {
-        await pool.end();
+    program.command('audit [entityType] [key]').description('Show the moderation audit trail')
+  ).action(async (entityType: string | undefined, key: string | undefined, options: CliOptions) => {
+    const pool = getPool(options);
+    const service = new ModerationService(pool);
+    try {
+      const filter = entityType ? parseEntityType(entityType) : undefined;
+      const entries = await service.listAudit(filter, key);
+      if (entries.length === 0) {
+        // eslint-disable-next-line no-console
+        console.log('No audit entries.');
+        return;
       }
+      for (const entry of entries) {
+        // eslint-disable-next-line no-console
+        console.log(
+          `${entry.createdAt.toISOString()}\t${entry.entityType}\t${entry.entityKey}\t${entry.action}\t${entry.state ?? ''}\t${entry.actor}\t${entry.reason ?? ''}`
+        );
+      }
+    } finally {
+      await pool.end();
     }
-  );
+  });
 
   return program;
 }

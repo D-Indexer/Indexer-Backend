@@ -3,11 +3,11 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { logger } from '../utils/logger';
 import { isCidReferenced } from '../services/ipfs';
+import { getEnv } from '../config/env';
 
 const router = Router();
 
-const IPFS_GATEWAY = process.env.IPFS_GATEWAY || 'http://127.0.0.1:8080';
-const IPFS_API = process.env.IPFS_API || 'http://127.0.0.1:5001';
+const IPFS_API = getEnv().IPFS_API_URL;
 
 // CIDv0: Qm... (base58btc, 46 chars)
 // CIDv1: b... (base32) or other multibase prefixes; keep it permissive but safe.
@@ -70,7 +70,7 @@ function setSecurityHeaders(res: Response, cid: string): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
   );
 }
 
@@ -84,12 +84,7 @@ function buildUpstreamUrl(cid: string, subPath: string): string {
   return encodedPath ? `${base}/${encodedPath}` : base;
 }
 
-async function streamFromKubo(
-  req: Request,
-  res: Response,
-  cid: string,
-  subPath: string,
-): Promise<void> {
+async function streamFromKubo(req: Request, res: Response, cid: string, subPath: string): Promise<void> {
   const url = buildUpstreamUrl(cid, subPath);
 
   const headers: Record<string, string> = {};
@@ -147,7 +142,7 @@ async function streamFromKubo(
   }
 
   const nodeStream = Readable.fromWeb(
-    upstream.body as unknown as import('stream/web').ReadableStream<Uint8Array>,
+    upstream.body as unknown as import('stream/web').ReadableStream<Uint8Array>
   );
 
   try {

@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { getEnv } from '../config/env';
 
 /**
  * Process-wide counting semaphore used to bound the number of concurrent
@@ -14,7 +15,7 @@ import { Request, Response, NextFunction } from 'express';
 const DEFAULT_UPLOAD_MAX_CONCURRENT = 4;
 
 function resolveMaxConcurrent(): number {
-  const raw = process.env.UPLOAD_MAX_CONCURRENT;
+  const raw = getEnv().UPLOAD_MAX_CONCURRENT;
   if (raw === undefined || raw.trim() === '') {
     return DEFAULT_UPLOAD_MAX_CONCURRENT;
   }
@@ -66,11 +67,7 @@ export function releaseUploadSlot(): void {
  * On saturation we respond `503` with `Retry-After` and destroy the socket
  * without reading the body.
  */
-export function uploadSemaphore(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): void {
+export function uploadSemaphore(req: Request, res: Response, next: NextFunction): void {
   if (!tryAcquireUploadSlot()) {
     // Tell the client to back off. `Retry-After` is in seconds.
     res.setHeader('Retry-After', '1');

@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { pool } from '../db/pool';
 import { subscribe, Unsubscribe } from '../db/listen';
 import { logger } from '../logger';
+import { getEnv } from '../config/env';
 
 export const streamRouter = Router();
 
@@ -9,7 +10,7 @@ const HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_MAX_CONNECTIONS_PER_IP = 5;
 
 const MAX_CONNECTIONS_PER_IP = (() => {
-  const raw = process.env.STREAM_MAX_CONNECTIONS_PER_IP;
+  const raw = getEnv().STREAM_MAX_CONNECTIONS_PER_IP;
   const parsed = raw ? Number.parseInt(raw, 10) : NaN;
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_CONNECTIONS_PER_IP;
 })();
@@ -84,11 +85,7 @@ interface ContractEventRow {
   created_at?: string | Date | null;
 }
 
-function eventMatches(
-  row: ContractEventRow,
-  topics: Set<string> | null,
-  owner: string | null,
-): boolean {
+function eventMatches(row: ContractEventRow, topics: Set<string> | null, owner: string | null): boolean {
   if (topics && !topics.has(row.topic)) {
     return false;
   }
@@ -98,10 +95,7 @@ function eventMatches(
   return true;
 }
 
-function writeEvent(
-  res: Response,
-  row: ContractEventRow,
-): void {
+function writeEvent(res: Response, row: ContractEventRow): void {
   const id = String(row.id);
   const data = JSON.stringify({
     id,
@@ -109,7 +103,7 @@ function writeEvent(
     owner: row.owner,
     ledger: typeof row.ledger === 'bigint' ? row.ledger.toString() : row.ledger,
     payload: row.payload,
-    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : (row.created_at ?? null),
   });
   res.write(`id: ${id}\n`);
   res.write(`event: ${row.topic}\n`);
@@ -124,7 +118,7 @@ async function replayMissedEvents(
   res: Response,
   cursor: bigint,
   topics: Set<string> | null,
-  owner: string | null,
+  owner: string | null
 ): Promise<bigint> {
   let lastId = cursor;
   const result = await pool.query<ContractEventRow>(
@@ -132,7 +126,7 @@ async function replayMissedEvents(
        FROM contract_events
       WHERE id > $1
       ORDER BY id ASC`,
-    [cursor.toString()],
+    [cursor.toString()]
   );
   for (const row of result.rows) {
     if (!eventMatches(row, topics, owner)) {
@@ -194,7 +188,9 @@ streamRouter.get('/stream', async (req: Request, res: Response) => {
   const owner = parseOwner(req.query.owner);
 
   const lastEventIdHeader = req.headers['last-event-id'];
-  const headerCursor = parseCursor(Array.isArray(lastEventIdHeader) ? lastEventIdHeader[0] : lastEventIdHeader);
+  const headerCursor = parseCursor(
+    Array.isArray(lastEventIdHeader) ? lastEventIdHeader[0] : lastEventIdHeader
+  );
   const queryCursor = parseCursor(req.query.lastEventId);
   const cursor = headerCursor ?? queryCursor;
 

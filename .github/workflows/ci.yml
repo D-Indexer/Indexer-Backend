@@ -62,6 +62,9 @@ jobs:
       - name: Test scheduled failure notification deduplication
         run: bash .github/scripts/test-notify-workflow-failure.sh
 
+      - name: Test route boot smoke behavior
+        run: node --test scripts/boot-smoke.test.mjs
+
       - name: Check generated config docs
         run: |
           npm run docs:config

@@ -83,6 +83,8 @@ the generated output differs from the committed files.
 | `API_CACHE_SWR_S` | Public API stale-while-revalidate window in seconds. | No | `0` | — | No |
 | `API_DATABASE_URL` | Optional database URL dedicated to API reads and writes. | No | — | — | Yes |
 | `API_NETWORK_DEFAULT` | Network passphrase used by API responses when not overridden. | No | — | — | No |
+| `CACHE_DEFAULT_TTL_MS` | CACHE_DEFAULT_TTL_MS configuration value. | No | — | — | No |
+| `CACHE_MAX_SIZE` | CACHE_MAX_SIZE configuration value. | No | — | — | No |
 | `CORS_ORIGIN` | Comma-separated list of allowed CORS origins, or * to allow all. Required in production. | No | — | `https://app.example.com` | No |
 | `DATABASE_DIRECT_URL` | Direct (non-pooled) PostgreSQL connection string for session-scoped work: LISTEN, migrations and any session-level locks. Set this when DATABASE_URL points at PgBouncer in transaction mode. Falls back to DATABASE_URL. See docs/database-connections.md. | No | — | `postgres://postgres:postgres@db-primary:5432/folder` | Yes |
 | `DATABASE_READ_URL` | DATABASE_READ_URL configuration value. | No | — | — | No |
@@ -98,6 +100,8 @@ the generated output differs from the committed files.
 | `DB_WAIT_MAX_DELAY_MS` | Maximum delay between database readiness retries. | No | `250` | — | No |
 | `DB_WAIT_TIMEOUT_MS` | Maximum time to wait for database availability during startup. | No | `10000` | — | No |
 | `ERROR_TRACKING_DSN` | Optional error reporting service endpoint. | No | — | — | Yes |
+| `FEDERATION_DOMAIN` | FEDERATION_DOMAIN configuration value. | No | — | — | No |
+| `FLAGS_UPDATED_BY` | FLAGS_UPDATED_BY configuration value. | No | — | — | No |
 | `FOLDER_CONTRACT_ID` | Contract address (C..., 56 characters) of the deployed Folder contract. | Yes | — | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` | No |
 | `FOLDER_CONTRACT_IDS` | Optional comma-separated contract identifiers with per-contract start ledgers. | No | — | — | No |
 | `HEALTHCHECK_CACHE_MS` | Duration to reuse dependency health probe results. | No | `5000` | — | No |
@@ -121,12 +125,14 @@ the generated output differs from the committed files.
 | `IPFS_GATEWAY` | Public IPFS gateway used to build content URLs. | Yes | — | `http://localhost:8080/ipfs` | No |
 | `IPFS_TIMEOUT_MS` | Timeout in milliseconds for IPFS API requests. | No | `30000` | `30000` | No |
 | `IPFS_VERIFY_CID` | Verify uploaded IPFS content identifiers. | No | `true` | — | No |
+| `MODERATION_ACTOR` | MODERATION_ACTOR configuration value. | No | — | — | No |
 | `NODE_ENV` | Runtime environment. Controls production-only validation rules. | No | `development` | `production` | No |
 | `PDF_PARSE_TIMEOUT_MS` | Maximum duration for PDF metadata parsing. | No | `30000` | — | No |
 | `PORT` | HTTP port the API server listens on. | No | `3000` | `3000` | No |
 | `PORTFOLIO_TRANSFERS_ENABLED` | PORTFOLIO_TRANSFERS_ENABLED configuration value. | No | — | — | No |
 | `RELEASE_VERSION` | Release identifier attached to error reports. | No | — | — | No |
 | `REQUEST_BODY_LIMIT` | Maximum accepted request body size (express body-parser syntax). | No | `1mb` | `1mb` | No |
+| `SCHEMA_PATH` | SCHEMA_PATH configuration value. | No | — | — | No |
 | `SHUTDOWN_FORCE_CLOSE_MS` | SHUTDOWN_FORCE_CLOSE_MS configuration value. | No | — | — | No |
 | `SHUTDOWN_TIMEOUT_MS` | Grace period in milliseconds for in-flight work during graceful shutdown. | No | `10000` | `10000` | No |
 | `STELLAR_NETWORK` | Stellar network profile used to resolve RPC, passphrase and contract defaults. | No | — | `testnet` | No |
@@ -136,6 +142,8 @@ the generated output differs from the committed files.
 | `STELLAR_RPC_TIMEOUT_MS` | Timeout in milliseconds for individual Stellar RPC requests. Deprecated alias: RPC_TIMEOUT_MS. | No | `10000` | `10000` | No |
 | `STELLAR_RPC_URL` | Soroban RPC endpoint. Deprecated alias: RPC_URL. | Yes | — | `https://soroban-testnet.stellar.org` | No |
 | `STELLAR_RPC_URLS` | Comma-separated ordered failover RPC endpoints. | No | — | `https://soroban-testnet.stellar.org` | No |
+| `STREAM_MAX_CONNECTIONS_PER_IP` | STREAM_MAX_CONNECTIONS_PER_IP configuration value. | No | — | — | No |
+| `TEST_DATABASE_URL` | TEST_DATABASE_URL configuration value. | No | — | — | No |
 | `TRUST_PROXY` | Express trusted proxy hop count or comma-separated CIDR list. | No | `false` | — | No |
 | `UPLOAD_BUNDLE_MAX_BYTES` | Maximum total bytes in an upload bundle. | No | `52428800` | — | No |
 | `UPLOAD_BUNDLE_MAX_FILES` | Maximum number of files in an upload bundle. | No | `20` | — | No |
@@ -145,5 +153,6 @@ the generated output differs from the committed files.
 | `UPLOAD_MAX_CONCURRENT` | Maximum simultaneous upload operations. | No | `4` | — | No |
 | `UPLOAD_MAX_IMAGE_PIXELS` | Maximum decoded image pixel count accepted for upload processing. | No | `40000000` | — | No |
 | `UPLOAD_MAX_IMAGE_SIDE` | Maximum width or height accepted for uploaded images. | No | `10000` | — | No |
+| `USER` | USER configuration value. | No | — | — | No |
 
 <!-- END GENERATED CONFIG TABLE -->

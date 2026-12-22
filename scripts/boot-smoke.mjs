@@ -1,14 +1,7 @@
+/* global AbortSignal, URL, console, fetch, process */
+import routes from './route-smoke-manifest.mjs';
+
 const baseUrl = process.env.BOOT_SMOKE_URL ?? 'http://127.0.0.1:3000';
-const routes = [
-  ['GET', '/'],
-  ['GET', '/health/live'],
-  ['GET', '/health/ready'],
-  ['GET', '/health'],
-  ['GET', '/folders'],
-  ['GET', '/templates'],
-  ['GET', '/portfolios/invalid-address'],
-  ['POST', '/upload'],
-];
 
 const failures = [];
 for (const [method, path] of routes) {

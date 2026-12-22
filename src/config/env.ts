@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { StrKey } from '@stellar/stellar-base';
 import { z } from 'zod';
-import { logger } from '../utils/logger';
 import networksJson from './networks.json';
 
 export type StellarNetwork = keyof typeof networksJson;
@@ -347,6 +346,15 @@ export const envSchema = z
     DB_POOL_RETRY_AFTER_S: z.coerce.number().int().positive().default(1),
     DB_WAIT_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
     DB_WAIT_MAX_DELAY_MS: z.coerce.number().int().positive().default(250),
+    CACHE_MAX_SIZE: z.coerce.number().int().positive().default(1000),
+    CACHE_DEFAULT_TTL_MS: z.coerce.number().int().positive().default(30_000),
+    FEDERATION_DOMAIN: z.string().min(1).default('folder'),
+    STREAM_MAX_CONNECTIONS_PER_IP: z.coerce.number().int().positive().default(20),
+    MODERATION_ACTOR: z.string().optional(),
+    FLAGS_UPDATED_BY: z.string().optional(),
+    USER: z.string().optional(),
+    SCHEMA_PATH: z.string().optional(),
+    TEST_DATABASE_URL: z.string().url().optional(),
     TRUST_PROXY: z.preprocess(
       (value) => {
         if (value === undefined || value === '' || value === 'false') return false;
@@ -667,8 +675,9 @@ export type TrustProxy = AppEnv['TRUST_PROXY'];
 /** Warn (once) when production runs without TRUST_PROXY, so client IPs may be wrong. */
 export function warnIfTrustProxyUnset(env: Pick<AppEnv, 'NODE_ENV' | 'TRUST_PROXY'>): void {
   if (env.NODE_ENV === 'production' && env.TRUST_PROXY === false) {
-    logger.warn(
-      'TRUST_PROXY is unset in production; req.ip will be the load balancer address. Set TRUST_PROXY to the hop count or trusted CIDRs.'
+    process.emitWarning(
+      'TRUST_PROXY is unset in production; req.ip will be the load balancer address. Set TRUST_PROXY to the hop count or trusted CIDRs.',
+      'ConfigurationWarning'
     );
   }
 }
@@ -719,13 +728,17 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     KUBO_URL: 'IPFS_API_URL',
     IPFS_API: 'IPFS_API_URL',
     DB_POOL_MAX: 'DB_MAX_CONNECTIONS',
+    POSTGRES_URL: 'DATABASE_URL',
   };
   const warned = warnedAliases;
   for (const [alias, canonical] of Object.entries(aliases)) {
     if (normalized[canonical] === undefined && normalized[alias] !== undefined)
       normalized[canonical] = normalized[alias];
     if (normalized[alias] !== undefined && !warned.has(alias)) {
-      logger.warn(`Environment variable ${alias} is deprecated; use ${canonical}.`);
+      process.emitWarning(
+        `Environment variable ${alias} is deprecated; use ${canonical}.`,
+        'DeprecationWarning'
+      );
       warned.add(alias);
     }
   }
@@ -738,7 +751,10 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
   }
   for (const alias of ['DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME']) {
     if (normalized[alias] !== undefined && !warned.has(alias)) {
-      logger.warn(`Environment variable ${alias} is deprecated; use DATABASE_URL.`);
+      process.emitWarning(
+        `Environment variable ${alias} is deprecated; use DATABASE_URL.`,
+        'DeprecationWarning'
+      );
       warned.add(alias);
     }
   }
@@ -773,6 +789,11 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     STELLAR_NETWORK_PASSPHRASE: parsed.data.STELLAR_NETWORK_PASSPHRASE ?? profile.passphrase,
     FOLDER_CONTRACT_ID: parsed.data.FOLDER_CONTRACT_ID ?? profile.contractId,
   };
+}
+
+/** Raw environment access for the composition root only. */
+export function getProcessEnv(): NodeJS.ProcessEnv {
+  return process.env;
 }
 
 export function getEnv(): AppEnv {

@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { loadEnv, type Env } from './config/env';
+import { getProcessEnv, loadEnv, type Env } from './config/env';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { createFolderService, type FolderService } from './services/folder.service';
 import { createPortfolioService, type PortfolioService } from './services/portfolio.service';
@@ -45,7 +45,7 @@ export interface AppDeps {
  * @param source Environment variables to load configuration from. Defaults to
  *   `process.env`, but callers (notably tests) may pass any object.
  */
-export function createContainer(source: NodeJS.ProcessEnv = process.env): Container {
+export function createContainer(source: NodeJS.ProcessEnv = getProcessEnv()): Container {
   const env = loadEnv(source);
 
   const pool = new Pool({
@@ -79,7 +79,7 @@ export function createContainer(source: NodeJS.ProcessEnv = process.env): Contai
  * with the given overrides applied. No global `process.env` mutation occurs.
  */
 export function createTestContainer(overrides: Partial<NodeJS.ProcessEnv> = {}): Container {
-  const source: NodeJS.ProcessEnv = { ...process.env, ...overrides };
+  const source: NodeJS.ProcessEnv = { ...getProcessEnv(), ...overrides };
   return createContainer(source);
 }
 

@@ -1,6 +1,7 @@
 import { Address, xdr } from '@stellar/stellar-base';
 import type { RawEvent } from './rpc';
 import { GENERATED_DECODERS } from './generated/events';
+import { getEnv, type AppEnv } from '../config/env';
 
 /**
  * Decoders for the Folder contract events documented in Indexer-Contract
@@ -39,12 +40,9 @@ export type KnownTopic = DecodedEvent['topic'];
  * `PORTFOLIO_TRANSFERS_ENABLED=true` (or `1`) to enable it.
  */
 export function portfolioTransfersEnabled(
-  env: Record<string, string | undefined> = process.env
+  env: Pick<AppEnv, 'PORTFOLIO_TRANSFERS_ENABLED'> = getEnv()
 ): boolean {
-  const raw = env.PORTFOLIO_TRANSFERS_ENABLED;
-  if (raw === undefined) return false;
-  const value = raw.trim().toLowerCase();
-  return value === 'true' || value === '1';
+  return env.PORTFOLIO_TRANSFERS_ENABLED;
 }
 
 function parseScVal(base64: string, what: string): xdr.ScVal {

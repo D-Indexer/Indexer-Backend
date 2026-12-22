@@ -22,6 +22,7 @@
 // `pg`-compatible Pool passed in by the caller.
 
 import type { Pool, PoolClient } from 'pg';
+import { getEnv } from '../config/env';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -613,7 +614,7 @@ import {
   isValidCron,
 } from '../jobs/runner';
 
-const connectionString = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
+const connectionString = getEnv().TEST_DATABASE_URL ?? getEnv().DATABASE_URL;
 const describeDb = connectionString ? describe : describe.skip;
 
 describeDb('job runner (postgres)', () => {

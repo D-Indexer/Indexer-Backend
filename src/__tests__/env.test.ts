@@ -62,7 +62,7 @@ describe('environment configuration', () => {
   });
 
   it('maps a deprecated RPC_URL alias and warns only once', () => {
-    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const warn = jest.spyOn(process, 'emitWarning').mockImplementation(() => undefined);
     try {
       const legacy = { ...validEnv, RPC_URL: validEnv.STELLAR_RPC_URL } as Record<string, string>;
       delete legacy['STELLAR_RPC_URL'];
@@ -73,6 +73,16 @@ describe('environment configuration', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it.each(['IPFS_URL', 'KUBO_URL', 'IPFS_API'])('maps deprecated %s to IPFS_API_URL', (alias) => {
+    const legacy: Record<string, string> = { ...validEnv, [alias]: validEnv.IPFS_API_URL };
+    delete legacy['IPFS_API_URL'];
+    expect(loadEnv(legacy).IPFS_API_URL).toBe(validEnv.IPFS_API_URL);
+  });
+
+  it('maps the deprecated RPC timeout alias', () => {
+    expect(loadEnv({ ...validEnv, RPC_TIMEOUT_MS: '1500' }).STELLAR_RPC_TIMEOUT_MS).toBe(1500);
   });
 
   it('converts deprecated split database settings to the canonical URL and pool size', () => {
