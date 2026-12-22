@@ -6,6 +6,8 @@ on:
     tags: ['v*']
   pull_request:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -249,6 +251,12 @@ jobs:
 
       - name: Build dev container image
         run: docker build -f .devcontainer/Dockerfile -t folder-indexer-devcontainer:ci .devcontainer
+
+      - name: Run checks in dev container
+        uses: devcontainers/ci@v0.3
+        with:
+          configFile: .devcontainer/devcontainer.json
+          runCmd: npm run check
 
   e2e:
     runs-on: ubuntu-latest

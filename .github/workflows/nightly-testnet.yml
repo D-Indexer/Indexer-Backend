@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: nightly-testnet
@@ -44,7 +45,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -63,6 +64,29 @@ jobs:
             grep -E 'seed[ =:]' "$RUNNER_TEMP/simulation.log" || true
           fi
           exit "$status"
+
+  notify-failure:
+    if: ${{ failure() }}
+    needs: [simulation, testnet]
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - name: Open or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Scheduled workflow failed: Nightly testnet"
+          body="The [Nightly testnet run](${RUN_URL}) failed. Inspect its job logs and distinguish test failures from transient RPC infrastructure errors."
+          issue=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
 
   testnet:
     runs-on: ubuntu-latest

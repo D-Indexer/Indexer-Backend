@@ -38,6 +38,7 @@ concurrency:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   canary:
@@ -65,7 +66,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
 
       - name: Install dependencies
@@ -112,3 +113,26 @@ jobs:
           path: canary-output.log
           if-no-files-found: ignore
           retention-days: 7
+
+  notify-failure:
+    if: ${{ failure() }}
+    needs: canary
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - name: Open or update the canary failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Scheduled workflow failed: Indexing Latency Canary"
+          body="The [Indexing Latency Canary run](${RUN_URL}) failed. Inspect the run logs to distinguish assertion failures from transient RPC infrastructure errors."
+          issue=$(gh issue list --state open --search "$title in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
