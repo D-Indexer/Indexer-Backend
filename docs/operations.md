@@ -622,3 +622,15 @@ asserts the exit code and duration.
   grace period.
 - Healthcheck commands run as children of the container process; `tini` reaps them, so
   repeated probes don't accumulate zombies.
+
+## Append-only index benchmark
+
+Run `psql -f scripts/bench/append-only-indexes.sql` against a disposable database to
+reproduce the 10 million row ledger-range comparison. On a local PostgreSQL 18 UTF-8
+cluster, the composite B-tree `(ledger, ledger_closed_at)` occupied 300 MB with 0.938 ms
+p95 for a 1,001-ledger count query. BRIN occupied 160 kB at 32 pages per range, 88 kB at
+64, and 48 kB at 128; p95 was 4.474 ms, 3.792 ms, and 5.973 ms respectively. The 64-page
+BRIN uses about 0.03% of the B-tree space while keeping this local range scan below 4 ms.
+The schema uses that setting for append-only ledger scans and retains B-tree primary keys
+for event-id point lookup. Re-run the benchmark on production hardware before changing
+the page range or removing other selective B-tree indexes.

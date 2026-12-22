@@ -11,19 +11,12 @@ import { GetEventsResult } from '../indexer/rpc';
 import { processPage, readState } from '../indexer/stellar';
 import { addr, ADMIN, makeEvent, OWNER, str, TESTNET_CONTRACT, testnetEvents, u32 } from './eventFixtures';
 
-const url = process.env.TEST_DATABASE_URL;
+const url = process.env['TEST_DATABASE_URL'];
 const describeDb = url ? describe : describe.skip;
 
 const API_ROLE = 'folder_api';
 const API_ROLE_PASSWORD = 'folder_api_test_password';
 const ROLES_SQL = readFileSync(join(__dirname, '..', '..', 'database', 'roles.sql'), 'utf8');
-
-function apiRoleUrl(base: string): string {
-  const parsed = new URL(base);
-  parsed.username = API_ROLE;
-  parsed.password = API_ROLE_PASSWORD;
-  return parsed.toString();
-}
 
 function page(events = testnetEvents, cursor = 'cursor-1'): GetEventsResult {
   return { events, cursor, latestLedger: 5654239, oldestLedger: 5533280 };
@@ -56,6 +49,10 @@ describeDb('indexer against Postgres', () => {
     return rows[0].n;
   }
 
+  async function expectRejected(sql: string, params: unknown[], pattern: RegExp): Promise<void> {
+    await expect(pool.query(sql, params)).rejects.toThrow(pattern);
+  }
+
   it('builds the read model from the real testnet events', async () => {
     await processPage(pool, TESTNET_CONTRACT, page());
 
@@ -72,7 +69,7 @@ describeDb('indexer against Postgres', () => {
     });
     expect(await count('portfolios')).toBe(2);
     expect(await count('admins')).toBe(1);
-    expect((await readState(pool)).cursor).toBe('cursor-1');
+    expect((await readState(pool))['cursor']).toBe('cursor-1');
   });
 
   it('stores the decomposed TOID and orders events by it', async () => {
@@ -100,7 +97,48 @@ describeDb('indexer against Postgres', () => {
     expect(second).toEqual({ applied: 0, ignored: 0, rejected: 0, duplicates: 10 });
     expect(await count('contract_events')).toBe(10);
     expect((await pool.query('SELECT * FROM portfolios ORDER BY owner')).rows).toEqual(before.rows);
-    expect((await readState(pool)).cursor).toBe('cursor-2');
+    expect((await readState(pool))['cursor']).toBe('cursor-2');
+  });
+
+  it('rejects overlapping portfolio validity ranges', async () => {
+    await pool.query(
+      `INSERT INTO portfolio_versions (owner, version, ipfs_cid, cid_normalized, template_id, at, from_ledger, to_ledger)
+       VALUES ($1, 1, 'raw-cid', NULL, 1, NOW(), 10, 20)`,
+      [OWNER]
+    );
+    await expect(
+      pool.query(
+        `INSERT INTO portfolio_versions (owner, version, ipfs_cid, cid_normalized, template_id, at, from_ledger, to_ledger)
+         VALUES ($1, 2, 'raw-cid-2', NULL, 1, NOW(), 15, 25)`,
+        [OWNER]
+      )
+    ).rejects.toMatchObject({ code: '23P01' });
+  });
+
+  it('records normalized folder-name collisions without dropping on-chain claims', async () => {
+    await pool.query(
+      `INSERT INTO contract_event_keys (id, ledger) VALUES ('collision-1', 1), ('collision-2', 2)`
+    );
+    await pool.query(
+      `INSERT INTO folders (owner, name, claimed_at, updated_at, last_event_id)
+       VALUES ('GOWNER1', 'Alice', NOW(), NOW(), 'collision-1'),
+              ('GOWNER2', 'Ａlice', NOW(), NOW(), 'collision-2')`
+    );
+    const { rows } = await pool.query(
+      `SELECT name_canonical, COUNT(*)::int AS owners
+         FROM folder_name_collisions
+        WHERE name_canonical = lower(normalize('Alice', NFKC))
+        GROUP BY name_canonical`
+    );
+    expect(rows).toEqual([{ name_canonical: 'alice', owners: 2 }]);
+    expect(
+      (
+        await pool.query('SELECT COUNT(*)::int AS n FROM folders WHERE owner IN ($1, $2)', [
+          'GOWNER1',
+          'GOWNER2',
+        ])
+      ).rows[0].n
+    ).toBe(2);
   });
 
   it('leaves no partial writes and keeps the old cursor when a page fails', async () => {
@@ -127,7 +165,7 @@ describeDb('indexer against Postgres', () => {
 
     expect(await count('contract_events')).toBe(1);
     expect(await count('folders')).toBe(0);
-    expect((await readState(pool)).cursor).toBe('before');
+    expect((await readState(pool))['cursor']).toBe('before');
   });
 
   it('keeps admin history across a remove/re-add sequence', async () => {
@@ -152,7 +190,7 @@ describeDb('indexer against Postgres', () => {
 
     const current = await pool.query('SELECT * FROM admins WHERE address = $1', [other]);
     expect(current.rows[0]).toMatchObject({ added_by: ADMIN });
-    expect(current.rows[0].added_event_id).toBe(events[3].id);
+    expect(current.rows[0].added_event_id).toBe(events[3]?.id);
 
     const at300 = await pool.query(
       "SELECT address FROM admins_at_ledger(300) WHERE action IN ('init', 'add') ORDER BY address"
@@ -171,7 +209,7 @@ describeDb('indexer against Postgres', () => {
     expect(result.rejected).toBe(1);
     const { rows } = await pool.query('SELECT status, error FROM contract_events');
     expect(rows[0]).toMatchObject({ status: 'rejected', error: expect.stringMatching(/template_id/) });
-    expect((await readState(pool)).cursor).toBe('past-bad');
+    expect((await readState(pool))['cursor']).toBe('past-bad');
   });
 
   it('rejects, rather than blocks on, an event that violates a constraint', async () => {
@@ -214,10 +252,6 @@ describeDb('indexer against Postgres', () => {
   });
 
   describe('domain invariant CHECK constraints', () => {
-    async function expectRejected(sql: string, params: unknown[], pattern: RegExp) {
-      await expect(pool.query(sql, params)).rejects.toThrow(pattern);
-    }
-
     it('rejects malformed strkeys on address columns', async () => {
       const bad = 'g' + 'A'.repeat(55); // lowercase first char
       await expectRejected(
@@ -293,10 +327,12 @@ describeDb('indexer against Postgres', () => {
 
     it('enforces the upload_usage primary key', async () => {
       const day = '2024-01-01';
-      await pool.query(
-        'INSERT INTO upload_usage (client_hash, day, bytes, files) VALUES ($1, $2, $3, $4)',
-        ['hash-a', day, 10, 1]
-      );
+      await pool.query('INSERT INTO upload_usage (client_hash, day, bytes, files) VALUES ($1, $2, $3, $4)', [
+        'hash-a',
+        day,
+        10,
+        1,
+      ]);
       await expectRejected(
         'INSERT INTO upload_usage (client_hash, day, bytes, files) VALUES ($1, $2, $3, $4)',
         ['hash-a', day, 5, 1],
