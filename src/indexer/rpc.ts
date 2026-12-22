@@ -35,6 +35,8 @@ export type GetEventsParams = {
   limit: number;
   /** Inclusive upper bound; only supported by RPCs that accept ranged scans. */
   endLedger?: number;
+  /** Abort with ResponseTooLargeError once the response body exceeds this many bytes. */
+  maxBytes?: number;
 } & ({ startLedger: number; cursor?: never } | { cursor: string; startLedger?: never });
 
 export type HealthResult = {
@@ -93,6 +95,32 @@ export class LedgerRangeError extends RpcError {
   ) {
     super(message, -32600, false);
     this.name = 'LedgerRangeError';
+  }
+}
+
+/** The response body exceeded `maxBytes`; request a smaller page. */
+export class ResponseTooLargeError extends RpcError {
+  constructor(readonly maxBytes: number) {
+    super(`RPC response exceeded ${maxBytes} bytes`, undefined, false);
+    this.name = 'ResponseTooLargeError';
+  }
+}
+
+/** Read a body as text, cancelling the download as soon as it exceeds `maxBytes`. */
+async function readBody(response: Response, maxBytes?: number): Promise<string> {
+  if (maxBytes === undefined || !response.body) return response.text();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks, size).toString('utf8');
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new ResponseTooLargeError(maxBytes);
+    }
+    chunks.push(value);
   }
 }
 
@@ -199,7 +227,12 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
   const headers: Record<string, string> = { 'content-type': 'application/json', ...options.headers };
   let nextId = 1;
 
-  async function callOnce<T>(method: string, params?: unknown, signal?: AbortSignal): Promise<T> {
+  async function callOnce<T>(
+    method: string,
+    params?: unknown,
+    signal?: AbortSignal,
+    maxBytes?: number
+  ): Promise<T> {
     if (signal?.aborted) throw new RpcAbortError();
     let response: Response;
     try {
@@ -222,14 +255,13 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
       throw new RpcError(`${method} to ${safeUrl} returned HTTP ${response.status}`, undefined, retryable);
     }
 
-    const body = (await abortable(response.json(), signal)) as {
-      result?: T;
-      error?: { code: number; message: string };
-    };
+    let raw = '';
+    let body: { result?: T; error?: { code: number; message: string } };
     try {
-      raw = await response.text();
+      raw = await readBody(response, maxBytes);
       body = JSON.parse(raw) as typeof body;
-    } catch {
+    } catch (err) {
+      if (err instanceof ResponseTooLargeError) throw err;
       const contentType = response.headers.get('content-type') ?? 'unknown';
       logger.warn('RPC returned a non-JSON body', {
         method,
@@ -267,10 +299,15 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
     return body.result;
   }
 
-  async function call<T>(method: string, params?: unknown, signal?: AbortSignal): Promise<T> {
+  async function call<T>(
+    method: string,
+    params?: unknown,
+    signal?: AbortSignal,
+    maxBytes?: number
+  ): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await callOnce<T>(method, params, signal);
+        return await callOnce<T>(method, params, signal, maxBytes);
       } catch (err) {
         if (signal?.aborted) throw new RpcAbortError();
         if (!(err instanceof RpcError) || !err.retryable || attempt >= maxAttempts) throw err;
@@ -293,7 +330,7 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
           contractIds: params.contractIds ?? (params.contractId ? [params.contractId] : []),
         }],
         pagination,
-      }).then((result) =>
+      }, signal, params.maxBytes).then((result) =>
         assertGetEventsInvariants(
           parseRpcResult('getEvents', getEventsResultSchema, result),
           params.contractId
@@ -408,8 +445,8 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
         return result;
       } catch (err) {
         lastError = err;
-        // A ledger-range error is a valid answer from a healthy endpoint.
-        if (err instanceof LedgerRangeError) {
+        // A ledger-range or oversized response is a valid answer from a healthy endpoint.
+        if (err instanceof LedgerRangeError || err instanceof ResponseTooLargeError) {
           succeeded(endpoint);
           throw err;
         }
@@ -430,6 +467,9 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
     },
     getEvents(params) {
       return attempt('getEvents', (client) => client.getEvents(params));
+    },
+    getLedgerEntries(params) {
+      return attempt('getLedgerEntries', (client) => client.getLedgerEntries(params));
     },
     async getHealth() {
       const health = await attempt('getHealth', (client) => client.getHealth());

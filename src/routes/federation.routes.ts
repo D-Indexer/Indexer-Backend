@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { folderService } from '../services/folder.service';
+import pool from '../db/client';
+import { isConfusableFlagged } from '../services/confusables';
 import { logger } from '../utils/logger';
 
 /**
@@ -21,10 +23,14 @@ import { logger } from '../utils/logger';
  * Responses follow SEP-2:
  *  - Success: `{ stellar_address, account_id }`
  *  - Not found: HTTP 404 with `{ detail: "..." }`
+ *  - Name flagged as confusable and not yet reviewed by an operator: HTTP 404
+ *    with CONFUSABLE_DETAIL (forward and reverse), so payments aren't misdirected
  *  - Bad input: HTTP 400 with `{ detail: "..." }`
  */
 
 const FEDERATION_DOMAIN = (process.env.FEDERATION_DOMAIN || 'folder').toLowerCase();
+
+const CONFUSABLE_DETAIL = 'Name is visually confusable with another folder and is pending review';
 
 const querySchema = z.object({
   type: z.enum(['name', 'id']),
@@ -103,6 +109,11 @@ async function handleForwardLookup(
       return;
     }
 
+    if (await isConfusableFlagged(pool, folderName)) {
+      sendError(res, 404, CONFUSABLE_DETAIL);
+      return;
+    }
+
     const body: FederationResponse = {
       stellar_address: `${folderName}*${FEDERATION_DOMAIN}`,
       account_id: folder.stellarAddress,
@@ -126,6 +137,11 @@ async function handleReverseLookup(res: Response, q: string): Promise<void> {
     const folder = await folderService.getByStellarAddress(accountId);
     if (!folder) {
       sendError(res, 404, 'Account not found');
+      return;
+    }
+
+    if (await isConfusableFlagged(pool, folder.name)) {
+      sendError(res, 404, CONFUSABLE_DETAIL);
       return;
     }
 
@@ -164,6 +180,3 @@ export function createFederationRouter(): Router {
 }
 
 export const federationRouter = createFederationRouter();
-```
-
-Note: This file assumes `folderService` exposes `getByName(name)` and `getByStellarAddress(address)` methods, and that `logger` is available at `../utils/logger`. If the existing service uses different method names (e.g. `findByName`, `findByStellarAddress`), adjust the calls accordingly. The route must be registered in `app.ts` via `app.use(federationRouter)` (or `app.use('/', federationRouter)`) so that `GET /federation` is served at the root path.

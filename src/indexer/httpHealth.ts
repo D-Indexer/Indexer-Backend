@@ -1,5 +1,7 @@
 import http from 'http';
 import { AddressInfo } from 'net';
+import { getEffectivePageLimit } from './pageBudget';
+import { getSelfTestResult, type SelfTestResult } from './selfTest';
 
 /**
  * In-memory health state for the indexer process.
@@ -21,6 +23,10 @@ export interface HealthState {
   backoffMs: number;
   /** Whether the indexer has been halted. */
   halted: boolean;
+  /** Startup decoder self-test result, or null if it has not run. */
+  selfTest?: SelfTestResult | null;
+  /** Page limit in effect; below INDEXER_PAGE_LIMIT after an oversized page. */
+  effectivePageLimit?: number | null;
 }
 
 export interface HealthConfig {
@@ -151,7 +157,11 @@ export class HealthTracker {
   }
 
   getState(): HealthState {
-    return { ...this.state };
+    return {
+      ...this.state,
+      selfTest: getSelfTestResult(),
+      effectivePageLimit: getEffectivePageLimit(),
+    };
   }
 
   /** Record that a tick finished successfully. */
@@ -179,11 +189,11 @@ export class HealthTracker {
   }
 
   health(now: number = Date.now()): HealthReport {
-    return evaluateHealth(this.state, this.config, now);
+    return evaluateHealth(this.getState(), this.config, now);
   }
 
   readiness(now: number = Date.now()): HealthReport {
-    return evaluateReadiness(this.state, this.config, now);
+    return evaluateReadiness(this.getState(), this.config, now);
   }
 }
 

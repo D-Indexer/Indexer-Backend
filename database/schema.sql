@@ -140,6 +140,21 @@ CREATE TABLE IF NOT EXISTS folder_name_history (
 ALTER TABLE folders ADD COLUMN IF NOT EXISTS live_until_ledger INTEGER;
 ALTER TABLE folders ADD COLUMN IF NOT EXISTS ttl_checked_at TIMESTAMPTZ;
 
+-- UTS #39 skeleton of the name; equal skeletons look alike (src/services/confusables.ts).
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS name_skeleton TEXT;
+CREATE INDEX IF NOT EXISTS idx_folders_name_skeleton ON folders (name_skeleton);
+
+-- Flags raised by the indexer. An uncleared 'confusable' flag blocks federation lookups.
+CREATE TABLE IF NOT EXISTS folder_flags (
+  owner       TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  reason      TEXT NOT NULL,
+  flagged_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  cleared_at  TIMESTAMPTZ,
+  cleared_by  TEXT,
+  PRIMARY KEY (owner, name, reason)
+);
+
 CREATE INDEX IF NOT EXISTS idx_folders_live_until
   ON folders (live_until_ledger) WHERE live_until_ledger IS NOT NULL;
 
