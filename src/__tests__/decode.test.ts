@@ -1,11 +1,13 @@
 import { decodeEvent, EventDecodeError } from '../indexer/decode';
+import { resetEnvCacheForTests } from '../config/env';
 import { addr, ADMIN, makeEvent, OWNER, str, testnetEvents, u32 } from './eventFixtures';
 
-const TRANSFER_FLAG = 'INDEXER_PORTFOLIO_TRANSFERS';
+const TRANSFER_FLAG = 'PORTFOLIO_TRANSFERS_ENABLED';
 
 function withTransferFlag<T>(enabled: boolean, fn: () => T): T {
   const previous = process.env[TRANSFER_FLAG];
   process.env[TRANSFER_FLAG] = enabled ? 'true' : 'false';
+  resetEnvCacheForTests();
   try {
     return fn();
   } finally {
@@ -14,6 +16,7 @@ function withTransferFlag<T>(enabled: boolean, fn: () => T): T {
     } else {
       process.env[TRANSFER_FLAG] = previous;
     }
+    resetEnvCacheForTests();
   }
 }
 

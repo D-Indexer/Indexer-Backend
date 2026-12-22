@@ -1,8 +1,19 @@
 import type { Pool, PoolClient } from 'pg';
-import { Contract, xdr } from '@stellar/stellar-sdk';
+import { FeeBumpTransaction, MuxedAccount, Networks, TransactionBuilder, xdr } from '@stellar/stellar-base';
 import { decodeEvent, decodeTopic, DecodedEvent, EventDecodeError } from './decode';
-import { applyEvent, reapplyOrphans } from './handlers';
-import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent } from './rpc';
+import { applyEvent, cacheTagsFor } from './handlers';
+import {
+  contractInstanceKey,
+  EventSource,
+  GetEventsParams,
+  GetEventsResult,
+  GetTransactionResult,
+  isAbortError,
+  LedgerRangeError,
+  RawEvent,
+  RpcError,
+  wasmHashFromEntry,
+} from './rpc';
 import { logger } from '../utils/logger';
 import { runWithContext } from '../utils/context';
 
@@ -29,21 +40,33 @@ export const STATE = {
   status: 'status',
   lastError: 'last_error',
   lastGap: 'last_gap',
-  /** Bumped by every state write; guards cursor writes against a concurrent reset. */
-  version: 'state_version',
+  cursorRecovered: 'cursor_recovered',
+  networkPassphrase: 'network_passphrase',
+  wasmHash: 'wasm_hash',
+  wasmUpgrade: 'wasm_upgrade',
+  enrichCursor: 'enrichment_cursor',
 } as const;
 
-export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid';
+export type IndexerStatus =
+  'ok' | 'error' | 'retention_gap' | 'cursor_invalid' | 'wasm_upgrade' | 'fatal_db_error';
+export type WasmUpgradePolicy = 'halt' | 'warn';
 export type RetentionGapPolicy = 'halt' | 'skip';
 
 export type Db = Pick<Pool, 'connect' | 'query'>;
 
 export type IndexerConfig = {
-  contractId?: string;
+  contractId: string;
+  /** Index several contracts through one cursor; defaults to `[contractId]`. */
   contractIds?: string[];
+  /** Network name recorded with every row the indexer writes. */
   network?: string;
+  /** Passphrase the RPC must report; checked by validateStartup. */
+  networkPassphrase?: string;
   startLedgers?: Record<string, number>;
   pollIntervalMs: number;
+  /** Shortest delay between ticks while behind the chain tip (see adaptiveDelay). */
+  catchUpIntervalMs?: number;
+  ledgerCloseTimeMs?: number;
   pageLimit: number;
   /** First ledger to index when there is no saved cursor. Defaults to the RPC's oldest ledger. */
   startLedger?: number;
@@ -56,13 +79,51 @@ export type IndexerConfig = {
    * ledger keeps moving forward. Defaults to 5.
    */
   maxGapResumeAttempts?: number;
+  /** Halt when more than this share of a page's known events is rejected. Defaults to 0.5. */
+  maxRejectionRate?: number;
+  /** Smallest number of known events the rejection rate is computed on. */
+  minRejectionSample?: number;
+  /** Expected contract WASM hashes; empty allows any. */
+  wasmAllowList?: string[];
+  onWasmUpgrade?: WasmUpgradePolicy;
+  /** Fetch transaction details in the background. Defaults to true. */
+  enrichTransactions?: boolean;
+  enrichBatchSize?: number;
+  /** Deadline for one tick. */
+  tickTimeoutMs?: number;
+  /** How long stop() waits for the in-flight tick. Defaults to tickTimeoutMs. */
+  shutdownTimeoutMs?: number;
 };
+
+/**
+ * Purges CDN cache entries by surrogate key after a page commits. Implementations
+ * must be best-effort: the indexer logs and swallows their failures.
+ */
+export interface CachePurger {
+  purge(keys: string[]): Promise<void>;
+}
+
+/** Default purger: does nothing (no CDN configured). */
+export const noopCachePurger: CachePurger = { purge: async () => undefined };
+
+/** Progress callbacks from the poll loop, used by the embedded health server. */
+export interface IndexerObserver {
+  tickFinished?(): void;
+  pageIndexed?(ledger: number): void;
+  tickFailed?(backoffMs: number): void;
+  halted?(): void;
+}
 
 export type IndexerDependencies = {
   db: Db;
   rpc: EventSource;
   config: IndexerConfig;
   onCidApplied?: (cid: string) => void | Promise<void>;
+  /** Defaults to noopCachePurger. */
+  purger?: CachePurger;
+  observer?: IndexerObserver;
+  /** Aborts in-flight RPC calls and stops the loop. */
+  signal?: AbortSignal;
 };
 
 export type PageResult = {
@@ -72,6 +133,9 @@ export type PageResult = {
   duplicates: number;
   orphaned: number;
 };
+
+export type PageOptions = Pick<IndexerConfig, 'network' | 'maxRejectionRate' | 'minRejectionSample'> &
+  Pick<IndexerDependencies, 'onCidApplied' | 'purger'>;
 
 /** Channel used to announce committed pages to API replicas. */
 export const INDEXED_CHANNEL = 'folder_indexed';
@@ -95,7 +159,11 @@ export type IndexedNotification = {
 export function buildIndexedNotification(lastLedger: number, keys: Iterable<string>): string {
   const unique = [...new Set(keys)];
   const encode = (list: string[], fullRefresh: boolean) =>
-    JSON.stringify({ last_ledger: lastLedger, keys: list, full_refresh: fullRefresh } satisfies IndexedNotification);
+    JSON.stringify({
+      last_ledger: lastLedger,
+      keys: list,
+      full_refresh: fullRefresh,
+    } satisfies IndexedNotification);
 
   const full = encode(unique, false);
   if (Buffer.byteLength(full, 'utf8') <= MAX_NOTIFY_PAYLOAD_BYTES) return full;
@@ -165,6 +233,25 @@ export class RejectionRateError extends Error {
   }
 }
 
+/** An RPC paging cursor: `<TOID>-<op index>`, both decimal, e.g. `0024284788768636927-4294967295`. */
+const CURSOR_PATTERN = /^\d{1,20}-\d{1,10}$/;
+
+/** True when `cursor` is a well-formed RPC paging cursor pointing at a positive ledger. */
+export function isValidCursor(cursor: string): boolean {
+  return CURSOR_PATTERN.test(cursor) && ledgerFromCursor(cursor) > 0;
+}
+
+export class CursorInvalidError extends Error {
+  constructor(readonly cursor: string) {
+    super(
+      `Saved cursor ${JSON.stringify(cursor)} is not a valid RPC paging cursor and there is no valid ` +
+        'last_ledger to fall back to. Run `npm run indexer -- reset-cursor <ledger>` to resume ' +
+        'indexing. See docs/operations.md#invalid-cursor.'
+    );
+    this.name = 'CursorInvalidError';
+  }
+}
+
 export class RetentionGapError extends Error {
   constructor(
     readonly requestedLedger: number,
@@ -181,33 +268,25 @@ export class RetentionGapError extends Error {
 
 /** Ledger encoded in an RPC paging cursor / event id (a TOID: ledger << 32 | tx/op bits). */
 export function ledgerFromCursor(cursor: string): number {
-  const toid = BigInt(cursor.split('-')[0]);
+  const toid = BigInt(cursor.split('-', 1)[0] ?? '');
   return Number(toid >> 32n);
-}
-
-/** Owner address carried by an event, when it has one. */
-function ownerOf(event: RawEvent): string | null {
-  try {
-    const decoded = decodeEvent(event);
-    return decoded && 'owner' in decoded ? decoded.owner : null;
-  } catch {
-    return null;
-  }
 }
 
 function scannedLedger(page: GetEventsResult): number {
   try {
     return ledgerFromCursor(page.cursor);
   } catch {
-    return page.events.length ? page.events[page.events.length - 1].ledger : page.latestLedger;
+    return page.events[page.events.length - 1]?.ledger ?? page.latestLedger;
   }
 }
 
-export async function readState(db: Pick<Pool, 'query'>, network?: string): Promise<Partial<Record<string, string>>> {
-  const { rows } = await db.query<{ key: string; value: string }>(
-    network ? 'SELECT key, value FROM indexer_state WHERE network = $1' : 'SELECT key, value FROM indexer_state',
-    network ? [network] : undefined
-  );
+/**
+ * indexer_state is keyed by (network, key). A database serves one network
+ * (validateStartup refuses another), so every writer and reader (the indexer,
+ * its CLI and the API's readiness checks) uses the default network key.
+ */
+export async function readState(db: Pick<Pool, 'query'>): Promise<Partial<Record<string, string>>> {
+  const { rows } = await db.query<{ key: string; value: string }>('SELECT key, value FROM indexer_state');
   return Object.fromEntries(rows.map((row) => [row.key, row.value]));
 }
 
@@ -217,11 +296,15 @@ export function partitionNameForLedger(ledger: number, span = PARTITION_LEDGER_S
   return `contract_events_p${start}`;
 }
 
+/** Serialises partition creation, which CREATE TABLE IF NOT EXISTS alone doesn't. */
+const PARTITION_LOCK_KEY = 0x1d1e7e6;
+
 /**
  * Create the partition covering `ledger` (and the next `lookahead` ones) if
- * missing, plus the default partition as a safety net. Idempotent and safe to
- * call concurrently: CREATE TABLE IF NOT EXISTS + CREATE ... PARTITION OF are
- * guarded by the catalog, and duplicate-object races are ignored.
+ * missing. Safe to call from concurrent page transactions: creation is
+ * serialised by a transaction advisory lock, taken only when something is
+ * missing. A range that already has rows in the default partition is left
+ * there, because Postgres refuses to split them out.
  */
 export async function ensurePartitions(
   db: Pick<Pool, 'query'>,
@@ -234,105 +317,47 @@ export async function ensurePartitions(
   for (let i = 0; i <= lookahead; i++) {
     const start = first + i * span;
     const end = start + span;
-    const name = `contract_events_p${start}`;
-    try {
-      await db.query(
-        `CREATE TABLE IF NOT EXISTS ${name} PARTITION OF contract_events
-           FOR VALUES FROM (${start}) TO (${end})`
-      );
-    } catch (err) {
-      // 42P07 duplicate_table / 23505 unique_violation: another worker won the race.
-      const code = (err as { code?: unknown })?.code;
-      if (code !== '42P07' && code !== '23505') throw err;
-    }
-  }
-  try {
-    await db.query('CREATE TABLE IF NOT EXISTS contract_events_default PARTITION OF contract_events DEFAULT');
-  } catch (err) {
-    const code = (err as { code?: unknown })?.code;
-    if (code !== '42P07' && code !== '23505') throw err;
+    const name = partitionNameForLedger(start, span);
+    const { rows } = await db.query<{ skip: boolean }>(
+      `SELECT to_regclass($1) IS NOT NULL
+              OR EXISTS (SELECT 1 FROM contract_events_default WHERE ledger >= $2 AND ledger < $3) AS skip`,
+      [name, start, end]
+    );
+    if (rows[0]?.skip) continue;
+    await db.query('SELECT pg_advisory_xact_lock($1)', [PARTITION_LOCK_KEY]);
+    await db.query(
+      `CREATE TABLE IF NOT EXISTS ${name} PARTITION OF contract_events
+         FOR VALUES FROM (${start}) TO (${end})`
+    );
   }
 }
 
 export async function writeState(
   db: Pick<Pool, 'query'>,
-  entries: Partial<Record<string, string | null>>,
-  network?: string
-): Promise<void> {
-  const upserts: [string, string][] = [];
-  const deletes: string[] = [];
-  for (const [key, value] of Object.entries(entries)) {
-    if (value === null || value === undefined) {
-      await db.query(
-        network ? 'DELETE FROM indexer_state WHERE network = $1 AND key = $2' : 'DELETE FROM indexer_state WHERE key = $1',
-        network ? [network, key] : [key]
-      );
-    } else {
-      await db.query(
-        `INSERT INTO indexer_state (key, value, version, updated_at) VALUES ($1, $2, 1, NOW())
-         ON CONFLICT (key) DO UPDATE
-           SET value = EXCLUDED.value, version = indexer_state.version + 1, updated_at = NOW()`,
-        [key, value]
-      );
-    }
-  }
-}
-
-/** Current state version (0 when the indexer has never written state). */
-export function stateVersion(state: Partial<Record<string, string>>): number {
-  return Number(state[STATE.version] ?? 0) || 0;
-}
-
-/**
- * Write state only if it has not changed since `expectedVersion` was read.
- * Returns false when another writer (e.g. `reset-cursor`) got there first.
- */
-export async function writeStateIfUnchanged(
-  db: Pick<Pool, 'query'>,
-  expectedVersion: number,
   entries: Partial<Record<string, string | null>>
-): Promise<boolean> {
-  const { rows } = await db.query<{ value: string }>(
-    `UPDATE indexer_state
-        SET value = $2, version = version + 1, updated_at = NOW()
-      WHERE key = $1 AND version = $3
-      RETURNING value`,
-    [STATE.version, String(expectedVersion + 1), expectedVersion]
-  );
-  if (rows.length === 0) return false;
+): Promise<void> {
   for (const [key, value] of Object.entries(entries)) {
     if (value === null || value === undefined) {
       await db.query('DELETE FROM indexer_state WHERE key = $1', [key]);
     } else if (key === STATE.lastSuccessAt) {
+      // Stamped with the database clock, so a skewed host clock can't make the
+      // indexer look stale (see readStaleness).
       await db.query(
-        `INSERT INTO indexer_state (key, value, updated_at) VALUES ($1, to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), NOW())
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+        `INSERT INTO indexer_state (key, value, version, updated_at)
+         VALUES ($1, to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'), 1, NOW())
+         ON CONFLICT (network, key) DO UPDATE
+           SET value = EXCLUDED.value, version = indexer_state.version + 1, updated_at = NOW()`,
         [key]
       );
     } else {
       await db.query(
         `INSERT INTO indexer_state (key, value, version, updated_at) VALUES ($1, $2, 1, NOW())
-         ON CONFLICT (key) DO UPDATE
+         ON CONFLICT (network, key) DO UPDATE
            SET value = EXCLUDED.value, version = indexer_state.version + 1, updated_at = NOW()`,
         [key, value]
       );
     }
   }
-  return true;
-}
-
-/** Record an operator command in `operator_actions`. */
-export async function recordOperatorAction(
-  db: Pick<Pool, 'query'>,
-  action: string,
-  target: string | null,
-  details: Record<string, unknown> = {}
-): Promise<void> {
-  await db.query('INSERT INTO operator_actions (action, target, details) VALUES ($1, $2, $3)', [
-    action,
-    target,
-    JSON.stringify(details),
-  ]);
 }
 
 export type GapReason = 'retention' | 'config' | 'manual';
@@ -390,12 +415,12 @@ export async function recordGap(db: Db, gap: GapRecord): Promise<void> {
     const row = latest[0];
     await writeState(client, {
       [STATE.lastGap]: JSON.stringify({
-        id: row.id,
-        reason: row.reason,
-        missedFrom: row.missed_from,
-        missedTo: row.missed_to,
-        resumedAt: row.resumed_at,
-        at: row.detected_at.toISOString(),
+        id: row?.id ?? null,
+        reason: row?.reason ?? gap.reason,
+        missedFrom: row?.missed_from ?? gap.missedFrom,
+        missedTo: row?.missed_to ?? gap.missedTo,
+        resumedAt: row?.resumed_at ?? gap.resumedAt,
+        at: (row?.detected_at ?? new Date()).toISOString(),
       }),
     });
     await client.query('COMMIT');
@@ -436,32 +461,6 @@ export class StartupValidationError extends Error {
   }
 }
 
-/** Ledger key for a contract instance, as base64 XDR accepted by `getLedgerEntries`. */
-export function contractInstanceKey(contractId: string): string {
-  return xdr.LedgerKey.contractData(
-    new xdr.LedgerKeyContractData({
-      contract: new Contract(contractId).address().toScAddress(),
-      key: xdr.ScVal.scvLedgerKeyContractInstance(),
-      durability: xdr.ContractDataDurability.persistent(),
-    })
-  ).toXDR('base64');
-}
-
-/** WASM hash of a contract instance entry, or null when the entry is not a contract instance. */
-export function wasmHashFromEntry(entryXdr: string): string | null {
-  try {
-    const entry = xdr.LedgerEntryData.fromXDR(entryXdr, 'base64');
-    if (entry.switch().name !== 'contractData') return null;
-    const data = entry.contractData();
-    if (data.key().switch().name !== 'scvLedgerKeyContractInstance') return null;
-    const executable = data.val().instance().executable();
-    if (executable.switch().name !== 'contractExecutableWasm') return null;
-    return executable.wasmHash().toString('hex');
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Startup checks: the RPC must serve the configured network, the contract must
  * exist on it, and the database must not have been used with another network.
@@ -478,7 +477,10 @@ export async function validateStartup(deps: IndexerDependencies): Promise<void> 
     );
   }
 
-  const { entries } = await deps.rpc.getLedgerEntries([contractInstanceKey(contractId)], deps.signal);
+  const { entries } = await deps.rpc.getLedgerEntries(
+    { keys: [contractInstanceKey(contractId)] },
+    deps.signal
+  );
   const entry = entries?.[0];
   if (!entry) {
     throw new StartupValidationError(
@@ -543,9 +545,6 @@ const DB_ERROR_CLASSES: Record<string, DbErrorClass> = {
   '42501': 'fatal', // insufficient_privilege
 };
 
-/** SQLSTATE classes that are always transient (connection exceptions). */
-const TRANSIENT_CLASSES = ['08'];
-
 /**
  * Classify a Postgres error by SQLSTATE. `deterministic` errors are the event's
  * fault (reject it), `transient` ones are retried, `fatal` ones halt indexing.
@@ -554,9 +553,8 @@ export function classifyDbError(err: unknown): DbErrorClass {
   const code = (err as { code?: unknown })?.code;
   if (typeof code !== 'string') return 'transient';
   const known = DB_ERROR_CLASSES[code];
-  if (known) return known;
-  if (TRANSIENT_CLASSES.some((prefix) => code.startsWith(prefix))) return 'transient';
-  return 'transient';
+  // Class 08 (connection exceptions) and anything unlisted is worth retrying.
+  return known ?? 'transient';
 }
 
 /**
@@ -623,6 +621,8 @@ export async function withDbRetry<T>(fn: () => Promise<T>): Promise<T> {
     try {
       return await fn();
     } catch (err) {
+      // Our own verdicts about the page aren't database errors.
+      if (err instanceof RejectionRateError) throw err;
       const kind = classifyDbError(err);
       if (kind === 'fatal') {
         throw new FatalDbError((err as { code: string }).code, err);
@@ -640,31 +640,6 @@ export async function withDbRetry<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Entity keys touched by an event, used to keep NOTIFY payloads compact.
- * Falls back to the event's contract and topic when no finer key is known.
- */
-function affectedEntityKeys(event: RawEvent): string[] {
-  const keys: string[] = [];
-  try {
-    const decoded = decodeEvent(event);
-    if (decoded && typeof decoded === 'object') {
-      const record = decoded as unknown as Record<string, unknown>;
-      for (const field of ['key', 'id', 'address', 'account', 'folderId', 'folder_id']) {
-        const value = record[field];
-        if (typeof value === 'string' && value.length > 0) keys.push(value);
-      }
-    }
-  } catch {
-    // Undecodable events were rejected or ignored; nothing to announce.
-  }
-  if (keys.length === 0) {
-    const topic = decodeTopic(event);
-    if (topic) keys.push(topic);
-  }
-  return keys;
-}
-
-/**
  * Decompose an RPC event id (a TOID: `ledger << 32 | txOrder << 12 | opOrder`,
  * followed by `-<eventIndex>`) into its ordering columns. Returns nulls when the
  * id doesn't have the expected shape, so the row is still stored.
@@ -677,9 +652,10 @@ export function parseEventId(id: string): {
 } {
   const match = /^(\d+)-(\d+)$/.exec(id);
   if (!match) return { toid: null, txOrder: null, opOrder: null, eventIndex: null };
-  const toid = BigInt(match[1]);
+  const toid = BigInt(match[1] ?? '');
   const eventIndex = Number(match[2]);
-  if (!Number.isSafeInteger(eventIndex)) return { toid: null, txOrder: null, opOrder: null, eventIndex: null };
+  if (!Number.isSafeInteger(eventIndex))
+    return { toid: null, txOrder: null, opOrder: null, eventIndex: null };
   return {
     toid: toid.toString(),
     txOrder: Number((toid >> 12n) & 0xfffffn),
@@ -688,11 +664,153 @@ export function parseEventId(id: string): {
   };
 }
 
-async function storeEvent(
+/** An event with everything needed to (re-)apply it and announce it. */
+type StoredEvent = {
+  id: string;
+  ledger: number;
+  ledgerClosedAt: string;
+  txHash: string;
+  contractId: string;
+  decoded: DecodedEvent;
+};
+
+type AppliedEvents = { outcome: 'applied' | 'orphaned'; applied: StoredEvent[] };
+
+/**
+ * Apply an event, announce it in the outbox and, when it created a parent row,
+ * re-apply the orphans that were waiting for it. Returns every event applied.
+ */
+async function applyStored(client: PoolClient, network: string, stored: StoredEvent): Promise<AppliedEvents> {
+  const outcome = await applyEvent(
+    {
+      db: client,
+      network,
+      contractId: stored.contractId,
+      eventId: stored.id,
+      ledger: stored.ledger,
+      at: new Date(stored.ledgerClosedAt),
+    },
+    stored.decoded
+  );
+  if (outcome === 'orphaned') return { outcome, applied: [] };
+  await enqueueOutbox(client, stored);
+
+  const applied = [stored];
+  const { decoded } = stored;
+  if (decoded.topic === 'folder_cl' || decoded.topic === 'port_mint') {
+    applied.push(...(await reapplyOrphans(client, network, stored.contractId, decoded.owner)));
+  } else if (decoded.topic === 'port_xfer') {
+    applied.push(...(await reapplyOrphans(client, network, stored.contractId, decoded.to)));
+  }
+  return { outcome, applied };
+}
+
+/**
+ * Re-apply orphaned events for `owner` now that a parent row exists. An orphan
+ * older than the state it would overwrite is left alone: the parent event
+ * already carries newer state. Returns the events that were applied.
+ */
+async function reapplyOrphans(
   client: PoolClient,
+  network: string,
   contractId: string,
-  event: RawEvent
-): Promise<'applied' | 'ignored' | 'rejected' | 'orphaned' | 'duplicate'> {
+  owner: string
+): Promise<StoredEvent[]> {
+  const { rows } = await client.query<{
+    id: string;
+    ledger: number;
+    ledger_closed_at: Date;
+    tx_hash: string;
+    data: DecodedEvent;
+  }>(
+    `SELECT e.id, e.ledger, e.ledger_closed_at, e.tx_hash, e.data
+       FROM contract_events e
+      WHERE e.status = 'orphaned' AND e.contract_id = $2
+        AND COALESCE(e.data->>'owner', e.data->>'from') = $1
+        AND NOT EXISTS (
+          SELECT 1 FROM portfolios p
+           WHERE p.owner = $1 AND p.last_event_id COLLATE "C" > e.id COLLATE "C")
+        AND NOT EXISTS (
+          SELECT 1 FROM folders f
+           WHERE f.owner = $1 AND e.topic = 'tmpl_set' AND f.template_id IS NOT NULL
+             AND f.last_event_id COLLATE "C" > e.id COLLATE "C")
+      ORDER BY e.ledger, e.id COLLATE "C"`,
+    [owner, contractId]
+  );
+
+  const applied: StoredEvent[] = [];
+  for (const row of rows) {
+    const stored: StoredEvent = {
+      id: row.id,
+      ledger: row.ledger,
+      ledgerClosedAt: new Date(row.ledger_closed_at).toISOString(),
+      txHash: row.tx_hash,
+      contractId,
+      decoded: row.data,
+    };
+    const result = await applyInSavepoint(client, network, stored);
+    if (result.outcome === 'orphaned') continue;
+    await setEventStatus(client, stored, result.outcome, result.error);
+    applied.push(...result.applied);
+  }
+  return applied;
+}
+
+type SavepointResult = {
+  outcome: 'applied' | 'orphaned' | 'rejected';
+  error: string | null;
+  applied: StoredEvent[];
+};
+
+/**
+ * A deterministic DB error means the event contradicts the read model. Undo
+ * only that event's writes and report it as rejected, so one bad event can't
+ * block the page forever.
+ */
+async function applyInSavepoint(
+  client: PoolClient,
+  network: string,
+  stored: StoredEvent
+): Promise<SavepointResult> {
+  await client.query('SAVEPOINT apply_event');
+  try {
+    const result = await applyStored(client, network, stored);
+    await client.query('RELEASE SAVEPOINT apply_event');
+    return { ...result, error: null };
+  } catch (err) {
+    if (!isDeterministicDbError(err)) throw err;
+    await client.query('ROLLBACK TO SAVEPOINT apply_event');
+    await client.query('RELEASE SAVEPOINT apply_event');
+    const error = err instanceof Error ? err.message : String(err);
+    logger.warn('Rejected contract event the database refused', {
+      id: stored.id,
+      topic: stored.decoded.topic,
+      error,
+    });
+    return { outcome: 'rejected', error, applied: [] };
+  }
+}
+
+async function setEventStatus(
+  client: PoolClient,
+  event: Pick<StoredEvent, 'id' | 'ledger'>,
+  status: 'applied' | 'orphaned' | 'rejected',
+  error: string | null
+): Promise<void> {
+  await client.query('UPDATE contract_events SET status = $3, error = $4 WHERE ledger = $1 AND id = $2', [
+    event.ledger,
+    event.id,
+    status,
+    error,
+  ]);
+}
+
+type StoreResult = {
+  outcome: 'applied' | 'ignored' | 'rejected' | 'orphaned' | 'duplicate';
+  applied: StoredEvent[];
+};
+
+async function storeEvent(client: PoolClient, network: string, event: RawEvent): Promise<StoreResult> {
   let topic = '';
   let decoded: DecodedEvent | null = null;
   let error: string | null = null;
@@ -706,22 +824,22 @@ async function storeEvent(
   }
 
   const status = error ? 'rejected' : decoded ? 'applied' : 'ignored';
-  // contract_events is range-partitioned on ledger; the primary key is
-  // (ledger, id) and a separate unique index on id preserves idempotent
-  // inserts. ON CONFLICT (id) targets that unique index.
+  const { toid, txOrder, opOrder, eventIndex } = parseEventId(event.id);
+  // contract_events is range-partitioned on ledger, so its key is (ledger, id).
+  // The id encodes the ledger, which makes that as unique as the id alone.
   const inserted = await client.query(
     `INSERT INTO contract_events
        (id, ledger, ledger_closed_at, tx_hash, contract_id, topic, topic_xdr, value_xdr, data, status, error,
         toid, tx_order, op_order, event_index)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-     ON CONFLICT (id) DO NOTHING
+     ON CONFLICT (ledger, id) DO NOTHING
      RETURNING id`,
     [
       event.id,
       event.ledger,
       event.ledgerClosedAt,
       event.txHash,
-      contractId,
+      event.contractId,
       topic,
       event.topic,
       event.value,
@@ -734,34 +852,21 @@ async function storeEvent(
       eventIndex,
     ]
   );
-  return new Set(rows.map((row) => row.id));
-}
-
-  if (inserted.rowCount === 0) return { outcome: 'duplicate', tags: [] };
+  if (inserted.rowCount === 0) return { outcome: 'duplicate', applied: [] };
   if (!decoded) {
     if (error) logger.warn('Rejected malformed contract event', { id: event.id, topic, error });
-    return { outcome: status as 'ignored' | 'rejected', tags: [] };
+    return { outcome: error ? 'rejected' : 'ignored', applied: [] };
   }
 
-  await client.query('SAVEPOINT apply_event');
-  try {
-    await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
-    await enqueueOutbox(client, event, decoded);
-    await client.query('RELEASE SAVEPOINT apply_event');
-    return { outcome: 'applied', tags: cacheTagsFor(decoded) };
-  } catch (err) {
-    if (!isDeterministicDbError(err)) throw err;
-    await client.query('ROLLBACK TO SAVEPOINT apply_event');
-    const message = err instanceof Error ? err.message : String(err);
-    await client.query(
-      network
-        ? "UPDATE contract_events SET status = 'rejected', error = $3 WHERE network = $1 AND id = $2"
-        : "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
-      network ? [network, event.id, message] : [event.id, message]
-    );
-    logger.warn('Rejected contract event the database refused', { id: event.id, topic, error: message });
-    return { outcome: 'rejected', tags: [] };
+  const stored: StoredEvent = { ...event, decoded };
+  const result = await applyInSavepoint(client, network, stored);
+  if (result.outcome !== 'applied') {
+    await setEventStatus(client, stored, result.outcome, result.error);
   }
+  if (result.outcome === 'orphaned') {
+    logger.warn('Contract event has no row to update yet; stored as orphaned', { id: event.id, topic });
+  }
+  return { outcome: result.outcome, applied: result.applied };
 }
 
 /**
@@ -770,78 +875,85 @@ async function storeEvent(
  * always has them (crash-safe delivery on restart). ON CONFLICT keeps replays
  * idempotent.
  */
-async function enqueueOutbox(client: PoolClient, event: RawEvent, decoded: DecodedEvent): Promise<void> {
+async function enqueueOutbox(client: PoolClient, stored: StoredEvent): Promise<void> {
   const payload = JSON.stringify({
-    id: event.id,
-    ledger: event.ledger,
-    ledgerClosedAt: event.ledgerClosedAt,
-    txHash: event.txHash,
-    contractId: event.contractId,
-    topic: decodeTopic(event) ?? '',
-    event: decoded,
+    id: stored.id,
+    ledger: stored.ledger,
+    ledgerClosedAt: stored.ledgerClosedAt,
+    txHash: stored.txHash,
+    contractId: stored.contractId,
+    topic: stored.decoded.topic,
+    event: stored.decoded,
   });
   for (const subscriber of OUTBOX_SUBSCRIBERS) {
     await client.query(
       `INSERT INTO outbox (idempotency_key, event_id, subscriber, payload)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (idempotency_key) DO NOTHING`,
-      [outboxIdempotencyKey(event.id, subscriber), event.id, subscriber, payload]
+      [outboxIdempotencyKey(stored.id, subscriber), stored.id, subscriber, payload]
     );
   }
 }
 
+/** Contracts whose events are indexed; events of any other contract are dropped. */
+function indexedContracts(config: Pick<IndexerConfig, 'contractId' | 'contractIds'>): string[] {
+  return config.contractIds?.length ? config.contractIds : [config.contractId];
+}
+
 /**
- * Persist one getEvents page and advance the cursor in a single transaction.
- * Events already stored (same RPC event id) are skipped, so replaying a page
- * after a crash or a manual cursor rewind is safe.
+ * Persist one getEvents page and advance the cursor in a single transaction,
+ * recording what happened to each event in `contract_events.status`. Events
+ * already stored (same RPC event id) are skipped, so replaying a page after a
+ * crash or a manual cursor rewind is safe.
  */
-export async function processPage(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+export async function processPage(
+  db: Db,
+  contractId: string | readonly string[],
+  page: GetEventsResult,
+  options: PageOptions = {}
+): Promise<PageResult> {
+  const contracts = new Set(typeof contractId === 'string' ? [contractId] : contractId);
   return runWithContext({ pageId: page.cursor, cursor: page.cursor }, () =>
-    processPageInContext(db, contractId, page)
+    processPageInContext(db, contracts, page, options)
   );
 }
 
-async function processPageInContext(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
-  const result: PageResult = { applied: 0, ignored: 0, rejected: 0, duplicates: 0 };
-  const affectedKeys = new Set<string>();
-  const client = await db.connect();
+async function processPageInContext(
+  db: Db,
+  contracts: ReadonlySet<string>,
+  page: GetEventsResult,
+  options: PageOptions
+): Promise<PageResult> {
+  const result: PageResult = { applied: 0, ignored: 0, rejected: 0, duplicates: 0, orphaned: 0 };
+  const events = page.events.filter((event) => contracts.has(event.contractId));
+  const cacheKeys = new Set<string>();
   const appliedCids = new Set<string>();
+  const client = await db.connect();
+  let failure: Error | undefined;
 
   try {
     await client.query('BEGIN');
-    // Read the state version inside the transaction: if an operator resets the
-    // cursor while this page is in flight, the guard below fails and the page
-    // is discarded instead of overwriting the reset.
-    const { rows } = await client.query<{ value: string }>(
-      'SELECT value FROM indexer_state WHERE key = $1',
-      [STATE.version]
-    );
-    const expectedVersion = Number(rows[0]?.value ?? 0) || 0;
-    for (const event of page.events) {
-      if (event.contractId !== contractId) continue;
-      const outcome = await storeEvent(client, contractId, event);
-      if (outcome === 'applied') {
-        try {
-          const decoded = decodeEvent(event);
-          if (decoded && (decoded.topic === 'port_mint' || decoded.topic === 'port_upd')) {
-            appliedCids.add(decoded.ipfsCid);
-          }
-        } catch {
-          // The event is already handled by storeEvent; malformed events are recorded as rejected.
-        }
-      }
-      if (outcome === 'duplicate') result.duplicates++;
-      else result[outcome]++;
-      if (outcome === 'applied') {
-        for (const key of affectedEntityKeys(event)) affectedKeys.add(key);
-      }
-    }
     // The paging cursor encodes how far the RPC scanned (the chain tip for a
     // partial page), which is further than the last event's ledger.
     const lastLedger = scannedLedger(page);
-    // Keep partitions ready ahead of the chain tip so inserts never fall into
-    // the default partition during normal operation.
+    // Partitions come first: creating one locks the parent table, which could
+    // deadlock with another page once this transaction holds row locks.
+    const starts = new Set(events.map((event) => event.ledger - (event.ledger % PARTITION_LEDGER_SPAN)));
+    for (const start of [...starts].sort((a, b) => a - b)) await ensurePartitions(client, start, 0);
     await ensurePartitions(client, Math.max(lastLedger, page.latestLedger));
+
+    for (const event of events) {
+      const { outcome, applied } = await storeEvent(client, options.network ?? '', event);
+      if (outcome === 'duplicate') result.duplicates++;
+      else result[outcome]++;
+      for (const { decoded } of applied) {
+        for (const key of cacheTagsFor(decoded)) cacheKeys.add(key);
+        if (decoded.topic === 'port_mint' || decoded.topic === 'port_upd') appliedCids.add(decoded.ipfsCid);
+      }
+    }
+    // Checked before COMMIT, so a page that trips it leaves no trace.
+    if (options.maxRejectionRate !== undefined) assertRejectionRate(result, options);
+
     await writeState(client, {
       [STATE.cursor]: page.cursor,
       [STATE.startLedger]: null,
@@ -855,30 +967,164 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
     // nothing. Exactly one notification is sent per committed page.
     await client.query('SELECT pg_notify($1, $2)', [
       INDEXED_CHANNEL,
-      buildIndexedNotification(lastLedger, affectedKeys),
+      buildIndexedNotification(lastLedger, cacheKeys),
     ]);
     await client.query('COMMIT');
-    if (onCidApplied) {
-      for (const cid of appliedCids) {
-        try {
-          await onCidApplied(cid);
-        } catch (err) {
-          logger.warn('Immediate IPFS reconciliation failed', {
-            cid,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
-    return result;
   } catch (err) {
-    broken = true;
+    failure = err instanceof Error ? err : new Error(String(err));
     await client.query('ROLLBACK').catch(() => undefined);
     throw err;
   } finally {
-    client.release(broken);
+    // A failed transaction may have left the connection unusable: drop it.
+    client.release(failure);
+  }
+
+  if (cacheKeys.size > 0) await purgeCache(options.purger ?? noopCachePurger, [...cacheKeys]);
+  for (const cid of options.onCidApplied ? appliedCids : []) {
+    try {
+      await options.onCidApplied?.(cid);
+    } catch (err) {
+      logger.warn('Immediate IPFS reconciliation failed', {
+        cid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return result;
+}
+
+/**
+ * Purge the given surrogate keys, best-effort: failures are logged and never
+ * propagate, so a broken CDN can't stall the cursor or mark the page failed.
+ */
+export async function purgeCache(purger: CachePurger, keys: string[]): Promise<void> {
+  try {
+    await purger.purge(keys);
+  } catch (err) {
+    logger.warn('Cache purge failed', { keys, error: err instanceof Error ? err.message : String(err) });
   }
 }
+
+/**
+ * Advisory lock key held by the indexer process and by `retry-rejected`, so the
+ * two never write the read model at the same time.
+ */
+export const INDEXER_LOCK_KEY = 0x1d1e7e5;
+
+/** Take the indexer lock for the rest of the session; false when it is held elsewhere. */
+export async function tryLockIndexer(client: Pick<PoolClient, 'query'>): Promise<boolean> {
+  const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+    INDEXER_LOCK_KEY,
+  ]);
+  return rows[0]?.locked === true;
+}
+
+export async function unlockIndexer(client: Pick<PoolClient, 'query'>): Promise<void> {
+  await client.query('SELECT pg_advisory_unlock($1)', [INDEXER_LOCK_KEY]);
+}
+
+export type RetryOptions = {
+  /** Only retry events whose decoded topic is this one. */
+  topic?: string;
+  /** Only retry events at or after this ledger. */
+  sinceLedger?: number;
+  /** Report what would change without writing anything. */
+  dryRun?: boolean;
+  /** Network recorded with the rows written (see IndexerConfig.network). */
+  network?: string;
+};
+
+export type RetryOutcome = 'applied' | 'ignored' | 'rejected' | 'orphaned';
+
+export type RetryResult = Record<RetryOutcome, number> & {
+  scanned: number;
+  changes: { id: string; topic: string; outcome: RetryOutcome; error: string | null }[];
+};
+
+/**
+ * Re-decode stored rejected events from their raw XDR and apply the ones that
+ * now decode, in ledger/TOID order. Each event is applied under a savepoint so
+ * a single failure doesn't abort the batch. Idempotent: events that still fail
+ * to decode stay rejected, and applied events are no longer selected.
+ */
+export async function retryRejected(db: Db, options: RetryOptions = {}): Promise<RetryResult> {
+  const result: RetryResult = { scanned: 0, applied: 0, ignored: 0, rejected: 0, orphaned: 0, changes: [] };
+  const client = await db.connect();
+  let locked = false;
+
+  try {
+    locked = await tryLockIndexer(client);
+    if (!locked) {
+      throw new Error(
+        'The indexer is running (advisory lock held); stop it before retrying rejected events.'
+      );
+    }
+    await client.query('BEGIN');
+    const { rows } = await client.query<{
+      id: string;
+      ledger: number;
+      ledger_closed_at: Date;
+      tx_hash: string;
+      contract_id: string;
+      topic: string;
+      topic_xdr: string[];
+      value_xdr: string;
+    }>(
+      `SELECT id, ledger, ledger_closed_at, tx_hash, contract_id, topic, topic_xdr, value_xdr
+         FROM contract_events
+        WHERE status = 'rejected'
+          AND ($1::text IS NULL OR topic = $1)
+          AND ($2::int IS NULL OR ledger >= $2)
+        ORDER BY ledger, id COLLATE "C"`,
+      [options.topic ?? null, options.sinceLedger ?? null]
+    );
+
+    for (const row of rows) {
+      result.scanned++;
+      let decoded: DecodedEvent | null = null;
+      let outcome: RetryOutcome = 'ignored';
+      let error: string | null = null;
+      try {
+        decoded = decodeEvent({ topic: row.topic_xdr, value: row.value_xdr });
+      } catch (err) {
+        if (!(err instanceof EventDecodeError)) throw err;
+        outcome = 'rejected';
+        error = err.message;
+      }
+      if (decoded) {
+        ({ outcome, error } = await applyInSavepoint(client, options.network ?? '', {
+          id: row.id,
+          ledger: row.ledger,
+          ledgerClosedAt: new Date(row.ledger_closed_at).toISOString(),
+          txHash: row.tx_hash,
+          contractId: row.contract_id,
+          decoded,
+        }));
+      }
+      result[outcome]++;
+      result.changes.push({ id: row.id, topic: row.topic, outcome, error });
+      await client.query(
+        `UPDATE contract_events
+            SET status = $3, data = $4, error = $5, retry_count = retry_count + 1, last_retry_at = NOW()
+          WHERE ledger = $1 AND id = $2`,
+        [row.ledger, row.id, outcome, decoded ? JSON.stringify(decoded) : null, error]
+      );
+    }
+
+    // A dry run does the same work, so what it reports is what would happen.
+    await client.query(options.dryRun ? 'ROLLBACK' : 'COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    if (locked) await unlockIndexer(client).catch(() => undefined);
+    client.release();
+  }
+}
+
+/** Used by the poll loop when `maxRejectionRate` is not configured. */
+export const DEFAULT_MAX_REJECTION_RATE = 0.5;
 
 /**
  * Rejection-rate circuit breaker: a page where more than `maxRejectionRate` of
@@ -889,9 +1135,9 @@ export function assertRejectionRate(
   result: PageResult,
   config: Pick<IndexerConfig, 'maxRejectionRate' | 'minRejectionSample'>
 ): void {
-  const maxRate = config.maxRejectionRate ?? 0.5;
+  const maxRate = config.maxRejectionRate ?? DEFAULT_MAX_REJECTION_RATE;
   if (maxRate >= 1) return;
-  const known = result.applied + result.rejected;
+  const known = result.applied + result.orphaned + result.rejected;
   if (known < (config.minRejectionSample ?? 1)) return;
   if (result.rejected / known > maxRate) {
     throw new RejectionRateError(result.rejected, known, maxRate);
@@ -904,7 +1150,14 @@ export function assertRejectionRate(
  * not allow-listed) a WasmUpgradeError is thrown so the cursor does not move.
  */
 export async function checkWasmHash(deps: IndexerDependencies): Promise<void> {
-  const { wasmHash, lastModifiedLedger } = await deps.rpc.getContractInstance(deps.config.contractId);
+  // Event-only sources (tests, some gateways) can't answer this; skip the check.
+  const { getContractInstance } = deps.rpc;
+  if (!getContractInstance) return;
+  const { wasmHash, lastModifiedLedger } = await getContractInstance.call(
+    deps.rpc,
+    deps.config.contractId,
+    deps.signal
+  );
   if (!wasmHash) return;
 
   const state = await readState(deps.db);
@@ -950,24 +1203,46 @@ async function nextRequest(
   deps: IndexerDependencies,
   state: Partial<Record<string, string>>
 ): Promise<NextRequest> {
-  const { contractId, contractIds, startLedgers, pageLimit: limit } = deps.config;
-  const ids = contractIds?.length ? contractIds : (contractId ? [contractId] : []);
-  const filter = ids.length > 1 ? { contractIds: ids } : { contractId: ids[0] };
-  const firstStartLedger = ids.map((id) => startLedgers?.[id]).find((value) => value && value > 0);
-  if (ids.length > 1) {
-    const contractCursor = ids.map((id) => state[`cursor:${id}`]).find(Boolean);
-    if (contractCursor) {
-      return { params: { ...filter, limit, cursor: contractCursor }, fromConfig: false };
-    }
+  const { contractId, startLedgers, pageLimit: limit } = deps.config;
+  const ids = indexedContracts(deps.config);
+  const filter = ids.length > 1 ? { contractIds: ids } : { contractId: ids[0] ?? contractId };
+  const configuredStarts = ids.map((id) => startLedgers?.[id] ?? 0).filter((ledger) => ledger > 0);
+  const firstStartLedger = configuredStarts.length > 0 ? Math.min(...configuredStarts) : undefined;
+
+  const cursor = state[STATE.cursor];
+  if (cursor && isValidCursor(cursor)) {
+    return { params: { ...filter, limit, cursor }, fromConfig: false };
   }
-  if (state[STATE.cursor]) {
-    return { params: { ...filter, limit, cursor: state[STATE.cursor]! }, fromConfig: false };
+  if (cursor) {
+    // A corrupt cursor would make every getEvents call fail, so recover instead:
+    // resume from the last ledger we scanned (replaying it is safe) or, failing
+    // that, halt and ask an operator to reset the cursor.
+    const lastLedger = Number(state[STATE.lastLedger]);
+    if (!Number.isInteger(lastLedger) || lastLedger <= 0) {
+      const err = new CursorInvalidError(cursor);
+      await writeState(deps.db, { [STATE.status]: 'cursor_invalid', [STATE.lastError]: err.message });
+      throw err;
+    }
+    logger.warn(
+      'Saved cursor is invalid; recovering from last_ledger. Run `npm run indexer -- reset-cursor <ledger>` ' +
+        'if this repeats.',
+      { cursor, resumeAt: lastLedger }
+    );
+    await writeState(deps.db, {
+      [STATE.cursor]: null,
+      [STATE.cursorRecovered]: JSON.stringify({
+        invalidCursor: cursor,
+        resumedAt: lastLedger,
+        at: new Date().toISOString(),
+      }),
+    });
+    return { params: { ...filter, limit, startLedger: lastLedger }, fromConfig: false };
   }
 
   const fromState = Number(state[STATE.startLedger]);
   if (fromState > 0) return { params: { ...filter, limit, startLedger: fromState }, fromConfig: false };
   if (deps.config.startLedger || firstStartLedger) {
-    const startLedger = firstStartLedger ?? deps.config.startLedger!;
+    const startLedger = firstStartLedger ?? deps.config.startLedger ?? 0;
     return { params: { ...filter, limit, startLedger }, fromConfig: true };
   }
 
@@ -981,7 +1256,35 @@ async function nextRequest(
 }
 
 function requestedLedger(params: GetEventsParams): number {
-  return params.cursor !== undefined ? ledgerFromCursor(params.cursor) : params.startLedger!;
+  return params.cursor !== undefined ? ledgerFromCursor(params.cursor) : (params.startLedger ?? 0);
+}
+
+async function fetchPage(deps: IndexerDependencies, request: NextRequest): Promise<GetEventsResult> {
+  try {
+    return await deps.rpc.getEvents(request.params, deps.signal);
+  } catch (err) {
+    if (!(err instanceof LedgerRangeError)) throw err;
+    const requested = requestedLedger(request.params);
+    if (requested >= err.oldestLedger) throw err;
+    const gap = new RetentionGapError(requested, err.oldestLedger);
+    if (deps.config.onRetentionGap === 'halt' && !request.fromConfig) {
+      await writeState(deps.db, { [STATE.status]: 'retention_gap', [STATE.lastError]: gap.message });
+      throw gap;
+    }
+    logger.warn(
+      request.fromConfig
+        ? 'INDEXER_START_LEDGER is older than the RPC retains; starting at the oldest retained ledger'
+        : 'Retention gap: skipping to the oldest retained ledger (INDEXER_ON_RETENTION_GAP=skip)',
+      { missedFrom: requested, resumeAt: err.oldestLedger }
+    );
+    return resumeAfterGap(
+      deps,
+      request.params,
+      requested,
+      err.oldestLedger,
+      request.fromConfig ? 'config' : 'retention'
+    );
+  }
 }
 
 /**
@@ -1005,11 +1308,8 @@ async function resumeAfterGap(
 
   for (let attempt = 1; ; attempt++) {
     try {
-      const page = await deps.rpc.getEvents({
-        contractId: params.contractId,
-        limit: params.limit,
-        startLedger: resumeAt,
-      });
+      const { cursor: _cursor, ...rest } = params;
+      const page = await deps.rpc.getEvents({ ...rest, startLedger: resumeAt }, deps.signal);
       await recordGap(deps.db, {
         reason,
         missedFrom: requested,
@@ -1035,100 +1335,57 @@ async function resumeAfterGap(
 
 /**
  * Fetch and persist one page. Returns the number of events in the page so the
- * caller can keep paging while it is full, plus how far behind the chain tip
- * the page left the indexer.
+ * caller can keep paging while it is full, and how far behind the tip it is.
  */
-export async function pollOnce(deps: IndexerDependencies): Promise<{ events: number; result: PageResult }> {
-  const state = await readState(deps.db, deps.config.network);
-  const { params, fromConfig } = await nextRequest(deps, state);
-  const pageId = params.cursor ?? `start:${params.startLedger}`;
-  return runWithContext({ pageId, cursor: params.cursor }, () => pollOnceInContext(deps, params, fromConfig));
-}
-
-async function pollOnceInContext(
-  deps: IndexerDependencies,
-  params: GetEventsParams,
-  fromConfig: boolean
-): Promise<{ events: number; result: PageResult }> {
-
-  let page: GetEventsResult;
-  try {
-    page = await deps.rpc.getEvents(params, deps.signal);
-  } catch (err) {
-    if (!(err instanceof LedgerRangeError)) throw err;
-    const requested = requestedLedger(params);
-    if (requested >= err.oldestLedger) throw err; // ahead of the RPC, not a gap
-    const gap = new RetentionGapError(requested, err.oldestLedger);
-
-    // On an empty database nothing indexed is being lost, so INDEXER_START_LEDGER
-    // being older than the window just means "as far back as possible".
-    if (deps.config.onRetentionGap === 'halt' && !fromConfig) {
-      await writeState(deps.db, { [STATE.status]: 'retention_gap', [STATE.lastError]: gap.message }, deps.config.network);
-      throw gap;
-    }
-
-    // Resume from the oldest retained ledger (inclusive) and record what was missed.
-    logger.warn(
-      fromConfig
-        ? 'INDEXER_START_LEDGER is older than the RPC retains; starting at the oldest retained ledger'
-        : 'Retention gap: skipping to the oldest retained ledger (INDEXER_ON_RETENTION_GAP=skip)',
-      { missedFrom: requested, resumeAt: err.oldestLedger }
-    );
-    page = await resumeAfterGap(
-      deps,
-      params,
-      requested,
-      err.oldestLedger,
-      fromConfig ? 'config' : 'retention'
-    );
-    await writeState(deps.db, {
-      [STATE.lastGap]: JSON.stringify({
-        missedFrom: requested,
-        resumedAt: resumeAt,
-        at: new Date().toISOString(),
-      }),
-    }, deps.config.network);
-    page = await deps.rpc.getEvents({
-      ...(params.contractIds ? { contractIds: params.contractIds } : { contractId: params.contractId }),
-      limit: params.limit,
-      startLedger: resumeAt,
-    });
-  }
-}
-
-/**
- * Fetch and persist one page. Returns the number of events in the page so the
- * caller can keep paging while it is full.
- */
-export async function pollOnce(deps: IndexerDependencies): Promise<{ events: number; result: PageResult }> {
+export async function pollOnce(
+  deps: IndexerDependencies
+): Promise<{ events: number; result: PageResult; lag: ChainLag }> {
   const state = await readState(deps.db);
   const request = await nextRequest(deps, state);
   const page = await fetchPage(deps, request);
 
-  // Ensure partitions exist for the scanned range before inserting, even when
-  // the page is empty (e.g. a caught-up poll at the chain tip).
-  await ensurePartitions(deps.db, Math.max(scannedLedger(page), page.latestLedger));
-
-  const result = await processPage(deps.db, deps.config.contractId, page);
-  assertRejectionRate(result, deps.config);
-  if (page.events.length > 0) {
-    logger.info('Indexed events', {
-      applied: result.applied,
-      ignored: result.ignored,
-      rejected: result.rejected,
-      duplicates: result.duplicates,
-      lastLedger: page.events[page.events.length - 1].ledger,
-    });
-  }
-  // A page discarded by a concurrent reset must not be followed by another page
-  // from the stale cursor; report it as caught up so the next tick re-reads state.
-  const state = await readState(deps.db);
-  const discarded = state[STATE.cursor] !== page.cursor && state[STATE.startLedger] !== undefined;
-  return { events: discarded ? 0 : page.events.length, result };
+  const { network, maxRejectionRate, minRejectionSample } = deps.config;
+  const result = await withDbRetry(() =>
+    processPage(deps.db, indexedContracts(deps.config), page, {
+      ...(network === undefined ? {} : { network }),
+      maxRejectionRate: maxRejectionRate ?? DEFAULT_MAX_REJECTION_RATE,
+      ...(minRejectionSample === undefined ? {} : { minRejectionSample }),
+      ...(deps.onCidApplied ? { onCidApplied: deps.onCidApplied } : {}),
+      ...(deps.purger ? { purger: deps.purger } : {}),
+    })
+  );
+  const scanned = scannedLedger(page);
+  if (page.events.length > 0) logger.info('Indexed events', { ...result, lastLedger: scanned });
+  deps.observer?.pageIndexed?.(scanned);
+  return {
+    events: page.events.length,
+    result,
+    lag: {
+      lagLedgers: Math.max(0, page.latestLedger - scanned),
+      latestLedger: page.latestLedger,
+      scannedLedger: scanned,
+    },
+  };
 }
+
 export type RunningIndexer = {
-  /** Stop polling; resolves once any in-flight poll has finished. */
-  stop: () => Promise<void>;
+  /** Stop polling; resolves to true once any in-flight poll has finished, false when it was abandoned. */
+  stop: () => Promise<boolean>;
+};
+
+/** A row of the `transactions` table. */
+export type EnrichedTransaction = {
+  hash: string;
+  ledger: number | null;
+  sourceAccount: string | null;
+  feeCharged: string | null;
+  maxFee: string | null;
+  memoType: string | null;
+  memo: string | null;
+  successful: boolean | null;
+  feeBump: boolean;
+  muxedSource: string | null;
+  envelopeXdr: string | null;
 };
 
 /**
@@ -1153,21 +1410,24 @@ export function decodeTransaction(hash: string, tx: GetTransactionResult): Enric
   };
   if (!tx.envelopeXdr) return base;
 
-  const envelope = TransactionBuilder.fromXDR(tx.envelopeXdr, NETWORK_PASSPHRASE);
-  const feeBump = 'innerTransaction' in envelope;
+  // The passphrase only matters for hashing, which isn't needed here.
+  const envelope = TransactionBuilder.fromXDR(tx.envelopeXdr, Networks.PUBLIC);
+  const feeBump = envelope instanceof FeeBumpTransaction;
   const inner = feeBump ? envelope.innerTransaction : envelope;
-  const source = inner.source;
-  const muxed = source && typeof source === 'object' && 'accountId' in source ? source : null;
+  const muxed = inner.source.startsWith('M') ? inner.source : null;
+  const memo = inner.memo.value;
 
   return {
     ...base,
-    sourceAccount: muxed ? muxed.accountId() : (source ?? null),
-    feeCharged: feeBump ? envelope.fee().toString() : null,
-    maxFee: inner.fee ? inner.fee.toString() : null,
-    memoType: inner.memo?.type ?? null,
-    memo: inner.memo?.value != null ? String(inner.memo.value) : null,
+    sourceAccount: muxed ? MuxedAccount.fromAddress(muxed, '0').baseAccount().accountId() : inner.source,
+    feeCharged: tx.resultXdr
+      ? xdr.TransactionResult.fromXDR(tx.resultXdr, 'base64').feeCharged().toString()
+      : null,
+    maxFee: envelope.fee,
+    memoType: inner.memo.type,
+    memo: Buffer.isBuffer(memo) ? memo.toString('hex') : (memo ?? null),
     feeBump,
-    muxedSource: muxed ? muxed.address() : null,
+    muxedSource: muxed,
   };
 }
 
@@ -1276,11 +1536,7 @@ export const DEFAULT_TICK_TIMEOUT_MS = 30000;
  * a `TickTimeoutError` and `onTimeout` runs (to release the DB client); the
  * abandoned work keeps running in the background and its result is ignored.
  */
-function withDeadline<T>(
-  work: () => Promise<T>,
-  timeoutMs: number,
-  onTimeout: () => void
-): Promise<T> {
+function withDeadline<T>(work: () => Promise<T>, timeoutMs: number, onTimeout: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -1339,6 +1595,7 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof FatalDbError) {
         stopped = true;
+        deps.observer?.halted?.();
         logger.error('Indexer halted: fatal database error', { error: message, code: err.code });
         await writeState(deps.db, { [STATE.status]: 'fatal_db_error', [STATE.lastError]: message }).catch(
           () => undefined
@@ -1349,12 +1606,11 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
         logger.error('Indexer halted: retention gap', { error: message });
       } else if (err instanceof CursorInvalidError) {
         logger.error('Indexer halted: invalid cursor', { error: message });
-        await writeState(deps.db, { [STATE.status]: 'cursor_invalid', [STATE.lastError]: message }).catch(
-          () => undefined
-        );
+      } else if (err instanceof WasmUpgradeError) {
+        logger.error('Indexer halted: contract WASM upgraded', { error: message });
       } else {
         logger.error('Indexer poll failed', { error: message, failures });
-        await writeState(deps.db, { [STATE.status]: 'error', [STATE.lastError]: message }, deps.config.network).catch(
+        await writeState(deps.db, { [STATE.status]: 'error', [STATE.lastError]: message }).catch(
           () => undefined
         );
       }
@@ -1398,6 +1654,8 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
         [STATE.lastError]: err.message,
       }).catch(() => undefined);
     }
+    deps.observer?.tickFinished?.();
+    if (failures > 0) deps.observer?.tickFailed?.(backoffDelay(deps.config, failures));
   };
 
   const schedule = (delay: number) => {
@@ -1442,9 +1700,10 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
         logger.warn('Indexer stop timed out; abandoning in-flight tick', {
           timeoutMs: shutdownTimeoutMs,
         });
-        return;
+        return false;
       }
       logger.info('Indexer stopped');
+      return true;
     },
   };
 }

@@ -6,7 +6,7 @@
  * want the raw base64 XDR to store alongside each event.
  */
 
-import { Address, xdr } from '@stellar/stellar-sdk';
+import { Contract, xdr } from '@stellar/stellar-base';
 import { z } from 'zod';
 import { logger } from '../utils/logger';
 
@@ -67,10 +67,83 @@ export type GetLedgerEntriesParams = {
   keys: string[];
 };
 
+/** Result of the RPC `getVersionInfo` method. */
+export type VersionInfo = {
+  version: string;
+  commitHash?: string;
+  buildTimestamp?: string;
+  captiveCoreVersion?: string;
+  protocolVersion?: number;
+};
+
+/** Result of the RPC `getNetwork` method. */
+export type NetworkResult = {
+  passphrase: string;
+  protocolVersion?: number;
+  friendbotUrl?: string;
+};
+
+/** Result of the RPC `getTransaction` method, trimmed to the fields the indexer uses. */
+export type GetTransactionResult = {
+  status: string;
+  ledger?: number;
+  /** Base64 `TransactionEnvelope` XDR (fee-bump envelopes included). */
+  envelopeXdr?: string;
+  resultXdr?: string;
+  resultMetaXdr?: string;
+};
+
+/** The parts of a contract instance entry the indexer watches for upgrades. */
+export type ContractInstance = {
+  /** Hex WASM hash, or null when the instance is missing or not backed by WASM. */
+  wasmHash: string | null;
+  lastModifiedLedger: number | null;
+};
+
 export interface EventSource {
-  getEvents(params: GetEventsParams): Promise<GetEventsResult>;
-  getHealth(): Promise<HealthResult>;
-  getLedgerEntries(params: GetLedgerEntriesParams): Promise<GetLedgerEntriesResult>;
+  getEvents(params: GetEventsParams, signal?: AbortSignal): Promise<GetEventsResult>;
+  getHealth(signal?: AbortSignal): Promise<HealthResult>;
+  getNetwork(signal?: AbortSignal): Promise<NetworkResult>;
+  getLedgerEntries(params: GetLedgerEntriesParams, signal?: AbortSignal): Promise<GetLedgerEntriesResult>;
+  /** Fetch a contract's WASM hash. Optional so event-only sources stay valid. */
+  getContractInstance?(contractId: string, signal?: AbortSignal): Promise<ContractInstance>;
+  getVersionInfo?(): Promise<VersionInfo>;
+  /** Fetch a transaction by hash. Optional so event-only sources stay valid. */
+  getTransaction?(hash: string): Promise<GetTransactionResult>;
+  /** Redacted URL of the endpoint currently serving requests, when known. */
+  readonly activeEndpoint?: string;
+}
+
+/** Thrown when a call is cancelled through its AbortSignal (e.g. indexer shutdown). */
+export class RpcAbortError extends Error {
+  constructor(message = 'RPC call aborted') {
+    super(message);
+    this.name = 'RpcAbortError';
+  }
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof RpcAbortError || (err as { name?: unknown })?.name === 'AbortError';
+}
+
+/** Reject as soon as `signal` aborts, so retry sleeps and fetches stop promptly. */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new RpcAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new RpcAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 export class RpcError extends Error {
@@ -96,6 +169,37 @@ export class LedgerRangeError extends RpcError {
   }
 }
 
+const rawEventSchema = z
+  .object({
+    type: z.string(),
+    ledger: z.number().int(),
+    ledgerClosedAt: z.string(),
+    contractId: z.string(),
+    id: z.string(),
+    txHash: z.string(),
+    topic: z.array(z.string()),
+    value: z.string(),
+  })
+  .passthrough();
+
+const getEventsResultSchema = z
+  .object({
+    events: z.array(rawEventSchema),
+    cursor: z.string(),
+    latestLedger: z.number().int(),
+    oldestLedger: z.number().int(),
+  })
+  .passthrough();
+
+/** Validate an RPC result; a shape we don't understand must not reach the database. */
+function parseRpcResult<T>(method: string, schema: z.ZodType<T>, result: unknown): T {
+  const parsed = schema.safeParse(result);
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const where = issue ? `${issue.path.join('.') || '(root)'}: ${issue.message}` : 'unknown shape';
+  throw new RpcError(`${method}: unexpected response (${where})`, undefined, false);
+}
+
 const RANGE_RE = /ledger range:\s*(\d+)\s*-\s*(\d+)/;
 
 /**
@@ -118,20 +222,16 @@ function parseVersion(version: string): [number, number, number] | null {
 }
 
 function compareVersions(a: [number, number, number], b: [number, number, number]): number {
-  for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return 0;
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 }
 
 /** True when `version` falls inside `SUPPORTED_RPC_VERSION_RANGE` (inclusive). */
 export function isSupportedRpcVersion(version: string): boolean {
   const parsed = parseVersion(version);
-  if (!parsed) return false;
-  return (
-    compareVersions(parsed, parseVersion(SUPPORTED_RPC_VERSION_RANGE.min)!) >= 0 &&
-    compareVersions(parsed, parseVersion(SUPPORTED_RPC_VERSION_RANGE.max)!) <= 0
-  );
+  const min = parseVersion(SUPPORTED_RPC_VERSION_RANGE.min);
+  const max = parseVersion(SUPPORTED_RPC_VERSION_RANGE.max);
+  if (!parsed || !min || !max) return false;
+  return compareVersions(parsed, min) >= 0 && compareVersions(parsed, max) <= 0;
 }
 
 /**
@@ -190,6 +290,45 @@ export function redactUrl(url: string): string {
   }
 }
 
+/** Ledger key for a contract instance, as base64 XDR accepted by `getLedgerEntries`. */
+export function contractInstanceKey(contractId: string): string {
+  return xdr.LedgerKey.contractData(
+    new xdr.LedgerKeyContractData({
+      contract: new Contract(contractId).address().toScAddress(),
+      key: xdr.ScVal.scvLedgerKeyContractInstance(),
+      durability: xdr.ContractDataDurability.persistent(),
+    })
+  ).toXDR('base64');
+}
+
+/** WASM hash of a contract instance entry, or null when the entry is not a contract instance. */
+export function wasmHashFromEntry(entryXdr: string): string | null {
+  try {
+    const entry = xdr.LedgerEntryData.fromXDR(entryXdr, 'base64');
+    if (entry.switch().name !== 'contractData') return null;
+    const data = entry.contractData();
+    if (data.key().switch().name !== 'scvLedgerKeyContractInstance') return null;
+    const executable = data.val().instance().executable();
+    if (executable.switch().name !== 'contractExecutableWasm') return null;
+    return executable.wasmHash().toString('hex');
+  } catch {
+    return null;
+  }
+}
+
+async function readContractInstance(
+  rpc: Pick<EventSource, 'getLedgerEntries'>,
+  contractId: string,
+  signal?: AbortSignal
+): Promise<ContractInstance> {
+  const { entries } = await rpc.getLedgerEntries({ keys: [contractInstanceKey(contractId)] }, signal);
+  const entry = entries?.[0];
+  return {
+    wasmHash: entry?.xdr ? wasmHashFromEntry(entry.xdr) : null,
+    lastModifiedLedger: entry?.lastModifiedLedgerSeq ?? null,
+  };
+}
+
 export function createRpcClient(options: RpcClientOptions): EventSource {
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? defaultSleep;
@@ -222,14 +361,13 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
       throw new RpcError(`${method} to ${safeUrl} returned HTTP ${response.status}`, undefined, retryable);
     }
 
-    const body = (await abortable(response.json(), signal)) as {
-      result?: T;
-      error?: { code: number; message: string };
-    };
+    let raw = '';
+    let body: { result?: T; error?: { code: number; message: string } } | null;
     try {
-      raw = await response.text();
+      raw = await abortable(response.text(), signal);
       body = JSON.parse(raw) as typeof body;
     } catch {
+      if (signal?.aborted) throw new RpcAbortError();
       const contentType = response.headers.get('content-type') ?? 'unknown';
       logger.warn('RPC returned a non-JSON body', {
         method,
@@ -280,31 +418,40 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
     }
   }
 
-  return {
-    getEvents(params, signal) {
+  const client: EventSource = {
+    async getEvents(params, signal) {
       const pagination =
         params.cursor !== undefined
           ? { cursor: params.cursor, limit: params.limit }
           : { limit: params.limit };
-      return call<unknown>('getEvents', {
-        ...(params.startLedger !== undefined ? { startLedger: params.startLedger } : {}),
-        filters: [{
-          type: 'contract',
-          contractIds: params.contractIds ?? (params.contractId ? [params.contractId] : []),
-        }],
-        pagination,
-      }).then((result) =>
-        assertGetEventsInvariants(
-          parseRpcResult('getEvents', getEventsResultSchema, result),
-          params.contractId
-        )
+      const result = await call<unknown>(
+        'getEvents',
+        {
+          ...(params.startLedger !== undefined ? { startLedger: params.startLedger } : {}),
+          ...(params.endLedger !== undefined ? { endLedger: params.endLedger } : {}),
+          filters: [
+            {
+              type: 'contract',
+              contractIds: params.contractIds ?? (params.contractId ? [params.contractId] : []),
+            },
+          ],
+          pagination,
+        },
+        signal
       );
+      return parseRpcResult<GetEventsResult>('getEvents', getEventsResultSchema, result);
     },
-    getLedgerEntries(keys, signal) {
-      return call<GetLedgerEntriesResult>('getLedgerEntries', { keys }, signal);
+    getHealth(signal) {
+      return call<HealthResult>('getHealth', undefined, signal);
     },
-    getLedgerEntries(params) {
-      return call<GetLedgerEntriesResult>('getLedgerEntries', { keys: params.keys });
+    getNetwork(signal) {
+      return call<NetworkResult>('getNetwork', undefined, signal);
+    },
+    getLedgerEntries(params, signal) {
+      return call<GetLedgerEntriesResult>('getLedgerEntries', { keys: params.keys }, signal);
+    },
+    getContractInstance(contractId, signal) {
+      return readContractInstance(client, contractId, signal);
     },
     getVersionInfo() {
       return call<VersionInfo>('getVersionInfo');
@@ -313,6 +460,7 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
       return call<GetTransactionResult>('getTransaction', { hash });
     },
   };
+  return client;
 }
 
 export type FailoverOptions = {
@@ -354,7 +502,12 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
   const now = options.now ?? Date.now;
   const createClient =
     options.createClient ??
-    ((url: string) => createRpcClient({ url, timeoutMs: options.timeoutMs, headers: options.headers }));
+    ((url: string) =>
+      createRpcClient({
+        url,
+        timeoutMs: options.timeoutMs,
+        ...(options.headers ? { headers: options.headers } : {}),
+      }));
   const endpoints: EndpointState[] = options.urls.map((url) => ({
     url,
     client: createClient(url),
@@ -408,6 +561,8 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
         return result;
       } catch (err) {
         lastError = err;
+        // Shutdown cancelled the call: that says nothing about the endpoint.
+        if (isAbortError(err)) throw err;
         // A ledger-range error is a valid answer from a healthy endpoint.
         if (err instanceof LedgerRangeError) {
           succeeded(endpoint);
@@ -424,18 +579,33 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
     throw lastError;
   }
 
-  return {
+  const source: EventSource = {
     get activeEndpoint() {
-      return redactUrl(endpoints[active].url);
+      return redactUrl(endpoints[active]?.url ?? '');
     },
-    getEvents(params) {
-      return attempt('getEvents', (client) => client.getEvents(params));
+    getEvents(params, signal) {
+      return attempt('getEvents', (client) => client.getEvents(params, signal));
     },
-    async getHealth() {
-      const health = await attempt('getHealth', (client) => client.getHealth());
+    async getHealth(signal) {
+      const health = await attempt('getHealth', (client) => client.getHealth(signal));
       const endpoint = endpoints[active];
       if (endpoint) endpoint.latestLedger = health.latestLedger;
       return health;
+    },
+    getNetwork(signal) {
+      return attempt('getNetwork', (client) => client.getNetwork(signal));
+    },
+    getLedgerEntries(params, signal) {
+      return attempt('getLedgerEntries', (client) => client.getLedgerEntries(params, signal));
+    },
+    getContractInstance(contractId, signal) {
+      return readContractInstance(source, contractId, signal);
+    },
+    getVersionInfo() {
+      return attempt('getVersionInfo', (client) => {
+        if (!client.getVersionInfo) throw new RpcError('getVersionInfo is not supported', undefined, false);
+        return client.getVersionInfo();
+      });
     },
     getTransaction(hash) {
       return attempt('getTransaction', (client) => {
@@ -444,4 +614,5 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
       });
     },
   };
+  return source;
 }

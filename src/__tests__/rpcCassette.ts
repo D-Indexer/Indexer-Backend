@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { LedgerRangeError, type EventSource as RpcEventSource, type GetEventsResult } from '../indexer/rpc';
 
 /**
  * Record-and-replay harness for RPC interactions.
@@ -9,6 +9,10 @@ import { fileURLToPath } from 'node:url';
  * Cassettes are JSON files stored under `src/__tests__/cassettes/`. Each cassette
  * captures an ordered list of request/response pairs for a single scenario
  * (e.g. full catch-up, empty pages, retention-gap errors, partial pages at tip).
+ *
+ * The committed cassettes were assembled from the real testnet events in
+ * `fixtures/testnet-events.json`, paged the way the RPC pages them; they were not
+ * recorded in one session.
  *
  * Recording
  * ---------
@@ -34,20 +38,14 @@ import { fileURLToPath } from 'node:url';
  * - The file ends with a trailing newline and uses 2-space indentation.
  */
 
-export type JsonValue =
-  | null
-  | boolean
-  | number
-  | string
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
 export interface CassetteEntry {
   /** Stable key derived from the scrubbed request. */
   key: string;
   /** Scrubbed request payload. */
   request: JsonValue;
-  /** Scrubbed response payload. */
+  /** Scrubbed response payload: a getEvents result, or `{ ledgerRange }` for an out-of-range error. */
   response: JsonValue;
 }
 
@@ -66,7 +64,7 @@ export interface EventSource {
   getEvents(request: JsonValue): Promise<JsonValue>;
 }
 
-const CASSETTE_DIR = join(dirname(fileURLToPath(import.meta.url)), 'cassettes');
+const CASSETTE_DIR = join(__dirname, 'cassettes');
 
 const SECRET_QUERY_PARAMS = new Set([
   'api_key',
@@ -78,12 +76,7 @@ const SECRET_QUERY_PARAMS = new Set([
   'authorization',
 ]);
 
-const SECRET_HEADER_KEYS = new Set([
-  'authorization',
-  'x-api-key',
-  'api-key',
-  'x-auth-token',
-]);
+const SECRET_HEADER_KEYS = new Set(['authorization', 'x-api-key', 'api-key', 'x-auth-token']);
 
 const REDACTED = '[REDACTED]';
 
@@ -97,7 +90,7 @@ export function sortKeys(value: JsonValue): JsonValue {
   if (value !== null && typeof value === 'object') {
     const sorted: { [key: string]: JsonValue } = {};
     for (const key of Object.keys(value).sort()) {
-      sorted[key] = sortKeys((value as { [key: string]: JsonValue })[key]);
+      sorted[key] = sortKeys((value as { [key: string]: JsonValue })[key] ?? null);
     }
     return sorted;
   }
@@ -117,10 +110,7 @@ export function scrubUrl(raw: string): string {
     return raw;
   }
   const params = Array.from(url.searchParams.entries())
-    .map(([k, v]): [string, string] => [
-      k,
-      SECRET_QUERY_PARAMS.has(k.toLowerCase()) ? REDACTED : v,
-    ])
+    .map(([k, v]): [string, string] => [k, SECRET_QUERY_PARAMS.has(k.toLowerCase()) ? REDACTED : v])
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   url.search = '';
   for (const [k, v] of params) {
@@ -175,7 +165,7 @@ function ensureCassetteDir(): void {
 }
 
 function isRecording(): boolean {
-  return process.env.RPC_RECORD === '1';
+  return process.env['RPC_RECORD'] === '1';
 }
 
 /**
@@ -203,7 +193,7 @@ export function loadCassette(name: string): Cassette {
   if (!existsSync(path)) {
     throw new Error(
       `Cassette "${name}" not found at ${path}. ` +
-        `Record it with RPC_RECORD=1 (see src/__tests__/rpcCassette.ts).`,
+        `Record it with RPC_RECORD=1 (see src/__tests__/rpcCassette.ts).`
     );
   }
   const raw = readFileSync(path, 'utf8');
@@ -225,7 +215,7 @@ export class RecordingEventSource implements EventSource {
 
   constructor(
     private readonly name: string,
-    private readonly inner: EventSource,
+    private readonly inner: EventSource
   ) {}
 
   async getEvents(request: JsonValue): Promise<JsonValue> {
@@ -269,9 +259,7 @@ export class ReplayEventSource implements EventSource {
     this.byKey = new Map();
     for (const entry of cassette.entries) {
       if (this.byKey.has(entry.key)) {
-        throw new Error(
-          `Cassette "${cassette.name}" has duplicate entry key ${entry.key}.`,
-        );
+        throw new Error(`Cassette "${cassette.name}" has duplicate entry key ${entry.key}.`);
       }
       this.byKey.set(entry.key, entry.response);
     }
@@ -282,9 +270,9 @@ export class ReplayEventSource implements EventSource {
     const response = this.byKey.get(key);
     if (response === undefined) {
       throw new Error(
-        `ReplayEventSource: unknown request for cassette "${this.cassette.name}" ` +
+        `ReplayEventSource: no cassette entry for this request in "${this.cassette.name}" ` +
           `(key ${key}). Request: ${JSON.stringify(sortKeys(scrub(request)))}. ` +
-          `Re-record with RPC_RECORD=1 if this is expected.`,
+          `Re-record with RPC_RECORD=1 if this is expected.`
       );
     }
     this.consumed.add(key);
@@ -295,13 +283,10 @@ export class ReplayEventSource implements EventSource {
    * Assert that every cassette entry was exercised. Useful in `afterEach`.
    */
   assertFullyConsumed(): void {
-    const unused = this.cassette.entries
-      .map((e) => e.key)
-      .filter((k) => !this.consumed.has(k));
+    const unused = this.cassette.entries.map((e) => e.key).filter((k) => !this.consumed.has(k));
     if (unused.length > 0) {
       throw new Error(
-        `ReplayEventSource: cassette "${this.cassette.name}" has unused entries: ` +
-          unused.join(', '),
+        `ReplayEventSource: cassette "${this.cassette.name}" has unused entries: ` + unused.join(', ')
       );
     }
   }
@@ -311,12 +296,39 @@ export class ReplayEventSource implements EventSource {
  * Convenience factory: returns a recording wrapper when `RPC_RECORD=1`,
  * otherwise a strict replay source loaded from disk.
  */
-export function cassetteEventSource(
-  name: string,
-  inner: EventSource,
-): EventSource {
+export function cassetteEventSource(name: string, inner: EventSource): EventSource {
   if (isRecording()) {
     return new RecordingEventSource(name, inner);
   }
   return new ReplayEventSource(loadCassette(name));
+}
+
+/** Names of the cassettes on disk. */
+export function listCassettes(): string[] {
+  return readdirSync(CASSETTE_DIR)
+    .filter((file) => file.endsWith('.json'))
+    .map((file) => file.slice(0, -'.json'.length));
+}
+
+/** An indexer event source that answers `getEvents` strictly from a cassette. */
+export function cassetteSource(
+  name: string
+): jest.Mocked<Pick<RpcEventSource, 'getEvents'>> & RpcEventSource {
+  const replay = new ReplayEventSource(loadCassette(name));
+  const notRecorded = () => Promise.reject(new Error(`no cassette entry: "${name}" only holds getEvents`));
+  return {
+    getEvents: jest.fn(async (params) => {
+      const response = (await replay.getEvents(JSON.parse(JSON.stringify(params)) as JsonValue)) as {
+        ledgerRange?: { oldest: number; latest: number };
+      };
+      if (response.ledgerRange) {
+        const { oldest, latest } = response.ledgerRange;
+        throw new LedgerRangeError(`ledger range: ${oldest} - ${latest}`, oldest, latest);
+      }
+      return response as unknown as GetEventsResult;
+    }),
+    getHealth: notRecorded,
+    getNetwork: notRecorded,
+    getLedgerEntries: notRecorded,
+  };
 }

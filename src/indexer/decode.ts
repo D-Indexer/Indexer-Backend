@@ -1,6 +1,6 @@
 import { Address, xdr } from '@stellar/stellar-base';
 import type { RawEvent } from './rpc';
-import { GENERATED_DECODERS } from './generated/events';
+import { getEnv, type AppEnv } from '../config/env';
 
 /**
  * Decoders for the Folder contract events documented in Indexer-Contract
@@ -26,7 +26,7 @@ export type DecodedEvent =
   | { topic: 'tmpl_set'; owner: string; templateId: number }
   | { topic: 'port_mint'; owner: string; templateId: number; ipfsCid: string }
   | { topic: 'port_upd'; owner: string; ipfsCid: string }
-  | { topic: 'port_transfer'; tokenId: number; from: string; to: string };
+  | { topic: 'port_xfer'; portfolioId: number; from: string; to: string };
 
 export type KnownTopic = DecodedEvent['topic'];
 
@@ -39,12 +39,13 @@ export type KnownTopic = DecodedEvent['topic'];
  * `PORTFOLIO_TRANSFERS_ENABLED=true` (or `1`) to enable it.
  */
 export function portfolioTransfersEnabled(
-  env: Record<string, string | undefined> = process.env
+  env: Pick<AppEnv, 'PORTFOLIO_TRANSFERS_ENABLED'> = getEnv()
 ): boolean {
-  const raw = env.PORTFOLIO_TRANSFERS_ENABLED;
-  if (raw === undefined) return false;
-  const value = raw.trim().toLowerCase();
-  return value === 'true' || value === '1';
+  return env.PORTFOLIO_TRANSFERS_ENABLED;
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function parseScVal(base64: string, what: string): xdr.ScVal {
@@ -140,18 +141,6 @@ function dataFields(topic: string, valueXdr: string): Fields {
 }
 
 /**
- * Hand-written compatibility layer for legacy event shapes that predate the
- * embedded contract spec (e.g. `tmpl_reg` emitted before `creator` was added).
- * Applied after the generated decoder so the generated output stays canonical.
- */
-function applyCompat(decoded: DecodedEvent, f: Fields): DecodedEvent {
-  if (decoded.topic === 'tmpl_reg' && !f.has(2)) {
-    return { ...decoded, creator: null };
-  }
-  return decoded;
-}
-
-/**
  * Decode a raw RPC event. Returns null for topics this indexer doesn't handle
  * (stored as `ignored`); throws EventDecodeError for malformed known topics.
  */
@@ -168,9 +157,61 @@ export function decodeEvent(event: Pick<RawEvent, 'topic' | 'value'>): DecodedEv
 
 function decodeKnownEvent(event: Pick<RawEvent, 'topic' | 'value'>): DecodedEvent | null {
   const topic = decodeTopic(event);
-  if (topic === null) return null;
-  const generated = GENERATED_DECODERS[topic];
-  if (!generated) return null;
-  const f = dataFields(topic, event.value);
-  return applyCompat(generated(f) as DecodedEvent, f);
+  switch (topic) {
+    case 'init': {
+      const f = dataFields(topic, event.value);
+      return { topic, admin: f.address(0, 'admin') };
+    }
+    case 'adm_add': {
+      const f = dataFields(topic, event.value);
+      return { topic, admin: f.address(0, 'admin'), newAdmin: f.address(1, 'new_admin') };
+    }
+    case 'adm_rm': {
+      const f = dataFields(topic, event.value);
+      return { topic, admin: f.address(0, 'admin'), target: f.address(1, 'target') };
+    }
+    case 'folder_cl': {
+      const f = dataFields(topic, event.value);
+      return { topic, owner: f.address(0, 'owner'), folderName: f.string(1, 'folder_name') };
+    }
+    case 'tmpl_reg': {
+      const f = dataFields(topic, event.value);
+      return {
+        topic,
+        templateId: f.u32(0, 'template_id'),
+        metadataUri: f.string(1, 'metadata_uri'),
+        // `creator` was appended later; older deployments emit two fields.
+        creator: f.has(2) ? f.address(2, 'creator') : null,
+      };
+    }
+    case 'tmpl_set': {
+      const f = dataFields(topic, event.value);
+      return { topic, owner: f.address(0, 'owner'), templateId: f.u32(1, 'template_id') };
+    }
+    case 'port_mint': {
+      const f = dataFields(topic, event.value);
+      return {
+        topic,
+        owner: f.address(0, 'owner'),
+        templateId: f.u32(1, 'template_id'),
+        ipfsCid: f.string(2, 'ipfs_cid'),
+      };
+    }
+    case 'port_upd': {
+      const f = dataFields(topic, event.value);
+      return { topic, owner: f.address(0, 'owner'), ipfsCid: f.string(1, 'ipfs_cid') };
+    }
+    case 'port_xfer': {
+      if (!portfolioTransfersEnabled()) return null;
+      const f = dataFields(topic, event.value);
+      return {
+        topic,
+        portfolioId: f.u32(0, 'portfolio_id'),
+        from: f.address(1, 'from'),
+        to: f.address(2, 'to'),
+      };
+    }
+    default:
+      return null;
+  }
 }
