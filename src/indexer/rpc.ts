@@ -69,6 +69,8 @@ export type GetLedgerEntriesParams = {
 
 export interface EventSource {
   getEvents(params: GetEventsParams): Promise<GetEventsResult>;
+  /** Same query against another endpoint; null when only one is configured. */
+  getEventsFromAlternate?(params: GetEventsParams): Promise<GetEventsResult | null>;
   getHealth(): Promise<HealthResult>;
   getLedgerEntries(params: GetLedgerEntriesParams): Promise<GetLedgerEntriesResult>;
 }
@@ -430,6 +432,10 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
     },
     getEvents(params) {
       return attempt('getEvents', (client) => client.getEvents(params));
+    },
+    async getEventsFromAlternate(params) {
+      const alternate = candidates().find((endpoint) => endpoint !== endpoints[active]);
+      return alternate ? alternate.client.getEvents(params) : null;
     },
     async getHealth() {
       const health = await attempt('getHealth', (client) => client.getHealth());

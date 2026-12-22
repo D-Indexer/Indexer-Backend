@@ -156,6 +156,8 @@ router.get('/', async (req, res) => {
       lastLedger: lastLedger !== undefined ? Number(lastLedger) : null,
       lastSuccessAt,
       lastError: state[STATE.lastError] ?? null,
+      digest: parseJson(state[STATE.ledgerDigest]),
+      cursorDiscontinuities: Number(state[STATE.cursorDiscontinuities] ?? 0),
     },
     requestId: req.id,
   });

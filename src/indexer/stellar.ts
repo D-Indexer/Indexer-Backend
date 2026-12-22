@@ -1,6 +1,8 @@
 import type { Pool, PoolClient } from 'pg';
 import { Contract, xdr } from '@stellar/stellar-sdk';
 import { decodeEvent, decodeTopic, DecodedEvent, EventDecodeError } from './decode';
+import { CursorDiscontinuityError, ensureContinuity, eventLedger } from './continuity';
+import { LedgerDigest, recordDigest } from './digest';
 import { applyEvent, reapplyOrphans } from './handlers';
 import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent } from './rpc';
 import { logger } from '../utils/logger';
@@ -29,11 +31,17 @@ export const STATE = {
   status: 'status',
   lastError: 'last_error',
   lastGap: 'last_gap',
+  /** Id of the last event of the last non-empty page; anchors the continuity check. */
+  lastEventId: 'last_event_id',
+  /** Number of times getEvents was caught skipping events. */
+  cursorDiscontinuities: 'cursor_discontinuities',
+  /** Latest read-model digest as JSON (`LedgerDigest`). */
+  ledgerDigest: 'ledger_digest',
   /** Bumped by every state write; guards cursor writes against a concurrent reset. */
   version: 'state_version',
 } as const;
 
-export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid';
+export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid' | 'cursor_discontinuity';
 export type RetentionGapPolicy = 'halt' | 'skip';
 
 export type Db = Pick<Pool, 'connect' | 'query'>;
@@ -335,7 +343,7 @@ export async function recordOperatorAction(
   ]);
 }
 
-export type GapReason = 'retention' | 'config' | 'manual';
+export type GapReason = 'retention' | 'config' | 'manual' | 'discontinuity';
 
 export type GapRecord = {
   reason: GapReason;
@@ -533,6 +541,8 @@ const DB_ERROR_CLASSES: Record<string, DbErrorClass> = {
   '57P01': 'transient', // admin_shutdown
   '57P02': 'transient', // crash_shutdown
   '57P03': 'transient', // cannot_connect_now
+  '57014': 'transient', // query_canceled (statement_timeout)
+  '55P03': 'transient', // lock_not_available (lock_timeout)
   '53300': 'transient', // too_many_connections
   // Fatal: retrying cannot help; an operator must intervene.
   '28P01': 'fatal', // invalid_password
@@ -806,6 +816,7 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
   const affectedKeys = new Set<string>();
   const client = await db.connect();
   const appliedCids = new Set<string>();
+  let digest: LedgerDigest | null = null;
 
   try {
     await client.query('BEGIN');
@@ -834,6 +845,8 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       else result[outcome]++;
       if (outcome === 'applied') {
         for (const key of affectedEntityKeys(event)) affectedKeys.add(key);
+        const decoded = decodeEvent(event);
+        if (decoded) digest = await recordDigest(client, decoded, event);
       }
     }
     // The paging cursor encodes how far the RPC scanned (the chain tip for a
@@ -846,6 +859,8 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       [STATE.cursor]: page.cursor,
       [STATE.startLedger]: null,
       [STATE.lastLedger]: String(lastLedger),
+      ...(page.events.length ? { [STATE.lastEventId]: page.events[page.events.length - 1].id } : {}),
+      ...(digest ? { [STATE.ledgerDigest]: JSON.stringify(digest) } : {}),
       // Stamped with the database clock inside this transaction (see writeState).
       [STATE.lastSuccessAt]: 'now',
       [STATE.status]: 'ok',
@@ -1096,6 +1111,37 @@ async function pollOnceInContext(
   }
 }
 
+/** Continuity check for a fetched page; a persistent gap is recorded in `index_gaps` before throwing. */
+async function checkContinuity(
+  deps: IndexerDependencies,
+  params: GetEventsParams,
+  page: GetEventsResult,
+  state: Partial<Record<string, string>>
+): Promise<GetEventsResult> {
+  try {
+    return await ensureContinuity(deps.rpc, params, page, state[STATE.lastEventId], () =>
+      writeState(deps.db, {
+        [STATE.cursorDiscontinuities]: String(Number(state[STATE.cursorDiscontinuities] ?? 0) + 1),
+      })
+    );
+  } catch (err) {
+    if (err instanceof CursorDiscontinuityError) {
+      const resumedAt = eventLedger(err.firstEventId);
+      await recordGap(deps.db, {
+        reason: 'discontinuity',
+        missedFrom: eventLedger(err.missingEventId),
+        missedTo: resumedAt,
+        resumedAt,
+      }).catch((gapErr) =>
+        logger.error('Could not record the cursor discontinuity', {
+          error: gapErr instanceof Error ? gapErr.message : String(gapErr),
+        })
+      );
+    }
+    throw err;
+  }
+}
+
 /**
  * Fetch and persist one page. Returns the number of events in the page so the
  * caller can keep paging while it is full.
@@ -1103,7 +1149,7 @@ async function pollOnceInContext(
 export async function pollOnce(deps: IndexerDependencies): Promise<{ events: number; result: PageResult }> {
   const state = await readState(deps.db);
   const request = await nextRequest(deps, state);
-  const page = await fetchPage(deps, request);
+  const page = await checkContinuity(deps, request.params, await fetchPage(deps, request), state);
 
   // Ensure partitions exist for the scanned range before inserting, even when
   // the page is empty (e.g. a caught-up poll at the chain tip).
@@ -1347,6 +1393,11 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       }
       if (err instanceof RetentionGapError) {
         logger.error('Indexer halted: retention gap', { error: message });
+      } else if (err instanceof CursorDiscontinuityError) {
+        logger.error('Indexer halted: cursor discontinuity', { error: message });
+        await writeState(deps.db, { [STATE.status]: 'cursor_discontinuity', [STATE.lastError]: message }).catch(
+          () => undefined
+        );
       } else if (err instanceof CursorInvalidError) {
         logger.error('Indexer halted: invalid cursor', { error: message });
         await writeState(deps.db, { [STATE.status]: 'cursor_invalid', [STATE.lastError]: message }).catch(

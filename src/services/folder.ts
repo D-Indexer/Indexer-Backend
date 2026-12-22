@@ -1,5 +1,6 @@
 import type { Pool } from 'pg';
 import { Folder } from '../types';
+import { getListingTotal, ListingTotal } from './listingTotal';
 import { CursorOrder, ListCursor, encodeCursor } from '../http/cursor';
 
 type FolderRow = {
@@ -60,6 +61,8 @@ export type FolderPage = {
   items: Folder[];
   /** Cursor for the next page, or null when this is the last page. */
   nextCursor: string | null;
+  /** Folders across all pages. */
+  total: ListingTotal;
 };
 
 /**
@@ -83,13 +86,16 @@ export async function listFolders(options: {
   }
   params.push(limit + 1);
 
-  const { rows } = await pool.query<FolderRow>(
-    `SELECT ${COLUMNS} FROM folders f
+  const [{ rows }, total] = await Promise.all([
+    pool.query<FolderRow>(
+      `SELECT ${COLUMNS} FROM folders f
       WHERE ${where.join(' AND ')}
       ORDER BY f.${order} ASC, f.owner ASC
       LIMIT $${params.length}`,
-    params
-  );
+      params
+    ),
+    getListingTotal('folders'),
+  ]);
 
   const page = rows.slice(0, limit);
   const last = page[page.length - 1];
@@ -98,7 +104,7 @@ export async function listFolders(options: {
       ? encodeCursor({ order, at: last.claimed_at.toISOString(), owner: last.owner })
       : null;
 
-  return { items: page.map(mapFolder), nextCursor };
+  return { items: page.map(mapFolder), nextCursor, total };
 }
 
 export type NameAvailability = {
