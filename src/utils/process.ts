@@ -1,4 +1,5 @@
 import type { Logger } from './logger.js';
+import { getEnv } from '../config/env';
 
 export interface ProcessHandlersOptions {
   logger: Logger;
@@ -8,7 +9,7 @@ export interface ProcessHandlersOptions {
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
 function isProduction(): boolean {
-  return process.env.NODE_ENV === 'production';
+  return getEnv().NODE_ENV === 'production';
 }
 
 function formatError(err: unknown): { message: string; stack?: string } {

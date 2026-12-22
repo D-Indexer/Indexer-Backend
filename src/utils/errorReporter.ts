@@ -1,4 +1,5 @@
 import { redactUrl } from './redactUrl';
+import { getEnv } from '../config/env';
 
 /**
  * Context attached to a captured error. All fields are optional; the scrubber
@@ -240,7 +241,7 @@ export interface ErrorReporterOptions {
  * overhead), otherwise a scrubbing reporter backed by the given transport.
  */
 export function createErrorReporter(options: ErrorReporterOptions = {}): ErrorReporter {
-  const dsn = options.dsn ?? process.env.ERROR_TRACKING_DSN;
+  const dsn = options.dsn ?? getEnv().ERROR_TRACKING_DSN;
   if (!dsn) return noopErrorReporter;
 
   const transport: ErrorTransport =

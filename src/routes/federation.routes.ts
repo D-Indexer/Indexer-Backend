@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { folderService } from '../services/folder.service';
 import { logger } from '../utils/logger';
+import { getEnv } from '../config/env';
 
 /**
  * SEP-2 Federation server implementation.
@@ -24,7 +25,7 @@ import { logger } from '../utils/logger';
  *  - Bad input: HTTP 400 with `{ detail: "..." }`
  */
 
-const FEDERATION_DOMAIN = (process.env.FEDERATION_DOMAIN || 'folder').toLowerCase();
+const FEDERATION_DOMAIN = getEnv().FEDERATION_DOMAIN.toLowerCase();
 
 const querySchema = z.object({
   type: z.enum(['name', 'id']),

@@ -2,9 +2,12 @@
   "name": "Stellar Dev Container",
   "dockerComposeFile": "docker-compose.yml",
   "service": "workspace",
-  "workspaceFolder": "/workspace",
+  "workspaceFolder": "/workspaces/repo",
   "shutdownAction": "stopCompose",
   "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
     "ghcr.io/devcontainers/features/docker-in-docker:2": {
       "version": "latest",
       "moby": true
@@ -41,7 +44,7 @@
   "remoteEnv": {
     "PATH": "${containerEnv:PATH}:/usr/local/bin"
   },
-  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "postCreateCommand": "npm ci",
   "postStartCommand": "docker compose -f .devcontainer/docker-compose.yml ps || true",
   "forwardPorts": [5432, 5001, 3000],
   "portsAttributes": {

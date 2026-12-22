@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { Command } from 'commander';
 import { Pool } from 'pg';
+import { getEnv } from '../config/env';
 
 interface WebhookSubscriptionRow {
   id: string;
@@ -17,7 +18,7 @@ interface WebhookSubscriptionRow {
 const VALID_TOPICS = ['folder.created', 'mint.created', 'event.created'];
 
 function getPool(): Pool {
-  const connectionString = process.env.DATABASE_URL;
+  const connectionString = getEnv().DATABASE_URL;
   if (!connectionString) {
     throw new Error('DATABASE_URL environment variable is required');
   }
@@ -50,9 +51,7 @@ function parseTopics(raw: string): string[] {
   }
   for (const topic of topics) {
     if (!VALID_TOPICS.includes(topic)) {
-      throw new Error(
-        `Invalid topic "${topic}". Valid topics: ${VALID_TOPICS.join(', ')}`,
-      );
+      throw new Error(`Invalid topic "${topic}". Valid topics: ${VALID_TOPICS.join(', ')}`);
     }
   }
   return Array.from(new Set(topics));
@@ -92,7 +91,7 @@ async function addCommand(options: {
       `INSERT INTO webhook_subscriptions (url, topics, owner, secret, active, failure_count)
        VALUES ($1, $2, $3, $4, TRUE, 0)
        RETURNING id, url, topics, owner, secret, active, failure_count, created_at, updated_at`,
-      [url, topics, owner, secret],
+      [url, topics, owner, secret]
     );
     const row = result.rows[0];
     console.log('Webhook subscription created:');
@@ -113,7 +112,7 @@ async function listCommand(options: { all?: boolean }): Promise<void> {
       `SELECT id, url, topics, owner, secret, active, failure_count, created_at, updated_at
        FROM webhook_subscriptions
        ${where}
-       ORDER BY created_at DESC`,
+       ORDER BY created_at DESC`
     );
     if (result.rows.length === 0) {
       console.log('No webhook subscriptions found.');
@@ -131,10 +130,7 @@ async function listCommand(options: { all?: boolean }): Promise<void> {
 async function removeCommand(id: string): Promise<void> {
   const pool = getPool();
   try {
-    const result = await pool.query(
-      `DELETE FROM webhook_subscriptions WHERE id = $1 RETURNING id`,
-      [id],
-    );
+    const result = await pool.query(`DELETE FROM webhook_subscriptions WHERE id = $1 RETURNING id`, [id]);
     if (result.rowCount === 0) {
       throw new Error(`Webhook subscription not found: ${id}`);
     }
@@ -152,7 +148,7 @@ async function setActive(id: string, active: boolean): Promise<void> {
        SET active = $2, failure_count = CASE WHEN $2 THEN 0 ELSE failure_count END, updated_at = NOW()
        WHERE id = $1
        RETURNING id, url, topics, owner, secret, active, failure_count, created_at, updated_at`,
-      [id, active],
+      [id, active]
     );
     if (result.rows.length === 0) {
       throw new Error(`Webhook subscription not found: ${id}`);

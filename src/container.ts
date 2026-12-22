@@ -1,5 +1,5 @@
 import { Pool } from 'pg';
-import { loadEnv, type Env } from './config/env';
+import { getProcessEnv, loadEnv, type Env } from './config/env';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { createFolderService, type FolderService } from './services/folder.service';
 import { createPortfolioService, type PortfolioService } from './services/portfolio.service';
@@ -45,27 +45,23 @@ export interface AppDeps {
  * @param source Environment variables to load configuration from. Defaults to
  *   `process.env`, but callers (notably tests) may pass any object.
  */
-export function createContainer(source: NodeJS.ProcessEnv = process.env): Container {
+export function createContainer(source: NodeJS.ProcessEnv = getProcessEnv()): Container {
   const env = loadEnv(source);
 
   const pool = new Pool({
-    host: env.DB_HOST,
-    port: env.DB_PORT,
-    user: env.DB_USER,
-    password: env.DB_PASSWORD,
-    database: env.DB_NAME,
-    max: env.DB_POOL_MAX,
+    connectionString: env.API_DATABASE_URL ?? env.DATABASE_URL,
+    max: env.DB_MAX_CONNECTIONS,
   });
 
   const rpc = createRpcClient({
-    url: env.RPC_URL,
-    timeoutMs: env.RPC_TIMEOUT_MS,
+    url: env.STELLAR_RPC_URL,
+    timeoutMs: env.STELLAR_RPC_TIMEOUT_MS,
   });
 
   const folderService = createFolderService({ db: pool });
   const portfolioService = createPortfolioService({ db: pool, rpc });
   const templateService = createTemplateService({ db: pool });
-  const ipfsService = createIpfsService({ url: env.IPFS_URL });
+  const ipfsService = createIpfsService({ url: env.IPFS_API_URL });
 
   return {
     env,
@@ -83,7 +79,7 @@ export function createContainer(source: NodeJS.ProcessEnv = process.env): Contai
  * with the given overrides applied. No global `process.env` mutation occurs.
  */
 export function createTestContainer(overrides: Partial<NodeJS.ProcessEnv> = {}): Container {
-  const source: NodeJS.ProcessEnv = { ...process.env, ...overrides };
+  const source: NodeJS.ProcessEnv = { ...getProcessEnv(), ...overrides };
   return createContainer(source);
 }
 

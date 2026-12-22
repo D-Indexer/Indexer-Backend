@@ -20,6 +20,14 @@ export default tseslint.config(
       '@typescript-eslint/no-non-null-assertion': 'error',
       eqeqeq: ['error', 'always'],
       'no-console': 'error',
+      'no-restricted-properties': [
+        'error',
+        {
+          object: 'process',
+          property: 'env',
+          message: 'Read typed environment settings through src/config/env.ts.',
+        },
+      ],
     },
   },
   {
@@ -29,7 +37,16 @@ export default tseslint.config(
       '@typescript-eslint/no-explicit-any': 'off',
       '@typescript-eslint/no-non-null-assertion': 'off',
       'no-console': 'off',
+      'no-restricted-properties': 'off',
     },
+  },
+  {
+    files: ['src/config/env.ts'],
+    rules: { 'no-restricted-properties': 'off' },
+  },
+  {
+    files: ['src/cli/**/*.ts'],
+    rules: { 'no-console': 'off' },
   },
   {
     files: ['src/utils/logger.ts', 'src/indexer/cli.ts'],

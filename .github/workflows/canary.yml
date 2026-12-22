@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      force_failure:
+        description: "Force a job failure to verify the issue notification path"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   # Never run two canaries at once; a stuck run should not pile up.
@@ -38,6 +43,7 @@ concurrency:
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   canary:
@@ -62,10 +68,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Force a failure for notification testing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure }}
+        run: exit 1
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
 
       - name: Install dependencies
@@ -112,3 +122,23 @@ jobs:
           path: canary-output.log
           if-no-files-found: ignore
           retention-days: 7
+
+  notify-failure:
+    if: ${{ failure() }}
+    needs: canary
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Open or update the canary failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Scheduled workflow failed: Indexing Latency Canary"
+          body="The [Indexing Latency Canary run](${RUN_URL}) failed. Inspect the run logs to distinguish assertion failures from transient RPC infrastructure errors."
+          .github/scripts/notify-workflow-failure.sh "$title" "$body"

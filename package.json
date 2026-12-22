@@ -22,6 +22,7 @@
     "test:integration": "TESTNET_INTEGRATION=1 jest --runInBand src/__tests__/testnet.integration.test.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . && prettier --check .",
+    "docs:config": "tsx scripts/gen-config-docs.ts",
     "format": "prettier --write . && eslint --fix .",
     "check": "npm run typecheck && npm run lint && npm test",
     "db:migrate": "tsx src/db/migrate.ts"

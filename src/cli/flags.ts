@@ -1,4 +1,5 @@
 import { Pool } from 'pg';
+import { getEnv } from '../config/env';
 import { FeatureFlagService, FeatureFlagKey } from '../featureFlags';
 
 interface CliOptions {
@@ -40,12 +41,13 @@ function usage(): void {
       'Examples:',
       '  npm run flags -- list',
       '  npm run flags -- set uploads off --by alice --note "Kubo overloaded"',
-    ].join('\n'),
+    ].join('\n')
   );
 }
 
 function resolveUser(options: CliOptions): string {
-  return options.by || process.env.FLAGS_UPDATED_BY || process.env.USER || 'unknown';
+  const env = getEnv();
+  return options.by || env.FLAGS_UPDATED_BY || env.USER || 'unknown';
 }
 
 async function listFlags(service: FeatureFlagService): Promise<void> {
@@ -63,15 +65,11 @@ async function listFlags(service: FeatureFlagService): Promise<void> {
       updated_by: flag.updatedBy,
       updated_at: flag.updatedAt instanceof Date ? flag.updatedAt.toISOString() : flag.updatedAt,
       note: flag.note ?? '',
-    })),
+    }))
   );
 }
 
-async function setFlag(
-  service: FeatureFlagService,
-  args: string[],
-  options: CliOptions,
-): Promise<void> {
+async function setFlag(service: FeatureFlagService, args: string[], options: CliOptions): Promise<void> {
   const [key, value] = args;
   if (!key || !value) {
     throw new Error('set requires <key> <on|off>');
@@ -87,7 +85,7 @@ async function setFlag(
   // eslint-disable-next-line no-console
   console.log(
     `Flag "${flag.key}" set to ${flag.enabled ? 'on' : 'off'} by ${flag.updatedBy}` +
-      (flag.note ? ` (note: ${flag.note})` : ''),
+      (flag.note ? ` (note: ${flag.note})` : '')
   );
 }
 
@@ -123,7 +121,7 @@ export async function run(argv: string[], pool: Pool): Promise<number> {
 }
 
 async function main(): Promise<void> {
-  const connectionString = process.env.DATABASE_URL;
+  const connectionString = getEnv().DATABASE_URL;
   if (!connectionString) {
     // eslint-disable-next-line no-console
     console.error('DATABASE_URL is required');

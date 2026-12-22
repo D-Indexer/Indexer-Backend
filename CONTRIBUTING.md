@@ -35,7 +35,7 @@ load instead of type-checking them, so startup is fast. Type checking is a separ
 
 Prefer not to install anything locally? Open the repo in GitHub Codespaces or in VS Code
 with the [Dev Containers](https://code.visualstudio.com/docs/devcontainers/containers)
-extension. The configuration in [`.devcontainer/`](.devcontainer) starts a Node 20 workspace
+extension. The configuration in [`.devcontainer/`](.devcontainer) starts a Node 22 workspace
 container alongside Postgres and Kubo (IPFS), and installs the Stellar CLI at the same
 pinned version CI uses (see the nightly workflow). `TEST_DATABASE_URL` and the `.env`
 defaults are preset, and `npm ci` plus `npm run db:migrate` run automatically on creation,
@@ -126,5 +126,9 @@ When it changes, update `src/indexer/decode.ts`, `src/indexer/handlers.ts`,
 - For bug reports, include the output of `npm run doctor` (or `npm run doctor -- --json`).
   It gives maintainers the configuration and dependency state needed to help.
 - Never commit `.env` or secrets.
+
+The `main` branch should use GitHub's merge queue with the required checks on the merge-group
+result: typecheck, lint, tests, Docker build, and the route boot smoke. When the queue is
+enabled, merge changes through it so those checks run against the combined result.
 
 By contributing you agree that your contributions are licensed under the [MIT License](LICENSE).

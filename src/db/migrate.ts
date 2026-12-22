@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'fs';
 import path from 'path';
 import type { Pool } from 'pg';
 import { logger } from '../utils/logger';
+import { getEnv } from '../config/env';
 
 /**
  * database/schema.sql is the single source of truth for the schema.
@@ -15,7 +16,7 @@ import { logger } from '../utils/logger';
  *    a single file at the project root (e.g. `dist/indexer.js`).
  */
 function resolveSchemaPath(): string {
-  const override = process.env.SCHEMA_PATH;
+  const override = getEnv().SCHEMA_PATH;
   if (override) {
     return path.resolve(override);
   }

@@ -1,5 +1,6 @@
 import http from 'http';
 import { AddressInfo } from 'net';
+import { getEnv, type AppEnv } from '../config/env';
 
 /**
  * In-memory health state for the indexer process.
@@ -34,7 +35,7 @@ export interface HealthConfig {
 
 const DEFAULT_TICK_WINDOW_MULTIPLIER = 3;
 
-function parsePositiveInt(value: string | undefined, fallback: number): number {
+function parsePositiveInt(value: string | number | undefined, fallback: number): number {
   if (value === undefined || value === '') {
     return fallback;
   }
@@ -45,12 +46,17 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return parsed;
 }
 
-export function loadHealthConfig(env: NodeJS.ProcessEnv = process.env): HealthConfig {
+export function loadHealthConfig(
+  env: Pick<
+    AppEnv,
+    'INDEXER_POLL_INTERVAL_MS' | 'INDEXER_TICK_WINDOW_MULTIPLIER' | 'INDEXER_STALE_AFTER_MS'
+  > = getEnv()
+): HealthConfig {
   return {
     pollIntervalMs: parsePositiveInt(env.INDEXER_POLL_INTERVAL_MS, 5000),
     tickWindowMultiplier: parsePositiveInt(
       env.INDEXER_TICK_WINDOW_MULTIPLIER,
-      DEFAULT_TICK_WINDOW_MULTIPLIER,
+      DEFAULT_TICK_WINDOW_MULTIPLIER
     ),
     staleAfterMs: parsePositiveInt(env.INDEXER_STALE_AFTER_MS, 300_000),
   };
@@ -92,7 +98,7 @@ function ageOf(timestamp: number | null, now: number): number | null {
 export function evaluateHealth(
   state: HealthState,
   config: HealthConfig,
-  now: number = Date.now(),
+  now: number = Date.now()
 ): HealthReport {
   const tickAgeMs = ageOf(state.lastTickAt, now);
   const pageAgeMs = ageOf(state.lastPageAt, now);
@@ -117,7 +123,7 @@ export function evaluateHealth(
 export function evaluateReadiness(
   state: HealthState,
   config: HealthConfig,
-  now: number = Date.now(),
+  now: number = Date.now()
 ): HealthReport {
   const tickAgeMs = ageOf(state.lastTickAt, now);
   const pageAgeMs = ageOf(state.lastPageAt, now);
@@ -212,8 +218,8 @@ function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): 
  */
 export function startHealthServer(
   tracker: HealthTracker,
-  port: number = parsePositiveInt(process.env.INDEXER_HTTP_PORT, 8081),
-  host: string = '0.0.0.0',
+  port: number = getEnv().INDEXER_HTTP_PORT,
+  host: string = '0.0.0.0'
 ): Promise<HealthServer> {
   const server = http.createServer((req, res) => {
     const url = req.url ?? '/';

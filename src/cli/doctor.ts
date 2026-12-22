@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { getProcessEnv } from '../config/env';
 /**
  * `doctor` command: diagnoses configuration and dependencies end to end.
  *
@@ -122,10 +123,7 @@ export function redactUrl(raw: string | undefined): string {
     return '<invalid-url>';
   }
   const host = url.hostname;
-  const maskedHost =
-    host.length <= 4
-      ? '***'
-      : `${host.slice(0, 2)}***${host.slice(-2)}`;
+  const maskedHost = host.length <= 4 ? '***' : `${host.slice(0, 2)}***${host.slice(-2)}`;
   const port = url.port ? `:${url.port}` : '';
   return `${url.protocol}//${maskedHost}${port}${url.pathname}`;
 }
@@ -173,13 +171,7 @@ export function createDefaultDeps(env: NodeJS.ProcessEnv): DoctorDeps {
   };
 }
 
-const REQUIRED_ENV = [
-  'DATABASE_URL',
-  'RPC_URL',
-  'NETWORK_PASSPHRASE',
-  'CONTRACT_ID',
-  'KUBO_URL',
-] as const;
+const REQUIRED_ENV = ['DATABASE_URL', 'RPC_URL', 'NETWORK_PASSPHRASE', 'CONTRACT_ID', 'KUBO_URL'] as const;
 
 export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult {
   const problems: string[] = [];
@@ -213,7 +205,12 @@ export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult 
 }
 
 function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
-  const pg = loadOptional<{ Client: new (cfg: { connectionString: string }) => any }>('pg');
+  type QueryClient = {
+    connect(): Promise<void>;
+    query(sql: string): Promise<{ rows: Array<Record<string, unknown>> }>;
+    end(): Promise<void>;
+  };
+  const pg = loadOptional<{ Client: new (cfg: { connectionString: string }) => QueryClient }>('pg');
   const connectionString = env.DATABASE_URL ?? '';
   const getClient = async () => {
     if (!pg) throw new Error('pg module not installed');
@@ -233,9 +230,7 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
     async schemaVersion() {
       const client = await getClient();
       try {
-        const res = await client.query(
-          'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1',
-        );
+        const res = await client.query('SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1');
         return res.rows?.[0]?.version ?? 'unknown';
       } finally {
         await client.end();
@@ -247,7 +242,7 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
         const res = await client.query(
           `SELECT current_user AS role,
                   has_table_privilege(current_user, 'events', 'SELECT') AS can_read,
-                  has_table_privilege(current_user, 'events', 'INSERT') AS can_write`,
+                  has_table_privilege(current_user, 'events', 'INSERT') AS can_write`
         );
         const row = res.rows?.[0] ?? {};
         return {
@@ -265,14 +260,14 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
 function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
   const rpcUrl = env.RPC_URL ?? '';
   const contractId = env.CONTRACT_ID ?? '';
-  const call = async (method: string, params: unknown): Promise<any> => {
+  const call = async (method: string, params: unknown): Promise<Record<string, unknown> | undefined> => {
     const res = await fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     });
     if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as { error?: { message?: string }; result?: Record<string, unknown> };
     if (body.error) throw new Error(`RPC error: ${body.error.message ?? 'unknown'}`);
     return body.result;
   };
@@ -312,7 +307,7 @@ function createDefaultKuboProbe(env: NodeJS.ProcessEnv): KuboProbe {
     async reachable() {
       const res = await fetch(`${base}/api/v0/version`, { method: 'POST', headers });
       if (!res.ok) throw new Error(`Kubo HTTP ${res.status}`);
-      const body = (await res.json()) as any;
+      const body = (await res.json()) as Record<string, unknown>;
       return { version: String(body?.Version ?? 'unknown') };
     },
     async authOk() {
@@ -328,7 +323,7 @@ function createDefaultIndexerProbe(env: NodeJS.ProcessEnv): IndexerProbe {
     async state() {
       const res = await fetch(`${base}/status`);
       if (!res.ok) throw new Error(`Indexer HTTP ${res.status}`);
-      const body = (await res.json()) as any;
+      const body = (await res.json()) as Record<string, unknown>;
       return {
         status: String(body?.status ?? 'unknown'),
         lastIndexedLedger: Number(body?.lastIndexedLedger ?? 0),
@@ -350,10 +345,7 @@ export interface Check {
   run: (ctx: CheckContext) => Promise<Omit<CheckResult, 'id' | 'name' | 'durationMs'>>;
 }
 
-async function timed(
-  check: Check,
-  ctx: CheckContext,
-): Promise<CheckResult> {
+async function timed(check: Check, ctx: CheckContext): Promise<CheckResult> {
   const start = ctx.deps.now();
   try {
     const partial = await check.run(ctx);
@@ -589,7 +581,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<{
   results: CheckResult[];
   exitCode: number;
 }> {
-  const env = options.env ?? process.env;
+  const env = options.env ?? getProcessEnv();
   const baseDeps = createDefaultDeps(env);
   const deps: DoctorDeps = { ...baseDeps, ...options.deps };
   const ctx: CheckContext = { env, deps };
@@ -621,17 +613,13 @@ const STATUS_LABEL: Record<CheckStatus, string> = {
 
 export function renderTable(results: CheckResult[]): string {
   const headers = ['STATUS', 'CHECK', 'TIME', 'MESSAGE'];
-  const rows = results.map((r) => [
-    STATUS_LABEL[r.status],
-    r.name,
-    `${r.durationMs}ms`,
-    r.message,
-  ]);
-  const widths = headers.map((h, i) =>
-    Math.max(h.length, ...rows.map((row) => row[i].length)),
-  );
+  const rows = results.map((r) => [STATUS_LABEL[r.status], r.name, `${r.durationMs}ms`, r.message]);
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
   const fmt = (row: string[]) =>
-    row.map((cell, i) => cell.padEnd(widths[i])).join('  ').trimEnd();
+    row
+      .map((cell, i) => cell.padEnd(widths[i]))
+      .join('  ')
+      .trimEnd();
 
   const lines: string[] = [];
   lines.push(fmt(headers));
@@ -648,9 +636,7 @@ export function renderTable(results: CheckResult[]): string {
   const failed = results.filter((r) => r.status === 'fail').length;
   const warned = results.filter((r) => r.status === 'warn').length;
   lines.push('');
-  lines.push(
-    `${results.length} checks, ${failed} failed, ${warned} warnings`,
-  );
+  lines.push(`${results.length} checks, ${failed} failed, ${warned} warnings`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -671,9 +657,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 }
 
 const isDirectRun =
-  typeof process !== 'undefined' &&
-  process.argv[1] &&
-  /doctor\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
+  typeof process !== 'undefined' && process.argv[1] && /doctor\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
 
 if (isDirectRun) {
   main().then((code) => {
