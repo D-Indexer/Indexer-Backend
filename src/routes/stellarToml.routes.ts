@@ -1,7 +1,14 @@
-import { Router, Request, Response } from 'express';
-import { env } from '../config/env';
+import { Router } from 'express';
 
-const router = Router();
+export interface StellarTomlOptions {
+  /** Absolute URL of the SEP-2 federation endpoint. */
+  federationServer: string;
+  networkPassphrase: string;
+  orgName?: string;
+  orgUrl?: string;
+  orgEmail?: string;
+  orgDescription?: string;
+}
 
 /**
  * SEP-1 stellar.toml
@@ -11,7 +18,7 @@ const router = Router();
  *
  * Spec: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0001.md
  */
-function buildStellarToml(): string {
+function buildStellarToml(options: StellarTomlOptions): string {
   const lines: string[] = [];
 
   // Organisation info
@@ -19,27 +26,24 @@ function buildStellarToml(): string {
   lines.push('# SEP-1: https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0001.md');
   lines.push('');
 
-  if (env.STELLAR_TOML_ORG_NAME) {
-    lines.push(`ORG_NAME="${escapeTomlString(env.STELLAR_TOML_ORG_NAME)}"`);
+  if (options.orgName) {
+    lines.push(`ORG_NAME="${escapeTomlString(options.orgName)}"`);
   }
-  if (env.STELLAR_TOML_ORG_URL) {
-    lines.push(`ORG_URL="${escapeTomlString(env.STELLAR_TOML_ORG_URL)}"`);
+  if (options.orgUrl) {
+    lines.push(`ORG_URL="${escapeTomlString(options.orgUrl)}"`);
   }
-  if (env.STELLAR_TOML_ORG_EMAIL) {
-    lines.push(`ORG_EMAIL="${escapeTomlString(env.STELLAR_TOML_ORG_EMAIL)}"`);
+  if (options.orgEmail) {
+    lines.push(`ORG_EMAIL="${escapeTomlString(options.orgEmail)}"`);
   }
-  if (env.STELLAR_TOML_ORG_DESCRIPTION) {
-    lines.push(`ORG_DESCRIPTION="${escapeTomlString(env.STELLAR_TOML_ORG_DESCRIPTION)}"`);
+  if (options.orgDescription) {
+    lines.push(`ORG_DESCRIPTION="${escapeTomlString(options.orgDescription)}"`);
   }
 
   // Federation server (SEP-2)
-  const federationServer = env.FEDERATION_SERVER_URL || `${env.PUBLIC_BASE_URL}/federation`;
-  lines.push(`FEDERATION_SERVER="${escapeTomlString(federationServer)}"`);
+  lines.push(`FEDERATION_SERVER="${escapeTomlString(options.federationServer)}"`);
 
   // Network passphrase
-  if (env.STELLAR_NETWORK_PASSPHRASE) {
-    lines.push(`NETWORK_PASSPHRASE="${escapeTomlString(env.STELLAR_NETWORK_PASSPHRASE)}"`);
-  }
+  lines.push(`NETWORK_PASSPHRASE="${escapeTomlString(options.networkPassphrase)}"`);
 
   lines.push('');
   return lines.join('\n');
@@ -49,12 +53,17 @@ function escapeTomlString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
 }
 
-router.get('/.well-known/stellar.toml', (_req: Request, res: Response) => {
-  // SEP-1 requires permissive CORS so browser-based wallets can fetch the toml.
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-  res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.status(200).send(buildStellarToml());
-});
+export function createStellarTomlRoutes(options: StellarTomlOptions): Router {
+  const router = Router();
+  const body = buildStellarToml(options);
 
-export default router;
+  router.get('/.well-known/stellar.toml', (_req, res) => {
+    // SEP-1 requires permissive CORS so browser-based wallets can fetch the toml.
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.status(200).send(body);
+  });
+
+  return router;
+}

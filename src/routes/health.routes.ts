@@ -1,13 +1,21 @@
 import { Router } from 'express';
-import pool from '../db/client';
-import { getEnv } from '../config/env';
+import type { Pool } from 'pg';
+import type { AppEnv } from '../config/env';
 import { readState, STATE } from '../indexer/stellar';
-import { getCacheStats } from '../cache';
+import type { IpfsService } from '../services/ipfs';
+import type { Lifecycle } from '../shutdown';
 
 export interface HealthRoutesDeps {
-  db: Pool;
-  env: Pick<Env, 'HEALTHCHECK_DATABASE_TIMEOUT_MS' | 'INDEXER_STALE_AFTER_MS'>;
-  readState: (db: Pool) => Promise<Partial<Record<string, string>>>;
+  db: Pick<Pool, 'query'>;
+  ipfs: Pick<IpfsService, 'checkReachable'>;
+  lifecycle: Pick<Lifecycle, 'isShuttingDown'>;
+  env: Pick<
+    AppEnv,
+    | 'HEALTHCHECK_DATABASE_TIMEOUT_MS'
+    | 'HEALTHCHECK_IPFS_TIMEOUT_MS'
+    | 'HEALTHCHECK_CACHE_MS'
+    | 'INDEXER_STALE_AFTER_MS'
+  >;
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
@@ -25,23 +33,6 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
   }
 }
 
-function safeJson(value: string): unknown {
-  try {
-    return JSON.parse(value);
-  } catch {
-    return value;
-  }
-}
-
-function parseJson(value: string | undefined): unknown {
-  if (!value) return null;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return null;
-  }
-}
-
 type DependencyStatus = 'ok' | 'unreachable' | 'skipped';
 
 interface DependencyCheck {
@@ -54,8 +45,6 @@ interface ReadinessChecks {
   ipfs: DependencyCheck;
 }
 
-let cachedChecks: { at: number; checks: ReadinessChecks } | null = null;
-
 async function timed(check: () => Promise<unknown>): Promise<DependencyCheck> {
   const startedAt = performance.now();
   try {
@@ -66,43 +55,45 @@ async function timed(check: () => Promise<unknown>): Promise<DependencyCheck> {
   }
 }
 
-/**
- * Run the readiness dependency checks, reusing a result for
- * HEALTHCHECK_CACHE_MS so frequent probes cannot storm the dependencies.
- */
-async function runReadinessChecks(): Promise<ReadinessChecks> {
-  const now = Date.now();
-  if (cachedChecks && now - cachedChecks.at < env.HEALTHCHECK_CACHE_MS) {
-    return cachedChecks.checks;
+export function createHealthRoutes({ db, ipfs, lifecycle, env }: HealthRoutesDeps): Router {
+  const router = Router();
+  let cachedChecks: { at: number; checks: ReadinessChecks } | null = null;
+
+  /**
+   * Run the readiness dependency checks, reusing a result for
+   * HEALTHCHECK_CACHE_MS so frequent probes cannot storm the dependencies.
+   */
+  async function runReadinessChecks(): Promise<ReadinessChecks> {
+    const now = Date.now();
+    if (cachedChecks && now - cachedChecks.at < env.HEALTHCHECK_CACHE_MS) {
+      return cachedChecks.checks;
+    }
+
+    const [dbCheck, ipfsCheck] = await Promise.all([
+      timed(() => withTimeout(readState(db), env.HEALTHCHECK_DATABASE_TIMEOUT_MS)),
+      timed(() => ipfs.checkReachable(env.HEALTHCHECK_IPFS_TIMEOUT_MS)),
+    ]);
+
+    const checks: ReadinessChecks = { db: dbCheck, ipfs: ipfsCheck };
+    cachedChecks = { at: Date.now(), checks };
+    return checks;
   }
 
-  const [db, ipfs] = await Promise.all([
-    timed(() => withTimeout(readState(pool), env.HEALTHCHECK_DATABASE_TIMEOUT_MS)),
-    timed(() => checkKuboReachable(env.HEALTHCHECK_IPFS_TIMEOUT_MS)),
-  ]);
+  /**
+   * Liveness: the process is up and the event loop answers. No I/O, so a
+   * database or Kubo blip never makes an orchestrator restart a healthy pod.
+   */
+  router.get('/live', (req, res) => {
+    res.status(200).json({ status: 'ok', requestId: req.id });
+  });
 
-  const checks: ReadinessChecks = { db, ipfs };
-  cachedChecks = { at: Date.now(), checks };
-  return checks;
-}
-
-/**
- * Liveness: the process is up and the event loop answers. No I/O, so a
- * database or Kubo blip never makes an orchestrator restart a healthy pod.
- */
-router.get('/live', (req, res) => {
-  res.status(200).json({ status: 'ok', requestId: req.id });
-});
-
-/**
- * Readiness: 200 only when the API can serve traffic — not shutting down, the
- * database answers within HEALTHCHECK_DATABASE_TIMEOUT_MS and the Kubo node
- * answers `/api/v0/version` within HEALTHCHECK_IPFS_TIMEOUT_MS.
- */
-router.get(
-  '/ready',
-  asyncHandler(async (req, res) => {
-    if (isShuttingDown()) {
+  /**
+   * Readiness: 200 only when the API can serve traffic — not shutting down, the
+   * database answers within HEALTHCHECK_DATABASE_TIMEOUT_MS and the Kubo node
+   * answers `/api/v0/version` within HEALTHCHECK_IPFS_TIMEOUT_MS.
+   */
+  router.get('/ready', async (req, res) => {
+    if (lifecycle.isShuttingDown()) {
       res.setHeader('Connection', 'close');
       res.status(503).json({
         status: 'shutting_down',
@@ -123,42 +114,47 @@ router.get(
       dependencies,
       requestId: req.id,
     });
-  })
-);
-
-/**
- * API health: 200 when the database answers. Indexer state is reported for
- * visibility but doesn't affect the status code; the indexer process has its
- * own healthcheck (`npm run indexer -- healthcheck`).
- */
-router.get('/', async (req, res) => {
-  let dbOk = false;
-  let state: Partial<Record<string, string>> = {};
-  try {
-    state = await withTimeout(readState(pool), env.HEALTHCHECK_DATABASE_TIMEOUT_MS);
-    dbOk = true;
-  } catch {
-    dbOk = false;
-  }
-
-  const lastSuccessAt = state[STATE.lastSuccessAt] ?? null;
-  const lastSuccessMs = lastSuccessAt ? Date.parse(lastSuccessAt) : NaN;
-  const stale = !Number.isFinite(lastSuccessMs) || Date.now() - lastSuccessMs > env.INDEXER_STALE_AFTER_MS;
-
-  const lastLedger = state[STATE.lastLedger];
-
-  res.status(dbOk ? 200 : 503).json({
-    status: dbOk ? 'ok' : 'degraded',
-    db: dbOk ? 'ok' : 'unreachable',
-    indexer: {
-      status: state[STATE.status] ?? 'not_started',
-      stale,
-      lastLedger: lastLedger !== undefined ? Number(lastLedger) : null,
-      lastSuccessAt,
-      lastError: state[STATE.lastError] ?? null,
-    },
-    requestId: req.id,
   });
-});
 
-export default router;
+  /**
+   * API health: 200 when the database answers. Indexer state is reported for
+   * visibility but doesn't affect the status code; the indexer process has its
+   * own healthcheck (`npm run indexer -- healthcheck`).
+   */
+  router.get('/', async (req, res) => {
+    if (lifecycle.isShuttingDown()) {
+      res.status(503).json({ status: 'shutting_down', requestId: req.id });
+      return;
+    }
+
+    let dbOk = false;
+    let state: Partial<Record<string, string>> = {};
+    try {
+      state = await withTimeout(readState(db), env.HEALTHCHECK_DATABASE_TIMEOUT_MS);
+      dbOk = true;
+    } catch {
+      dbOk = false;
+    }
+
+    const lastSuccessAt = state[STATE.lastSuccessAt] ?? null;
+    const lastSuccessMs = lastSuccessAt ? Date.parse(lastSuccessAt) : NaN;
+    const stale = !Number.isFinite(lastSuccessMs) || Date.now() - lastSuccessMs > env.INDEXER_STALE_AFTER_MS;
+
+    const lastLedger = state[STATE.lastLedger];
+
+    res.status(dbOk ? 200 : 503).json({
+      status: dbOk ? 'ok' : 'degraded',
+      db: dbOk ? 'ok' : 'unreachable',
+      indexer: {
+        status: state[STATE.status] ?? 'not_started',
+        stale,
+        lastLedger: lastLedger !== undefined ? Number(lastLedger) : null,
+        lastSuccessAt,
+        lastError: state[STATE.lastError] ?? null,
+      },
+      requestId: req.id,
+    });
+  });
+
+  return router;
+}

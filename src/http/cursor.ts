@@ -42,10 +42,11 @@ export function decodeCursor(raw: string, order: CursorOrder): ListCursor {
     throw invalid();
   }
 
-  const parts = decoded.split(':');
-  if (parts.length !== 4) throw invalid();
+  // The timestamp itself contains colons.
+  const match = /^([^:]+):([^:]+):(.+):([^:]+)$/.exec(decoded);
+  if (!match) throw invalid();
 
-  const [version, cursorOrder, at, owner] = parts;
+  const [, version, cursorOrder, at = '', owner = ''] = match;
   if (version !== CURSOR_VERSION) throw invalid();
   if (cursorOrder !== order) throw invalid();
   if (!OWNER_PATTERN.test(owner)) throw invalid();

@@ -1,12 +1,19 @@
-import { rpcHeaders } from '../config/env';
 import { errorHandler } from '../middleware/errorHandler';
 import { notFoundHandler } from '../middleware/notFound';
 import { requestId } from '../middleware/requestId';
 import { securityHeaders } from '../middleware/securityHeaders';
 import { serverTiming } from '../middleware/serverTiming';
+import {
+  createUploadQuotaMiddleware,
+  hashClientIp,
+  hashContent,
+  UploadQuotaStore,
+} from '../middleware/uploadQuota';
 import { HttpError } from '../http/errors';
 import { mockResponse } from './testUtils';
-import { getContext, runWithContext } from '../utils/context';
+import express from 'express';
+import request from 'supertest';
+import { getContext, runWithContext, type RequestContext } from '../utils/context';
 
 describe('middleware', () => {
   it('propagates incoming request ids', () => {
@@ -68,10 +75,7 @@ describe('middleware', () => {
         return seen;
       });
 
-    const [first, second] = await Promise.all([
-      runRequest('req-a', 15),
-      runRequest('req-b', 5),
-    ]);
+    const [first, second] = await Promise.all([runRequest('req-a', 15), runRequest('req-b', 5)]);
 
     expect(first).toEqual(['req-a', 'req-a', 'req-a']);
     expect(second).toEqual(['req-b', 'req-b', 'req-b']);
@@ -97,6 +101,20 @@ describe('middleware', () => {
       'Server-Timing',
       'db;dur=12.3;desc="3 queries", ipfs;dur=850;desc="1 call", app;dur=4'
     );
+  });
+
+  it('sends Server-Timing with a real response', async () => {
+    const app = express();
+    app.use(requestId, serverTiming({ enabled: true, slowThresholdMs: 10_000 }));
+    app.get('/', (_req, res) => {
+      const { timings } = getContext() as RequestContext;
+      timings['db'] = { count: 1, durationMs: 0 };
+      res.json({});
+    });
+
+    const res = await request(app).get('/');
+
+    expect(res.headers['server-timing']).toMatch(/^db;dur=0;desc="1 query", app;dur=[\d.]+$/);
   });
 
   it('omits Server-Timing when disabled', () => {
@@ -128,7 +146,7 @@ describe('middleware', () => {
     });
 
     expect(warnSpy).toHaveBeenCalled();
-    const message = String(warnSpy.mock.calls[0][0]);
+    const message = String(warnSpy.mock.calls[0]?.[0]);
     expect(message).toContain('req-slow');
     expect(message).toContain('db');
     expect(message).toContain('ipfs');
@@ -155,7 +173,7 @@ describe('middleware', () => {
 describe('upload quota middleware', () => {
   const SALT = 'test-salt';
   const IP = '203.0.113.7';
-  const HASH = 'a'.repeat(64);
+  const fileOf = (size: number) => ({ buffer: Buffer.alloc(size, 1), size });
 
   function makeClock(start: Date) {
     let now = start.getTime();
@@ -195,15 +213,15 @@ describe('upload quota middleware', () => {
     });
     const next = jest.fn();
 
-    middleware(makeReq({ body: { size: 60 } }), mockResponse(), next);
+    middleware(makeReq({ file: fileOf(60) }), mockResponse(), next);
     expect(next).toHaveBeenCalledTimes(1);
 
     const res = mockResponse();
-    middleware(makeReq({ body: { size: 60 } }), res, next);
+    middleware(makeReq({ file: fileOf(60) }), res, next);
 
     expect(next).toHaveBeenCalledTimes(1);
     expect(res.status).toHaveBeenCalledWith(429);
-    const payload = (res.json as jest.Mock).mock.calls[0][0];
+    const payload = (res.json as jest.Mock).mock.calls[0]?.[0];
     expect(payload.error).toBeDefined();
     expect(payload.resetAt).toBe('2024-05-02T00:00:00.000Z');
     expect(res.setHeader).toHaveBeenCalledWith('retry-after', expect.any(String));
@@ -221,16 +239,16 @@ describe('upload quota middleware', () => {
     });
     const next = jest.fn();
 
-    middleware(makeReq({ body: { size: 1 } }), mockResponse(), next);
-    middleware(makeReq({ body: { size: 1 } }), mockResponse(), next);
+    middleware(makeReq({ file: fileOf(1) }), mockResponse(), next);
+    middleware(makeReq({ file: fileOf(1) }), mockResponse(), next);
     expect(next).toHaveBeenCalledTimes(2);
 
     const res = mockResponse();
-    middleware(makeReq({ body: { size: 1 } }), res, next);
+    middleware(makeReq({ file: fileOf(1) }), res, next);
 
     expect(next).toHaveBeenCalledTimes(2);
     expect(res.status).toHaveBeenCalledWith(429);
-    expect((res.json as jest.Mock).mock.calls[0][0].resetAt).toBe('2024-05-02T00:00:00.000Z');
+    expect((res.json as jest.Mock).mock.calls[0]?.[0].resetAt).toBe('2024-05-02T00:00:00.000Z');
   });
 
   it('rolls the quota window over at UTC midnight', () => {
@@ -245,17 +263,17 @@ describe('upload quota middleware', () => {
     });
     const next = jest.fn();
 
-    middleware(makeReq({ body: { size: 100 } }), mockResponse(), next);
+    middleware(makeReq({ file: fileOf(100) }), mockResponse(), next);
     expect(next).toHaveBeenCalledTimes(1);
 
     const blocked = mockResponse();
-    middleware(makeReq({ body: { size: 1 } }), blocked, next);
+    middleware(makeReq({ file: fileOf(1) }), blocked, next);
     expect(blocked.status).toHaveBeenCalledWith(429);
 
     clock.set(new Date('2024-05-02T00:00:00.000Z'));
 
     const res = mockResponse();
-    middleware(makeReq({ body: { size: 100 } }), res, next);
+    middleware(makeReq({ file: fileOf(100) }), res, next);
 
     expect(next).toHaveBeenCalledTimes(2);
     expect(res.status).not.toHaveBeenCalledWith(429);
@@ -264,7 +282,8 @@ describe('upload quota middleware', () => {
   it('rejects blocklisted content hashes before pinning', () => {
     const clock = makeClock(new Date('2024-05-01T10:00:00.000Z'));
     const store = makeStore(clock);
-    store.blockContentHash(HASH);
+    const file = fileOf(10);
+    store.blockContentHash(hashContent(file.buffer));
     const middleware = createUploadQuotaMiddleware({
       store,
       salt: SALT,
@@ -275,7 +294,7 @@ describe('upload quota middleware', () => {
     const next = jest.fn();
     const res = mockResponse();
 
-    middleware(makeReq({ body: { size: 10, sha256: HASH } }), res, next);
+    middleware(makeReq({ file }), res, next);
 
     expect(next).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(403);
@@ -293,7 +312,7 @@ describe('upload quota middleware', () => {
       now: clock.now,
     });
 
-    middleware(makeReq({ body: { size: 42 } }), mockResponse(), jest.fn());
+    middleware(makeReq({ file: fileOf(42) }), mockResponse(), jest.fn());
 
     const keys = store.listClientKeys();
     expect(keys).toHaveLength(1);
