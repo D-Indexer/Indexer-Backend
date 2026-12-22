@@ -23,17 +23,25 @@ function getRouteTemplate(req: Request): string | undefined {
 /** pg pool exhaustion surfaces as an Error with this message prefix. */
 const POOL_TIMEOUT_MSG = 'timeout exceeded when trying to connect';
 
+/** SQLSTATEs raised by statement_timeout (query_canceled) and lock_timeout (lock_not_available). */
+const QUERY_TIMEOUT_CODES = ['57014', '55P03'];
+
 export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
   // #187 – Map pg pool acquisition timeouts to 503 instead of 500.
   const isPoolTimeout = err instanceof Error && err.message.toLowerCase().includes(POOL_TIMEOUT_MSG);
 
-  const statusCode = isPoolTimeout ? 503 : err instanceof HttpError ? err.statusCode : 500;
+  const isQueryTimeout = QUERY_TIMEOUT_CODES.includes(String((err as { code?: unknown } | null)?.code));
+  if (isQueryTimeout) res.setHeader('Retry-After', '1');
+
+  const statusCode = isPoolTimeout || isQueryTimeout ? 503 : err instanceof HttpError ? err.statusCode : 500;
   const expose = isPoolTimeout ? true : err instanceof HttpError ? err.expose : false;
   const message = isPoolTimeout
     ? 'Service temporarily overloaded — database pool exhausted. Please retry shortly.'
-    : expose && err instanceof Error
-      ? err.message
-      : 'Internal server error';
+    : isQueryTimeout
+      ? 'Database query timed out. Please retry shortly.'
+      : expose && err instanceof Error
+        ? err.message
+        : 'Internal server error';
 
   logger.error('Request failed', {
     statusCode,

@@ -283,13 +283,26 @@ npm run indexer -- reset-cursor <ledger to resume from>
 docker compose exec indexer node dist/indexer/cli.js reset-cursor <ledger>
 ```
 
+### Cursor discontinuity
+
+Before storing a page, the indexer re-reads from the ledger of the last stored event and
+checks that the page does not skip anything (one extra `getEvents` call per non-empty page).
+A skipped event increments `cursorDiscontinuities` in `/health` and triggers a re-fetch, first
+from the same RPC, then from another `STELLAR_RPC_URLS` endpoint. If the gap persists, the
+cursor stays put, the status becomes `cursor_discontinuity` and the range is recorded with
+reason `discontinuity` (`npm run indexer -- gaps --open`).
+
+The indexer keeps retrying with backoff and resumes by itself once the RPC returns the missing
+events. If it doesn't, switch to another RPC; then run `npm run indexer -- fill-gap <id>`.
+Overlapping pages are only logged, because events are deduplicated by id.
+
 ### Re-index from a ledger
 
 `reset-cursor` is safe at any time because events are deduplicated by id. Rewinding
 re-reads events and skips the ones already stored. To rebuild the read model from scratch:
 
 ```sql
-TRUNCATE contract_events, folders, templates, portfolios, admins, admin_changes, indexer_state;
+TRUNCATE contract_events, folders, templates, portfolios, admins, admin_changes, indexer_state, ledger_digests;
 ```
 
 ```bash

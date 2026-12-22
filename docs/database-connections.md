@@ -75,6 +75,20 @@ around it by setting the schema as a role default
 which PgBouncer's server connections pick up at login. This is possible
 because `npm test` runs `--runInBand`, so there is only one worker.
 
+## Per-role runtime limits
+
+`database/roles.sql` sets these limits. Override one with the custom setting when applying it:
+`PGOPTIONS="-c app.api_statement_timeout=5s" psql "$DATABASE_URL" -f database/roles.sql`.
+
+| Role             | `statement_timeout`                   | `idle_in_transaction_session_timeout` | `lock_timeout`                   |
+| ---------------- | ------------------------------------- | ------------------------------------- | -------------------------------- |
+| `folder_api`     | 2s (`app.api_statement_timeout`)      | 5s (`app.api_idle_tx_timeout`)        | 1s (`app.api_lock_timeout`)      |
+| `folder_indexer` | 60s (`app.indexer_statement_timeout`) | 60s (`app.indexer_idle_tx_timeout`)   | 10s (`app.indexer_lock_timeout`) |
+| `folder_owner`   | unbounded                             | unbounded                             | unbounded                        |
+
+They apply to sessions that log in as the role itself, not to members of it. The API answers a
+timed-out query (SQLSTATE `57014`, `55P03`) with `503` and `Retry-After`; the indexer retries it.
+
 ## Rules for new code
 
 1. Default to the pooled `DATABASE_URL` (the container's pool).

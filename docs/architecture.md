@@ -187,6 +187,26 @@ Template ids are `BIGINT` because the contract uses `u32`. There are no foreign 
 `folders` and `portfolios`: an indexer that starts partway through history can see a mint
 whose claim is outside the window.
 
+### Read-model digest
+
+`ledger_digests` holds a rolling SHA-256 so two indexers can be compared without diffing
+tables. It is updated in the page transaction, once per applied event:
+
+`digest = hex(sha256(previous digest || encode({ id, ledger, topic, rows })))`
+
+`rows` holds the `folders`, `portfolios`, `templates` or `admins` rows the event touched, as
+the handler left them. The digest stored for a ledger is the one after its last event;
+chaining per event makes it independent of page boundaries. Ledgers without applied events
+have no row and keep the previous digest. History tables are not covered.
+
+Canonical encoding: JSON without whitespace; object keys sorted; `undefined` and the TTL
+columns (`live_until_ledger`, `ttl_checked_at`) omitted; timestamps as ISO 8601 UTC with
+milliseconds; `BIGINT` as strings; CIDv0 rewritten as CIDv1 base32.
+
+Digests are only comparable between indexers that started at the same ledger. Compare
+`indexer.digest` in `/health`, or run `npm run indexer -- digest --at-ledger N` on both sides
+and bisect on `N` to find the first ledger that differs.
+
 ### Version history and validity ranges
 
 `portfolios.ipfs_cid` and `templates.metadata_uri` are overwritten in place, so the previous

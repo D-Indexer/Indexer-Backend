@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import { getEnv } from '../config/env';
 import pool from '../db/client';
+import { readDigest } from './digest';
 import { listGaps, markGapFilled, readState, retryRejected, STATE, writeState } from './stellar';
 
 const USAGE = `Usage:
   npm run indexer -- status                 Print indexer state as JSON
   npm run indexer -- reset-cursor <ledger>  Re-index from <ledger> (already-stored events are skipped)
+  npm run indexer -- digest [--at-ledger N]  Print the read-model digest (latest, or as of ledger N)
   npm run indexer -- healthcheck            Exit 1 if the indexer has not succeeded recently
                                             (manual use only; containers probe the embedded
                                             /healthz and /readyz HTTP endpoints instead)`;
@@ -31,6 +33,7 @@ export async function run(args: string[]): Promise<number> {
       }
       await writeState(pool, {
         [STATE.cursor]: null,
+        [STATE.lastEventId]: null,
         [STATE.startLedger]: String(ledger),
         [STATE.status]: 'ok',
         [STATE.lastError]: null,
@@ -73,6 +76,17 @@ export async function run(args: string[]): Promise<number> {
         return 1;
       }
       console.log(`Gap ${id} marked filled.`);
+      return 0;
+    }
+    case 'digest': {
+      const atLedger = arg === undefined ? undefined : Number(args[2]);
+      const validLedger = atLedger === undefined || (Number.isInteger(atLedger) && atLedger > 0);
+      if ((arg !== undefined && arg !== '--at-ledger') || !validLedger || args.length > 3) {
+        console.error('digest: invalid arguments');
+        console.error(USAGE);
+        return 2;
+      }
+      console.log(JSON.stringify(await readDigest(pool, atLedger), null, 2));
       return 0;
     }
     case 'healthcheck': {

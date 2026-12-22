@@ -60,6 +60,34 @@ ALTER ROLE folder_api     NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLIC
 ALTER ROLE folder_owner NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION;
 
 -- ---------------------------------------------------------------------------
+-- Runtime limits
+-- ---------------------------------------------------------------------------
+--
+-- Override a default with a custom setting when applying this file, e.g.
+--   PGOPTIONS="-c app.api_statement_timeout=5s" psql ... -f database/roles.sql
+-- Role settings apply to sessions that log in as the role itself; they are not
+-- inherited through membership. folder_owner stays unbounded for migrations.
+DO $$
+DECLARE
+    r RECORD;
+BEGIN
+    FOR r IN
+        SELECT * FROM (VALUES
+            ('folder_api',     'statement_timeout',                   'app.api_statement_timeout',     '2s'),
+            ('folder_api',     'idle_in_transaction_session_timeout', 'app.api_idle_tx_timeout',       '5s'),
+            ('folder_api',     'lock_timeout',                        'app.api_lock_timeout',          '1s'),
+            ('folder_indexer', 'statement_timeout',                   'app.indexer_statement_timeout', '60s'),
+            ('folder_indexer', 'idle_in_transaction_session_timeout', 'app.indexer_idle_tx_timeout',   '60s'),
+            ('folder_indexer', 'lock_timeout',                        'app.indexer_lock_timeout',      '10s')
+        ) AS limits (role_name, setting, override, fallback)
+    LOOP
+        EXECUTE format('ALTER ROLE %I SET %I = %L', r.role_name, r.setting,
+                       COALESCE(NULLIF(current_setting(r.override, true), ''), r.fallback));
+    END LOOP;
+END
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Schema ownership and baseline privileges
 -- ---------------------------------------------------------------------------
 
@@ -112,6 +140,20 @@ BEGIN
         EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE indexer_cursor TO folder_indexer';
         EXECUTE 'GRANT SELECT ON TABLE indexer_cursor TO folder_api';
     END IF;
+END
+$$;
+
+-- Listing counters and read-model digests: written with the read model, read by the API.
+DO $$
+DECLARE
+    t TEXT;
+BEGIN
+    FOREACH t IN ARRAY ARRAY['read_model_counts', 'ledger_digests'] LOOP
+        IF to_regclass('public.' || t) IS NOT NULL THEN
+            EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE %I TO folder_indexer', t);
+            EXECUTE format('GRANT SELECT ON TABLE %I TO folder_api', t);
+        END IF;
+    END LOOP;
 END
 $$;
 
