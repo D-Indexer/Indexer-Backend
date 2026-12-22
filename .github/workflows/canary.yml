@@ -14,19 +14,19 @@ on:
     # Every 30 minutes by default. Adjust the cron expression to change the
     # cadence (e.g. "0 * * * *" for hourly). GitHub may delay scheduled runs
     # during periods of high load.
-    - cron: "*/30 * * * *"
+    - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       api_url:
-        description: "Target API base URL (overrides CANARY_API_URL)"
+        description: 'Target API base URL (overrides CANARY_API_URL)'
         required: false
-        default: ""
+        default: ''
       threshold_ms:
-        description: "Fail if total latency exceeds this many milliseconds"
+        description: 'Fail if total latency exceeds this many milliseconds'
         required: false
-        default: "120000"
+        default: '120000'
       dry_run:
-        description: "Dry run: skip on-chain submission and API polling"
+        description: 'Dry run: skip on-chain submission and API polling'
         required: false
         type: boolean
         default: false
@@ -65,8 +65,8 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
-          cache: "npm"
+          node-version: '20'
+          cache: 'npm'
 
       - name: Install dependencies
         run: npm ci

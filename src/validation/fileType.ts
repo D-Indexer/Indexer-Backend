@@ -79,6 +79,7 @@ function readJpegDimensions(buffer: Buffer): ImageDimensions | null {
       offset++;
       marker = buffer[offset + 1];
     }
+    if (marker === undefined) return null;
     offset += 2;
 
     // Standalone markers without a length field.
@@ -93,8 +94,7 @@ function readJpegDimensions(buffer: Buffer): ImageDimensions | null {
     if (segmentLength < 2) return null;
 
     // SOF0..SOF15 except DHT (0xC4), JPG (0xC8), DAC (0xCC).
-    const isSof =
-      marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
     if (isSof) {
       // Segment: length (2) + precision (1) + height (2) + width (2) ...
       if (offset + 7 > buffer.length) return null;
@@ -120,7 +120,11 @@ function readWebpDimensions(buffer: Buffer): ImageDimensions | null {
     const dataOffset = CHUNK_OFFSET + 8;
     if (buffer.length < dataOffset + 10) return null;
     // Start code must be 0x9D 0x01 0x2A.
-    if (buffer[dataOffset + 3] !== 0x9d || buffer[dataOffset + 4] !== 0x01 || buffer[dataOffset + 5] !== 0x2a) {
+    if (
+      buffer[dataOffset + 3] !== 0x9d ||
+      buffer[dataOffset + 4] !== 0x01 ||
+      buffer[dataOffset + 5] !== 0x2a
+    ) {
       return null;
     }
     const width = buffer.readUInt16LE(dataOffset + 6) & 0x3fff;
@@ -157,10 +161,7 @@ function readWebpDimensions(buffer: Buffer): ImageDimensions | null {
  * limits. Returns an error message when the limits are exceeded, or null when
  * the image is acceptable (or its dimensions cannot be determined).
  */
-export function validateImageDimensions(
-  buffer: Buffer,
-  limits: ImageDimensionLimits,
-): string | null {
+export function validateImageDimensions(buffer: Buffer, limits: ImageDimensionLimits): string | null {
   const dimensions = readImageDimensions(buffer);
   if (!dimensions) return null;
 
@@ -173,13 +174,3 @@ export function validateImageDimensions(
   }
   return null;
 }
-
-/**
- * Validate a PDF for active content. Delegates to the PDF validation module.
- * Returns an error message when the PDF is rejected, or null when acceptable.
- */
-export function validatePdf(buffer: Buffer): string | null {
-  return validatePdfContent(buffer);
-}
-
-import { validatePdfContent } from './pdf';

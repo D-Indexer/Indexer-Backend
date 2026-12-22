@@ -3,24 +3,24 @@
 Base URL locally: `http://localhost:3000`. All responses are JSON. Examples are real
 responses from the local stack indexing the testnet contract.
 
-| Method | Path                                             | Purpose                               |
-| ------ | ------------------------------------------------ | ------------------------------------- |
-| `GET`  | [`/`](#get-)                                     | Service banner                        |
-| `GET`  | [`/health`](#get-health)                         | API + database health, indexer status |
-| `GET`  | [`/folders`](#get-folders)                       | Folders ordered by claim time         |
-| `GET`  | [`/folders/:address`](#get-foldersaddress)       | Folder claimed by an address          |
-| `GET`  | [`/folders/name/:name`](#get-foldersnamename)    | Folder by name                        |
-| `POST` | [`/folders/lookup`](#post-folderslookup)         | Batch folder lookup by address        |
-| `GET`  | [`/portfolios`](#get-portfolios)                 | Portfolios ordered by mint/update time |
-| `GET`  | [`/portfolios/:address`](#get-portfoliosaddress) | Portfolio NFT minted by an address    |
-| `GET`  | [`/portfolios/:address/versions`](#get-portfoliosaddressversions) | Portfolio version history |
-| `GET`  | [`/portfolios/by-cid/:cid`](#get-portfoliosby-cidcid) | Portfolios referencing a CID      |
-| `GET`  | [`/templates`](#get-templates)                   | All registered templates              |
-| `GET`  | [`/templates/:id`](#get-templatesid)             | One template                          |
-| `GET`  | [`/templates/:id/versions`](#get-templatesidversions) | Template metadata history         |
-| `POST` | [`/upload`](#post-upload)                        | Add and pin a file on IPFS            |
-| `GET`  | [`/.well-known/stellar.toml`](#get-well-knownstellartoml) | SEP-1 stellar.toml          |
-| `GET`  | [`/federation`](#get-federation)                 | SEP-2 federation lookup               |
+| Method | Path                                                              | Purpose                                |
+| ------ | ----------------------------------------------------------------- | -------------------------------------- |
+| `GET`  | [`/`](#get-)                                                      | Service banner                         |
+| `GET`  | [`/health`](#get-health)                                          | API + database health, indexer status  |
+| `GET`  | [`/folders`](#get-folders)                                        | Folders ordered by claim time          |
+| `GET`  | [`/folders/:address`](#get-foldersaddress)                        | Folder claimed by an address           |
+| `GET`  | [`/folders/name/:name`](#get-foldersnamename)                     | Folder by name                         |
+| `POST` | [`/folders/lookup`](#post-folderslookup)                          | Batch folder lookup by address         |
+| `GET`  | [`/portfolios`](#get-portfolios)                                  | Portfolios ordered by mint/update time |
+| `GET`  | [`/portfolios/:address`](#get-portfoliosaddress)                  | Portfolio NFT minted by an address     |
+| `GET`  | [`/portfolios/:address/versions`](#get-portfoliosaddressversions) | Portfolio version history              |
+| `GET`  | [`/portfolios/by-cid/:cid`](#get-portfoliosby-cidcid)             | Portfolios referencing a CID           |
+| `GET`  | [`/templates`](#get-templates)                                    | All registered templates               |
+| `GET`  | [`/templates/:id`](#get-templatesid)                              | One template                           |
+| `GET`  | [`/templates/:id/versions`](#get-templatesidversions)             | Template metadata history              |
+| `POST` | [`/upload`](#post-upload)                                         | Add and pin a file on IPFS             |
+| `GET`  | [`/.well-known/stellar.toml`](#get-well-knownstellartoml)         | SEP-1 stellar.toml                     |
+| `GET`  | [`/federation`](#get-federation)                                  | SEP-2 federation lookup                |
 
 ## Moderation
 
@@ -88,16 +88,16 @@ Every error has the same shape:
 { "error": "Invalid Stellar address", "requestId": "0b6f4c2e-5d1a-4c55-9a43-3b2a9f0e8d11" }
 ```
 
-| Status | When                                                  | `error` examples                                                                                                                                                                                                                                                             |
-| ------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `400`  | Invalid path parameter, query parameter or upload     | `Invalid Stellar address`, `Template ID must be a number`, `Template ID must be at most 4294967295`, `Folder name contains unsupported characters`, `Invalid CID`, `atLedger must be a number`, `atLedger is before the earliest indexed ledger`, `atLedger is after the last indexed ledger`, `Invalid cursor`, `No file provided`, `Unsupported file type`, `File content does not match its declared type`, `File exceeds 10 MB limit` |
-| `404`  | Resource not indexed, or unknown route                | `Folder not found`, `Portfolio not found`, `Template not found`, `Route not found` (also includes `path`)                                                                                                                                                                    |
-| `410`  | `/changes` only: cursor expired or unknown            | `Cursor expired` (body includes `resync: true` and instructions)                                                                                                                                                                                                             |
-| `429`  | `/stream` only: too many concurrent connections       | `Too many stream connections`                                                                                                                                                                                                                                                |
-| `502`  | IPFS node unreachable or returned an error            | `IPFS node unreachable`, `IPFS add failed with status 500`                                                                                                                                                                                                                   |
-| `503`  | `/health` only: database unreachable; uploads: concurrency saturated | see below; uploads include a `Retry-After` header                                                                                                                                                                                                                            |
-| `504`  | IPFS node timed out (`IPFS_TIMEOUT_MS`)               | `IPFS node timed out`                                                                                                                                                                                                                                                        |
-| `500`  | Anything unexpected; details are logged, not returned | `Internal server error`                                                                                                                                                                                                                                                      |
+| Status | When                                                                 | `error` examples                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------ | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | Invalid path parameter, query parameter or upload                    | `Invalid Stellar address`, `Template ID must be a number`, `Template ID must be at most 4294967295`, `Folder name contains unsupported characters`, `Invalid CID`, `atLedger must be a number`, `atLedger is before the earliest indexed ledger`, `atLedger is after the last indexed ledger`, `Invalid cursor`, `No file provided`, `Unsupported file type`, `File content does not match its declared type`, `File exceeds 10 MB limit` |
+| `404`  | Resource not indexed, or unknown route                               | `Folder not found`, `Portfolio not found`, `Template not found`, `Route not found` (also includes `path`)                                                                                                                                                                                                                                                                                                                                 |
+| `410`  | `/changes` only: cursor expired or unknown                           | `Cursor expired` (body includes `resync: true` and instructions)                                                                                                                                                                                                                                                                                                                                                                          |
+| `429`  | `/stream` only: too many concurrent connections                      | `Too many stream connections`                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `502`  | IPFS node unreachable or returned an error                           | `IPFS node unreachable`, `IPFS add failed with status 500`                                                                                                                                                                                                                                                                                                                                                                                |
+| `503`  | `/health` only: database unreachable; uploads: concurrency saturated | see below; uploads include a `Retry-After` header                                                                                                                                                                                                                                                                                                                                                                                         |
+| `504`  | IPFS node timed out (`IPFS_TIMEOUT_MS`)                              | `IPFS node timed out`                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `500`  | Anything unexpected; details are logged, not returned                | `Internal server error`                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ### Request IDs
 
@@ -610,10 +610,10 @@ and archival is not announced by contract events, so the indexer periodically qu
 
 Every folder, portfolio and template response includes an `archival` object:
 
-| Field             | Meaning                                                                                                                       |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `liveUntilLedger` | The ledger at which the entity's storage entry expires, or `null` if it hasn't been checked yet.                              |
-| `archived`        | `true` when the entry is no longer live (its TTL has passed or the key is missing on-chain).                                  |
+| Field             | Meaning                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------ |
+| `liveUntilLedger` | The ledger at which the entity's storage entry expires, or `null` if it hasn't been checked yet. |
+| `archived`        | `true` when the entry is no longer live (its TTL has passed or the key is missing on-chain).     |
 
 An archived entry must be restored (via `RestoreFootprint`) before the contract can read
 or write it, so treat `archived: true` as "not currently usable on-chain" even though the

@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import type { QueryResultRow } from 'pg';
 
 /**
  * Feature flag service for runtime incident response.
@@ -9,7 +10,7 @@ import type { Request, Response, NextFunction } from 'express';
  * immediately across replicas.
  */
 
-export interface FeatureFlagRow {
+export interface FeatureFlagRow extends QueryResultRow {
   key: string;
   enabled: boolean;
   updated_by: string | null;
@@ -35,14 +36,14 @@ export interface SetFlagOptions {
  * unit-testable without a real Postgres connection.
  */
 export interface FeatureFlagDb {
-  query<T = any>(sql: string, params?: any[]): Promise<{ rows: T[] }>;
+  query<T extends QueryResultRow>(sql: string, params?: unknown[]): Promise<{ rows: T[] }>;
 }
 
 /**
  * Minimal LISTEN/NOTIFY capable client interface. A `pg` client satisfies this.
  */
 export interface FeatureFlagListener {
-  query(sql: string, params?: any[]): Promise<unknown>;
+  query(sql: string, params?: unknown[]): Promise<unknown>;
   on(event: 'notification', listener: (msg: { channel: string; payload?: string }) => void): unknown;
   on(event: 'error', listener: (err: Error) => void): unknown;
 }
@@ -147,7 +148,7 @@ export function createFeatureFlagService(options: FeatureFlagServiceOptions): Fe
       return cached;
     }
     const result = await db.query<FeatureFlagRow>(
-      'SELECT key, enabled, updated_by, updated_at, note FROM feature_flags',
+      'SELECT key, enabled, updated_by, updated_at, note FROM feature_flags'
     );
     const flags = new Map<string, FeatureFlag>();
     for (const row of result.rows) {
@@ -198,16 +199,18 @@ export function createFeatureFlagService(options: FeatureFlagServiceOptions): Fe
                updated_at = NOW(),
                note = EXCLUDED.note
          RETURNING key, enabled, updated_by, updated_at, note`,
-        [key, enabled, updatedBy, note],
+        [key, enabled, updatedBy, note]
       );
-      const flag = normalizeFlagRow(result.rows[0]);
+      const row = result.rows[0];
+      if (!row) throw new Error(`Feature flag '${key}' was not saved`);
+      const flag = normalizeFlagRow(row);
       cache.invalidate();
       if (listener) {
-        void Promise.resolve(
-          listener.query('SELECT pg_notify($1, $2)', [FEATURE_FLAGS_CHANNEL, key]),
-        ).catch(() => {
-          /* ignore */
-        });
+        void Promise.resolve(listener.query('SELECT pg_notify($1, $2)', [FEATURE_FLAGS_CHANNEL, key])).catch(
+          () => {
+            /* ignore */
+          }
+        );
       }
       return flag;
     },
@@ -231,7 +234,7 @@ export function createFeatureFlagService(options: FeatureFlagServiceOptions): Fe
 export function requireFeatureFlag(
   service: Pick<FeatureFlagService, 'isEnabled'>,
   key: string,
-  message?: string,
+  message?: string
 ) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
