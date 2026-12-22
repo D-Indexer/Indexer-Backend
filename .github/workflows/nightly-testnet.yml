@@ -8,6 +8,12 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      force_failure:
+        description: 'Force a job failure to verify the issue notification path'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +47,10 @@ jobs:
     steps:
       - name: Checkout backend
         uses: actions/checkout@v4
+
+      - name: Force a failure for notification testing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure }}
+        run: exit 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4

@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      force_failure:
+        description: "Force a job failure to verify the issue notification path"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   # Never run two canaries at once; a stuck run should not pile up.
@@ -62,6 +67,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Force a failure for notification testing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure }}
+        run: exit 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
