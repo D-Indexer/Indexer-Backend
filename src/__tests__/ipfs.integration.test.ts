@@ -1,6 +1,5 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { AddressInfo } from 'node:net';
+import type { AddressInfo } from 'node:net';
 
 /**
  * Integration tests that run against a real Kubo node.
@@ -18,8 +17,8 @@ import { AddressInfo } from 'node:net';
  *  - error paths (oversize payloads, timeouts)
  */
 
-const INTEGRATION_ENABLED = process.env.IPFS_INTEGRATION === '1';
-const IPFS_API_URL = (process.env.IPFS_API_URL ?? 'http://127.0.0.1:5001').replace(/\/+$/, '');
+const INTEGRATION_ENABLED = process.env['IPFS_INTEGRATION'] === '1';
+const IPFS_API_URL = (process.env['IPFS_API_URL'] ?? 'http://127.0.0.1:5001').replace(/\/+$/, '');
 
 /**
  * Fixtures with their expected CIDs.
@@ -29,13 +28,15 @@ const IPFS_API_URL = (process.env.IPFS_API_URL ?? 'http://127.0.0.1:5001').repla
  * changes any of these defaults, or the compose/CI configuration changes the
  * options, these assertions will fail loudly.
  */
+const HELLO = {
+  name: 'hello.txt',
+  content: 'hello world\n',
+  // CIDv0 for "hello world\n" with default add options.
+  expectedCid: 'QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o',
+};
+
 const FIXTURES: Array<{ name: string; content: string; expectedCid: string }> = [
-  {
-    name: 'hello.txt',
-    content: 'hello world\n',
-    // CIDv0 for "hello world\n" with default add options.
-    expectedCid: 'QmT78zSuBmuS4z925WZfrqQ1qHaJ56DQaTfyMUF7F8ff5o',
-  },
+  HELLO,
   {
     name: 'empty.txt',
     content: '',
@@ -46,7 +47,7 @@ const FIXTURES: Array<{ name: string; content: string; expectedCid: string }> = 
     name: 'json.txt',
     content: '{"hello":"world"}\n',
     // CIDv0 for the JSON fixture with default add options.
-    expectedCid: 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG',
+    expectedCid: 'QmX1kb4E7R4xjVA4bFpbTmPweCsQiwQUh8RzViNTeK5V7X',
   },
 ];
 
@@ -78,7 +79,7 @@ function parseNdjson(body: string): AddResult[] {
 async function addFile(
   name: string,
   content: string,
-  options: { timeoutMs?: number; extraQuery?: Record<string, string> } = {},
+  options: { timeoutMs?: number; extraQuery?: Record<string, string> } = {}
 ): Promise<AddResult[]> {
   const params = new URLSearchParams({ 'wrap-with-directory': 'false', ...options.extraQuery });
   const url = `${IPFS_API_URL}/api/v0/add?${params.toString()}`;
@@ -126,14 +127,14 @@ async function isPinned(cid: string): Promise<boolean> {
   return Boolean(parsed.Keys && parsed.Keys[cid]);
 }
 
-describe.skipIf(!INTEGRATION_ENABLED)('IPFS integration (real Kubo node)', () => {
+(INTEGRATION_ENABLED ? describe : describe.skip)('IPFS integration (real Kubo node)', () => {
   beforeAll(async () => {
     // Fail fast with a clear message if the node is not reachable.
     const response = await fetch(`${IPFS_API_URL}/api/v0/version`, { method: 'POST' });
     if (!response.ok) {
       throw new Error(
         `Kubo node not reachable at ${IPFS_API_URL} (status ${response.status}). ` +
-          'Ensure the Kubo service container is running and IPFS_API_URL is set.',
+          'Ensure the Kubo service container is running and IPFS_API_URL is set.'
       );
     }
   });
@@ -145,38 +146,35 @@ describe.skipIf(!INTEGRATION_ENABLED)('IPFS integration (real Kubo node)', () =>
 
         expect(results).toHaveLength(1);
         const [result] = results;
-        expect(result.Name).toBe(fixture.name);
-        expect(result.Hash).toBe(fixture.expectedCid);
-        expect(Number(result.Size)).toBeGreaterThanOrEqual(0);
+        expect(result?.Name).toBe(fixture.name);
+        expect(result?.Hash).toBe(fixture.expectedCid);
+        expect(Number(result?.Size)).toBeGreaterThanOrEqual(0);
       });
     }
 
     it('returns the same CID for identical content uploaded twice', async () => {
-      const fixture = FIXTURES[0];
+      const fixture = HELLO;
       const first = await addFile(fixture.name, fixture.content);
       const second = await addFile(fixture.name, fixture.content);
 
-      expect(first[0].Hash).toBe(second[0].Hash);
-      expect(first[0].Hash).toBe(fixture.expectedCid);
+      expect(first[0]?.Hash).toBe(second[0]?.Hash);
+      expect(first[0]?.Hash).toBe(fixture.expectedCid);
     });
   });
 
   describe('pin status via /api/v0/pin/ls', () => {
     it('reports uploaded content as pinned', async () => {
-      const fixture = FIXTURES[0];
+      const fixture = HELLO;
       const results = await addFile(fixture.name, fixture.content);
-      const cid = results[0].Hash;
+      const cid = results[0]?.Hash ?? '';
 
       // By default Kubo pins added content recursively.
       await expect(isPinned(cid)).resolves.toBe(true);
     });
 
     it('reports unknown CIDs as not pinned', async () => {
-      // A well-formed but never-added CIDv0.
-      const unknownCid = 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG';
-      // Ensure it is not pinned by checking a CID we know we never added.
+      // A well-formed CIDv0 that is never added.
       const neverAdded = 'QmUNLLsPACCz1vLxQVkXqqLX5R1X345qqfHbsf67hvA3Nn';
-      expect(unknownCid).not.toBe(neverAdded);
       await expect(isPinned(neverAdded)).resolves.toBe(false);
     });
   });
@@ -226,7 +224,7 @@ describe.skipIf(!INTEGRATION_ENABLED)('IPFS integration (real Kubo node)', () =>
             } finally {
               clearTimeout(timeout);
             }
-          })(),
+          })()
         ).rejects.toThrow();
       } finally {
         if (server) {

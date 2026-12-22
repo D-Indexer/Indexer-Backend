@@ -23,6 +23,24 @@ export default tseslint.config(
     },
   },
   {
+    // Test frameworks are devDependencies: a runtime import crashes the production image (#312).
+    files: ['src/**/*.ts'],
+    ignores: ['src/__tests__/**'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['vitest', 'vitest/*', '@vitest/*', 'jest', 'jest/*', '@jest/*'],
+              message: 'Test frameworks may only be imported under src/__tests__/.',
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     // Tests build loose fakes; the logger and CLI write to the console by design.
     files: ['src/__tests__/**/*.ts'],
     rules: {
@@ -32,7 +50,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/utils/logger.ts', 'src/indexer/cli.ts'],
+    files: ['src/utils/logger.ts', 'src/indexer/cli.ts', 'src/ipfs/cli.ts', 'src/cli/**/*.ts'],
     rules: { 'no-console': 'off' },
   },
   prettier

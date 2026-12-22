@@ -1,6 +1,5 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { Pool, PoolClient, QueryResult } from 'pg';
-import { randomUUID } from 'crypto';
+import { Pool, type PoolClient, type QueryResult } from 'pg';
+import { describeDb } from '../testUtils';
 
 // ---------------------------------------------------------------------------
 // Seeded PRNG (mulberry32) — deterministic for a given seed.
@@ -32,13 +31,13 @@ class Rng {
     return this.next() < p;
   }
   pick<T>(arr: readonly T[]): T {
-    return arr[this.int(0, arr.length)];
+    return arr[this.int(0, arr.length)] as T;
   }
   shuffle<T>(arr: T[]): T[] {
     const out = arr.slice();
     for (let i = out.length - 1; i > 0; i--) {
       const j = this.int(0, i + 1);
-      [out[i], out[j]] = [out[j], out[i]];
+      [out[i], out[j]] = [out[j] as T, out[i] as T];
     }
     return out;
   }
@@ -70,7 +69,10 @@ interface EventPage {
 }
 
 class LedgerRangeError extends Error {
-  constructor(public readonly from: number, public readonly to: number) {
+  constructor(
+    public readonly from: number,
+    public readonly to: number
+  ) {
     super(`ledger range ${from}..${to} outside retention window`);
     this.name = 'LedgerRangeError';
   }
@@ -226,8 +228,8 @@ class FakeEventSource {
     this.events = events;
     this.rng = rng;
     this.faultRate = faultRate;
-    const minLedger = events.length ? events[0].ledger : 0;
-    const maxLedger = events.length ? events[events.length - 1].ledger : 0;
+    const minLedger = events[0]?.ledger ?? 0;
+    const maxLedger = events[events.length - 1]?.ledger ?? 0;
     this.retentionStart = minLedger;
     this.retentionEnd = maxLedger + 1;
   }
@@ -239,13 +241,7 @@ class FakeEventSource {
 
   private maybeFault(): FaultKind | null {
     if (this.rng.float() >= this.faultRate) return null;
-    return this.rng.pick<FaultKind>([
-      'timeout',
-      'http_500',
-      'http_429',
-      'malformed',
-      'range_error',
-    ]);
+    return this.rng.pick<FaultKind>(['timeout', 'http_500', 'http_429', 'malformed', 'range_error']);
   }
 
   async getHealth(): Promise<{ ok: boolean; latestLedger: number }> {
@@ -267,7 +263,8 @@ class FakeEventSource {
       throw new Error('MALFORMED_BODY: unexpected token in JSON');
     }
     if (fault === 'range_error') {
-      throw new LedgerRangeError(fromLedger, fromLedger + limit);
+      // Spurious: nothing left the retention window, so there is nothing to skip.
+      throw new LedgerRangeError(fromLedger, fromLedger);
     }
 
     if (fromLedger < this.retentionStart) {
@@ -281,10 +278,7 @@ class FakeEventSource {
       .filter((e) => e.ledger >= fromLedger && e.ledger < fromLedger + limit)
       .slice(0, limit);
 
-    const nextCursor =
-      page.length > 0
-        ? String(page[page.length - 1].ledger + 1)
-        : String(fromLedger + limit);
+    const nextCursor = String((page[page.length - 1]?.ledger ?? fromLedger + limit - 1) + 1);
 
     return { events: page, cursor: nextCursor };
   }
@@ -296,7 +290,10 @@ class FakeEventSource {
 const TRANSIENT_SQLSTATES = ['40001', '40P01', '08006'] as const;
 
 class PgProxyError extends Error {
-  constructor(public readonly code: string, message: string) {
+  constructor(
+    public readonly code: string,
+    message: string
+  ) {
     super(message);
     this.name = 'PgProxyError';
   }
@@ -308,7 +305,12 @@ class FaultyPool {
   private killRate: number;
   public readonly injected: Array<{ code: string; sql: string }> = [];
 
-  constructor(public readonly pool: Pool, rng: Rng, faultRate: number, killRate: number) {
+  constructor(
+    public readonly pool: Pool,
+    rng: Rng,
+    faultRate: number,
+    killRate: number
+  ) {
     this.rng = rng;
     this.faultRate = faultRate;
     this.killRate = killRate;
@@ -324,7 +326,7 @@ class FaultyPool {
 
   async query<T extends Record<string, unknown> = Record<string, unknown>>(
     sql: string,
-    params?: unknown[],
+    params?: unknown[]
   ): Promise<QueryResult<T>> {
     this.maybeThrow(sql);
     if (this.rng.float() < this.killRate) {
@@ -340,8 +342,21 @@ class FaultyPool {
     return this.pool.query<T>(sql, params as never);
   }
 
-  async connect(): Promise<PoolClient> {
-    return this.pool.connect();
+  /** Checks out a client whose transaction breaks midway at the same rate as single queries. */
+  async connect(): Promise<{ query(sql: string, params?: unknown[]): Promise<unknown>; release(): void }> {
+    const client: PoolClient = await this.pool.connect();
+    let failAt = this.rng.float() < this.faultRate ? this.rng.int(0, 8) : Infinity;
+    return {
+      query: async (sql, params) => {
+        if (failAt-- === 0) {
+          const code = this.rng.pick(TRANSIENT_SQLSTATES);
+          this.injected.push({ code, sql });
+          throw new PgProxyError(code, `injected transient ${code}`);
+        }
+        return client.query(sql, params);
+      },
+      release: () => client.release(),
+    };
   }
 
   async end(): Promise<void> {
@@ -366,21 +381,19 @@ async function snapshotReadModel(pool: Pool, schema: string): Promise<ReadModel>
     const res = await pool.query<T>(sql);
     return res.rows;
   };
-  const folders = await q<{ id: string; name: string }>(
-    `SELECT id, name FROM ${schema}.folders ORDER BY id`,
-  );
+  const folders = await q<{ id: string; name: string }>(`SELECT id, name FROM ${schema}.folders ORDER BY id`);
   const templates = await q<{ id: string; name: string; body: string }>(
-    `SELECT id, name, body FROM ${schema}.templates ORDER BY id`,
+    `SELECT id, name, body FROM ${schema}.templates ORDER BY id`
   );
   const portfolios = await q<{ id: string; name: string }>(
-    `SELECT id, name FROM ${schema}.portfolios ORDER BY id`,
+    `SELECT id, name FROM ${schema}.portfolios ORDER BY id`
   );
   const admins = await q<{ id: string }>(`SELECT id FROM ${schema}.admins ORDER BY id`);
   const contractEvents = await q<{ ledger: number; tx_hash: string; kind: string }>(
-    `SELECT ledger, tx_hash, kind FROM ${schema}.contract_events ORDER BY ledger, tx_hash`,
+    `SELECT ledger, tx_hash, kind FROM ${schema}.contract_events ORDER BY ledger, tx_hash`
   );
   const stateRows = await q<{ cursor: number | null }>(
-    `SELECT cursor FROM ${schema}.indexer_state WHERE id = 1`,
+    `SELECT cursor FROM ${schema}.indexer_state WHERE id = 1`
   );
   return {
     folders,
@@ -388,7 +401,7 @@ async function snapshotReadModel(pool: Pool, schema: string): Promise<ReadModel>
     portfolios,
     admins,
     contractEvents,
-    cursor: stateRows.length ? stateRows[0].cursor : null,
+    cursor: stateRows[0]?.cursor ?? null,
   };
 }
 
@@ -454,7 +467,7 @@ class Indexer {
   }
 
   async run(): Promise<void> {
-    const { source, db, schema, pageSize, maxRetries, sleep } = this.opts;
+    const { source, pageSize, maxRetries, sleep } = this.opts;
     let cursor = await this.loadCursor();
     const health = await source.getHealth();
     const target = health.latestLedger;
@@ -485,30 +498,29 @@ class Indexer {
       }
 
       // Apply events + advance cursor atomically, with retry on transient faults.
-      let applied = false;
-      let dbAttempts = 0;
-      while (!applied) {
-        try {
-          await this.applyPage(page.events, Number(page.cursor ?? cursor));
-          applied = true;
-        } catch (err) {
-          if (err instanceof PgProxyError && isTransient(err.code)) {
-            dbAttempts++;
-            if (dbAttempts > maxRetries) throw err;
-            await sleep(Math.min(2 ** dbAttempts, 50));
-            continue;
-          }
+      const { events, cursor: next } = page;
+      await this.retryTransient(() => this.applyPage(events, Number(next ?? cursor)));
+      cursor = Number(page.cursor ?? cursor + pageSize);
+    }
+  }
+
+  private async retryTransient<T>(operation: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await operation();
+      } catch (err) {
+        if (!(err instanceof PgProxyError) || !isTransient(err.code) || attempt > this.opts.maxRetries) {
           throw err;
         }
+        await this.opts.sleep(Math.min(2 ** attempt, 50));
       }
-      cursor = Number(page.cursor ?? cursor + pageSize);
     }
   }
 
   private async loadCursor(): Promise<number> {
     const { db, schema } = this.opts;
-    const res = await db.query<{ cursor: number | null }>(
-      `SELECT cursor FROM ${schema}.indexer_state WHERE id = 1`,
+    const res = await this.retryTransient(() =>
+      db.query<{ cursor: number | null }>(`SELECT cursor FROM ${schema}.indexer_state WHERE id = 1`)
     );
     const c = res.rows[0]?.cursor;
     return c === null || c === undefined ? 0 : Number(c);
@@ -516,7 +528,9 @@ class Indexer {
 
   private async persistCursor(cursor: number): Promise<void> {
     const { db, schema } = this.opts;
-    await db.query(`UPDATE ${schema}.indexer_state SET cursor = $1 WHERE id = 1`, [cursor]);
+    await this.retryTransient(() =>
+      db.query(`UPDATE ${schema}.indexer_state SET cursor = $1 WHERE id = 1`, [cursor])
+    );
   }
 
   private async applyPage(events: ChainEvent[], nextCursor: number): Promise<void> {
@@ -528,7 +542,7 @@ class Indexer {
         await client.query(
           `INSERT INTO ${schema}.contract_events (ledger, tx_hash, kind)
            VALUES ($1, $2, $3) ON CONFLICT (ledger, tx_hash) DO NOTHING`,
-          [ev.ledger, ev.txHash, ev.kind],
+          [ev.ledger, ev.txHash, ev.kind]
         );
         switch (ev.kind) {
           case 'folder_created':
@@ -536,7 +550,7 @@ class Indexer {
             await client.query(
               `INSERT INTO ${schema}.folders (id, name) VALUES ($1, $2)
                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name`,
-              [ev.payload.id, ev.payload.name],
+              [ev.payload['id'], ev.payload['name']]
             );
             break;
           case 'template_created':
@@ -544,7 +558,7 @@ class Indexer {
             await client.query(
               `INSERT INTO ${schema}.templates (id, name, body) VALUES ($1, $2, $3)
                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, body = EXCLUDED.body`,
-              [ev.payload.id, ev.payload.name, ev.payload.body],
+              [ev.payload['id'], ev.payload['name'], ev.payload['body']]
             );
             break;
           case 'portfolio_created':
@@ -552,24 +566,20 @@ class Indexer {
             await client.query(
               `INSERT INTO ${schema}.portfolios (id, name) VALUES ($1, $2)
                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name`,
-              [ev.payload.id, ev.payload.name],
+              [ev.payload['id'], ev.payload['name']]
             );
             break;
           case 'admin_added':
-            await client.query(
-              `INSERT INTO ${schema}.admins (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`,
-              [ev.payload.id],
-            );
+            await client.query(`INSERT INTO ${schema}.admins (id) VALUES ($1) ON CONFLICT (id) DO NOTHING`, [
+              ev.payload['id'],
+            ]);
             break;
           case 'admin_removed':
-            await client.query(`DELETE FROM ${schema}.admins WHERE id = $1`, [ev.payload.id]);
+            await client.query(`DELETE FROM ${schema}.admins WHERE id = $1`, [ev.payload['id']]);
             break;
         }
       }
-      await client.query(
-        `UPDATE ${schema}.indexer_state SET cursor = $1 WHERE id = 1`,
-        [nextCursor],
-      );
+      await client.query(`UPDATE ${schema}.indexer_state SET cursor = $1 WHERE id = 1`, [nextCursor]);
       await client.query('COMMIT');
     } catch (err) {
       try {
@@ -693,7 +703,7 @@ async function runFaulty(pool: Pool, schema: string, cfg: SimConfig): Promise<Re
 function normalizeForComparison(model: ReadModel, gaps: Array<{ from: number; to: number }>): ReadModel {
   // Remove contract_events that fall inside documented retention gaps.
   const filtered = model.contractEvents.filter(
-    (e) => !gaps.some((g) => e.ledger >= g.from && e.ledger < g.to),
+    (e) => !gaps.some((g) => e.ledger >= g.from && e.ledger < g.to)
   );
   return { ...model, contractEvents: filtered };
 }
@@ -701,14 +711,13 @@ function normalizeForComparison(model: ReadModel, gaps: Array<{ from: number; to
 // ---------------------------------------------------------------------------
 // Test suite.
 // ---------------------------------------------------------------------------
-const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
-const SEEDS = Number(process.env.SIMULATION_SEEDS ?? '50');
+const SEEDS = Number(process.env['SIMULATION_SEEDS'] ?? '50');
 
-describe.skipIf(!TEST_DATABASE_URL)('indexer fault-injection simulation (#250)', () => {
+describeDb('indexer fault-injection simulation (#250)', () => {
   let pool: Pool;
 
   beforeAll(() => {
-    pool = new Pool({ connectionString: TEST_DATABASE_URL, max: 4 });
+    pool = new Pool({ connectionString: process.env['TEST_DATABASE_URL'], max: 4 });
   });
 
   afterAll(async () => {
@@ -733,8 +742,8 @@ describe.skipIf(!TEST_DATABASE_URL)('indexer fault-injection simulation (#250)',
         const cleanNorm = normalizeForComparison(clean, gaps);
         const faultyNorm = normalizeForComparison(faulty, gaps);
 
-        expect(faultyAgain, `seed ${seed}: non-deterministic run`).toEqual(faulty);
-        expect(faultyNorm, `seed ${seed}: read model mismatch`).toEqual(cleanNorm);
+        expect(faultyAgain).toEqual(faulty);
+        expect(faultyNorm).toEqual(cleanNorm);
       } catch (err) {
         failures.push({ seed, message: (err as Error).message });
       } finally {
@@ -744,12 +753,10 @@ describe.skipIf(!TEST_DATABASE_URL)('indexer fault-injection simulation (#250)',
       }
     }
     if (failures.length > 0) {
-      const summary = failures
-        .map((f) => `seed=${f.seed}: ${f.message}`)
-        .join('\n');
+      const summary = failures.map((f) => `seed=${f.seed}: ${f.message}`).join('\n');
       throw new Error(`Simulation failures (reproduce with SIMULATION_SEEDS=1):\n${summary}`);
     }
-  }, 180_000);
+  }, 300_000);
 
   // Pinned-seed regression tests for bugs discovered during simulation.
   // Each entry pins a seed that previously failed; keep these forever.

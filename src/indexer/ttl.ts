@@ -1,4 +1,4 @@
-import { Address, Keypair, StrKey, xdr } from '@stellar/stellar-sdk';
+import { Address, Keypair, StrKey, xdr } from '@stellar/stellar-base';
 
 /**
  * Contract storage TTL tracking.
@@ -85,9 +85,7 @@ export const DATA_KEY_VARIANTS = {
 } as const;
 
 /** A function that fetches ledger entries for the given base64 keys. */
-export type FetchLedgerEntries = (
-  keys: string[],
-) => Promise<Map<string, { liveUntilLedger: number | null }>>;
+export type FetchLedgerEntries = (keys: string[]) => Promise<Map<string, { liveUntilLedger: number | null }>>;
 
 /** Persistence callback invoked for each refreshed entity. */
 export type PersistTtl = (result: TtlResult) => Promise<void> | void;
@@ -103,11 +101,7 @@ export type PersistTtl = (result: TtlResult) => Promise<void> | void;
  * @param id Entity identifier.
  * @returns Base64-encoded `LedgerKey`.
  */
-export function buildLedgerKey(
-  contractId: string,
-  kind: EntityKind,
-  id: string,
-): string {
+export function buildLedgerKey(contractId: string, kind: EntityKind, id: string): string {
   if (!StrKey.isValidContract(contractId)) {
     throw new Error(`Invalid contract id: ${contractId}`);
   }
@@ -120,16 +114,12 @@ export function buildLedgerKey(
     throw new Error(`Unknown entity kind: ${kind as string}`);
   }
 
-  const dataKey = xdr.ScVal.scvVec([
-    xdr.ScVal.scvU32(variant),
-    xdr.ScVal.scvString(Buffer.from(id, 'utf8')),
-  ]);
+  const dataKey = xdr.ScVal.scvVec([xdr.ScVal.scvU32(variant), xdr.ScVal.scvString(Buffer.from(id, 'utf8'))]);
 
-  const contractData = new xdr.ContractDataEntry({
+  const contractData = new xdr.LedgerKeyContractData({
     contract: Address.fromString(contractId).toScAddress(),
     key: dataKey,
     durability: xdr.ContractDataDurability.persistent(),
-    val: xdr.ScVal.scvVoid(),
   });
 
   const ledgerKey = xdr.LedgerKey.contractData(contractData);
@@ -141,7 +131,7 @@ export function buildLedgerKey(
  */
 export function buildLedgerKeys(
   contractId: string,
-  entities: TrackedEntity[],
+  entities: TrackedEntity[]
 ): Array<{ entity: TrackedEntity; ledgerKey: string }> {
   return entities.map((entity) => ({
     entity,
@@ -191,10 +181,7 @@ export function chunk<T>(items: T[], batchSize: number): T[][] {
  * A missing entry (`liveUntilLedger === null`) is treated as archived because
  * the contract cannot use it.
  */
-export function computeArchivalStatus(
-  liveUntilLedger: number | null,
-  currentLedger: number,
-): ArchivalStatus {
+export function computeArchivalStatus(liveUntilLedger: number | null, currentLedger: number): ArchivalStatus {
   if (liveUntilLedger === null) {
     return { liveUntilLedger: null, archived: true };
   }
@@ -210,7 +197,7 @@ export function computeArchivalStatus(
 export function findExpiringEntries(
   results: TtlResult[],
   currentLedger: number,
-  window: number = DEFAULT_TTL_CONFIG.soonToExpireWindow,
+  window: number = DEFAULT_TTL_CONFIG.soonToExpireWindow
 ): ExpiringEntry[] {
   const expiring: ExpiringEntry[] = [];
   for (const result of results) {
@@ -269,9 +256,7 @@ export interface RefreshTtlSummary {
  * at most `config.batchSize`. At most `config.maxBatches` RPC calls are made per
  * run; remaining entities are skipped and reported in the summary.
  */
-export async function refreshTtls(
-  options: RefreshTtlOptions,
-): Promise<RefreshTtlSummary> {
+export async function refreshTtls(options: RefreshTtlOptions): Promise<RefreshTtlSummary> {
   const config: TtlConfig = { ...DEFAULT_TTL_CONFIG, ...options.config };
   const sleepFn = options.sleepFn ?? sleep;
 
@@ -292,7 +277,7 @@ export async function refreshTtls(
       await sleepFn(config.minDelayMs);
     }
 
-    const batch = batches[i];
+    const batch = batches[i] ?? [];
     const keyed = buildLedgerKeys(options.contractId, batch);
     const keys = keyed.map((k) => k.ledgerKey);
 
@@ -324,160 +309,9 @@ export async function refreshTtls(
  * Convenience helper: derive an archival status object suitable for API
  * responses from a stored `live_until_ledger`.
  */
-export function toArchivalStatus(
-  liveUntilLedger: number | null,
-  currentLedger: number,
-): ArchivalStatus {
+export function toArchivalStatus(liveUntilLedger: number | null, currentLedger: number): ArchivalStatus {
   return computeArchivalStatus(liveUntilLedger, currentLedger);
 }
 
 // Re-export for callers that need to validate contract ids.
 export { Keypair };
-```
-
-Unit tests (place in `src/indexer/ttl.test.ts`):
-
-```typescript
-import { describe, expect, it, vi } from 'vitest';
-import {
-  buildLedgerKey,
-  buildLedgerKeys,
-  chunk,
-  computeArchivalStatus,
-  findExpiringEntries,
-  prioritiseEntities,
-  refreshTtls,
-  DEFAULT_TTL_CONFIG,
-  type TrackedEntity,
-} from './ttl';
-
-const CONTRACT_ID = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
-
-describe('buildLedgerKey', () => {
-  it('produces a stable base64 ledger key for a folder', () => {
-    const key = buildLedgerKey(CONTRACT_ID, 'folder', 'folder-1');
-    expect(typeof key).toBe('string');
-    expect(key.length).toBeGreaterThan(0);
-    // Deterministic.
-    expect(buildLedgerKey(CONTRACT_ID, 'folder', 'folder-1')).toBe(key);
-  });
-
-  it('produces distinct keys per kind and id', () => {
-    const a = buildLedgerKey(CONTRACT_ID, 'folder', 'x');
-    const b = buildLedgerKey(CONTRACT_ID, 'template', 'x');
-    const c = buildLedgerKey(CONTRACT_ID, 'folder', 'y');
-    expect(new Set([a, b, c]).size).toBe(3);
-  });
-
-  it('rejects invalid contract ids and empty ids', () => {
-    expect(() => buildLedgerKey('not-a-contract', 'folder', 'x')).toThrow();
-    expect(() => buildLedgerKey(CONTRACT_ID, 'folder', '')).toThrow();
-  });
-});
-
-describe('buildLedgerKeys', () => {
-  it('preserves order', () => {
-    const entities: TrackedEntity[] = [
-      { kind: 'folder', id: 'a' },
-      { kind: 'portfolio', id: 'b' },
-    ];
-    const keyed = buildLedgerKeys(CONTRACT_ID, entities);
-    expect(keyed.map((k) => k.entity.id)).toEqual(['a', 'b']);
-  });
-});
-
-describe('chunk', () => {
-  it('splits into batches', () => {
-    expect(chunk([1, 2, 3, 4, 5], 2)).toEqual([[1, 2], [3, 4], [5]]);
-  });
-  it('rejects non-positive batch size', () => {
-    expect(() => chunk([1], 0)).toThrow();
-  });
-});
-
-describe('prioritiseEntities', () => {
-  it('orders by last active ledger descending', () => {
-    const sorted = prioritiseEntities([
-      { kind: 'portfolio', id: 'p', lastActiveLedger: 5 },
-      { kind: 'folder', id: 'f', lastActiveLedger: 10 },
-      { kind: 'template', id: 't', lastActiveLedger: 7 },
-    ]);
-    expect(sorted.map((e) => e.id)).toEqual(['f', 't', 'p']);
-  });
-});
-
-describe('computeArchivalStatus', () => {
-  it('marks archived when current >= liveUntil', () => {
-    expect(computeArchivalStatus(100, 100).archived).toBe(true);
-    expect(computeArchivalStatus(100, 101).archived).toBe(true);
-    expect(computeArchivalStatus(100, 99).archived).toBe(false);
-  });
-  it('treats missing entries as archived', () => {
-    expect(computeArchivalStatus(null, 1)).toEqual({
-      liveUntilLedger: null,
-      archived: true,
-    });
-  });
-});
-
-describe('findExpiringEntries', () => {
-  it('includes archived and soon-to-expire entries', () => {
-    const results = [
-      { kind: 'folder' as const, id: 'a', ledgerKey: 'k', liveUntilLedger: 105, archived: false },
-      { kind: 'folder' as const, id: 'b', ledgerKey: 'k', liveUntilLedger: 1000, archived: false },
-      { kind: 'folder' as const, id: 'c', ledgerKey: 'k', liveUntilLedger: 90, archived: true },
-    ];
-    const expiring = findExpiringEntries(results, 100, 10);
-    expect(expiring.map((e) => e.id)).toEqual(['c', 'a']);
-  });
-});
-
-describe('refreshTtls', () => {
-  it('respects batch size and max batches', async () => {
-    const entities: TrackedEntity[] = Array.from({ length: 5 }, (_, i) => ({
-      kind: 'folder',
-      id: `f${i}`,
-      lastActiveLedger: i,
-    }));
-    const fetchLedgerEntries = vi.fn(async (keys: string[]) => {
-      const map = new Map<string, { liveUntilLedger: number | null }>();
-      for (const k of keys) map.set(k, { liveUntilLedger: 200 });
-      return map;
-    });
-
-    const summary = await refreshTtls({
-      contractId: CONTRACT_ID,
-      entities,
-      currentLedger: 100,
-      fetchLedgerEntries,
-      config: { batchSize: 2, maxBatches: 2, minDelayMs: 0 },
-      sleepFn: async () => {},
-    });
-
-    expect(summary.batchesFetched).toBe(2);
-    expect(summary.results).toHaveLength(4);
-    expect(summary.skipped).toBe(1);
-    expect(fetchLedgerEntries).toHaveBeenCalledTimes(2);
-    expect(fetchLedgerEntries.mock.calls[0][0]).toHaveLength(2);
-  });
-
-  it('persists results and computes archival status', async () => {
-    const persist = vi.fn();
-    const fetchLedgerEntries = async (keys: string[]) => {
-      const map = new Map<string, { liveUntilLedger: number | null }>();
-      for (const k of keys) map.set(k, { liveUntilLedger: 50 });
-      return map;
-    };
-    const summary = await refreshTtls({
-      contractId: CONTRACT_ID,
-      entities: [{ kind: 'folder', id: 'f' }],
-      currentLedger: 100,
-      fetchLedgerEntries,
-      persist,
-      config: { ...DEFAULT_TTL_CONFIG, minDelayMs: 0 },
-      sleepFn: async () => {},
-    });
-    expect(summary.results[0].archived).toBe(true);
-    expect(persist).toHaveBeenCalledTimes(1);
-  });
-});

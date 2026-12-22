@@ -18,7 +18,7 @@ import { migrate } from '../db/migrate';
 import { createRpcClient } from '../indexer/rpc';
 import { pollOnce } from '../indexer/stellar';
 
-const enabled = process.env.TESTNET_INTEGRATION === '1' && !!process.env.TEST_DATABASE_URL;
+const enabled = process.env['TESTNET_INTEGRATION'] === '1' && !!process.env['TEST_DATABASE_URL'];
 const describeLive = enabled ? describe : describe.skip;
 
 /** From Indexer-Contract deployments/testnet.json and docs/EVENTS.md. */
@@ -33,8 +33,8 @@ const DEPLOYMENT = {
   },
 };
 
-const contractId = process.env.FOLDER_CONTRACT_ID || TESTNET_CONTRACT_ID;
-const rpcUrl = process.env.STELLAR_RPC_URL || TESTNET_RPC_URL;
+const contractId = process.env['FOLDER_CONTRACT_ID'] || TESTNET_CONTRACT_ID;
+const rpcUrl = process.env['STELLAR_RPC_URL'] || TESTNET_RPC_URL;
 
 describeLive('testnet integration', () => {
   jest.setTimeout(10 * 60 * 1000);
@@ -43,7 +43,7 @@ describeLive('testnet integration', () => {
   const rpc = createRpcClient({ url: rpcUrl, timeoutMs: 20000 });
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
+    pool = new Pool({ connectionString: process.env['TEST_DATABASE_URL'] ?? '' });
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
     await migrate(pool);
   });
@@ -54,13 +54,13 @@ describeLive('testnet integration', () => {
 
   it('indexes the smoke run into Postgres', async () => {
     const { oldestLedger, latestLedger } = await rpc.getHealth();
-    const fresh = process.env.SMOKE_OWNER && process.env.SMOKE_FOLDER;
+    const fresh = process.env['SMOKE_OWNER'] && process.env['SMOKE_FOLDER'];
     const expected = fresh
-      ? { owner: process.env.SMOKE_OWNER!, folder: process.env.SMOKE_FOLDER! }
+      ? { owner: process.env['SMOKE_OWNER']!, folder: process.env['SMOKE_FOLDER']! }
       : DEPLOYMENT.smoke;
 
     const requestedStart = fresh
-      ? Number(process.env.SMOKE_START_LEDGER) || oldestLedger
+      ? Number(process.env['SMOKE_START_LEDGER']) || oldestLedger
       : DEPLOYMENT.firstLedger;
     if (!fresh && requestedStart < oldestLedger) {
       throw new Error(
