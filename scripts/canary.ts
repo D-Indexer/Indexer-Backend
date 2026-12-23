@@ -44,6 +44,7 @@ import * as path from "path";
 
 interface CanaryConfig {
   dryRun: boolean;
+  forceFailure: boolean;
   apiUrl?: string;
   thresholdMs: number;
   pollIntervalMs: number;
@@ -70,7 +71,15 @@ function parseArgs(argv: string[]): CanaryConfig {
 
   const env = process.env;
 
-  const dryRun = hasFlag("--dry-run") || env.CANARY_DRY_RUN === "1";
+  // The workflow_dispatch boolean input arrives as the string "true"/"false",
+  // not "1"/"0" — matching only "1" silently ignored a dry-run request from
+  // the UI (it would always run the full on-chain path). Accept both forms.
+  const dryRun =
+    hasFlag("--dry-run") ||
+    env.CANARY_DRY_RUN === "1" ||
+    env.CANARY_DRY_RUN === "true";
+  const forceFailure =
+    env.CANARY_FORCE_FAILURE === "1" || env.CANARY_FORCE_FAILURE === "true";
 
   const apiUrl = getFlag("--api-url") ?? env.CANARY_API_URL;
   const thresholdMs = Number(
@@ -115,6 +124,7 @@ function parseArgs(argv: string[]): CanaryConfig {
 
   return {
     dryRun,
+    forceFailure,
     apiUrl,
     thresholdMs,
     pollIntervalMs,
@@ -427,6 +437,12 @@ async function runDryRun(cfg: CanaryConfig): Promise<CanaryResult> {
 // ---------------------------------------------------------------------------
 
 async function runCanary(cfg: CanaryConfig): Promise<CanaryResult> {
+  if (cfg.forceFailure) {
+    // Lets a maintainer dry-run the alert-on-failure job end-to-end via
+    // workflow_dispatch without waiting for a genuine regression (issue #326).
+    throw new Error("Forced failure requested via CANARY_FORCE_FAILURE");
+  }
+
   if (cfg.dryRun) {
     return runDryRun(cfg);
   }
@@ -559,13 +575,29 @@ async function pushMetrics(
 // Entry point
 // ---------------------------------------------------------------------------
 
+// Exit codes distinguish infrastructure flakiness (transient RPC/network
+// errors, safe to retry) from genuine assertion failures (a real regression,
+// retrying won't help). The nightly/canary workflows use this to retry only
+// the former. See issue #326.
+const EXIT_OK = 0;
+const EXIT_ASSERTION_FAILURE = 1;
+const EXIT_CONFIG_ERROR = 2;
+const EXIT_INFRA_FAILURE = 3;
+
+const INFRA_ERROR_PATTERN =
+  /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|fetch failed|network|socket hang up|HTTP 5\d\d/i;
+
+function isInfraFailure(message: string): boolean {
+  return INFRA_ERROR_PATTERN.test(message);
+}
+
 async function main(): Promise<void> {
   let cfg: CanaryConfig;
   try {
     cfg = parseArgs(process.argv);
   } catch (err) {
     console.error(`Configuration error: ${(err as Error).message}`);
-    process.exit(2);
+    process.exit(EXIT_CONFIG_ERROR);
   }
 
   let result: CanaryResult;
@@ -607,18 +639,23 @@ async function main(): Promise<void> {
   }
 
   if (!result.ok) {
-    if (result.error) console.error(`Canary error: ${result.error}`);
-    else console.error(`Canary exceeded threshold (${result.thresholdMs}ms)`);
-    process.exit(1);
+    if (result.error) {
+      console.error(`Canary error: ${result.error}`);
+      process.exit(isInfraFailure(result.error) ? EXIT_INFRA_FAILURE : EXIT_ASSERTION_FAILURE);
+    }
+    console.error(`Canary exceeded threshold (${result.thresholdMs}ms)`);
+    process.exit(EXIT_ASSERTION_FAILURE);
   }
 
   console.log("Canary passed.");
+  process.exit(EXIT_OK);
 }
 
 if (require.main === module) {
   main().catch((err) => {
     console.error(err);
-    process.exit(1);
+    const message = err instanceof Error ? err.message : String(err);
+    process.exit(isInfraFailure(message) ? EXIT_INFRA_FAILURE : EXIT_ASSERTION_FAILURE);
   });
 }
 

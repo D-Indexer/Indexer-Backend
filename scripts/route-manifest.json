@@ -1,0 +1,4 @@
+{
+  "comment": "Single source of truth for the API's mounted route prefixes, used by the boot-smoke CI job (issue #327) to assert every router can at least handle a request without throwing at startup. Keep in sync with src/app.ts.",
+  "routes": ["/folders", "/templates", "/portfolios", "/upload", "/health", "/health/live", "/health/ready"]
+}

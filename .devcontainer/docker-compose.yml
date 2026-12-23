@@ -2,10 +2,7 @@ version: "3.8"
 
 services:
   workspace:
-    build:
-      context: ..
-      dockerfile: .devcontainer/Dockerfile
-    image: stellar-dev-workspace:latest
+    image: mcr.microsoft.com/devcontainers/base:bookworm
     init: true
     command: sleep infinity
     volumes:

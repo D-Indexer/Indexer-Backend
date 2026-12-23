@@ -1,6 +1,14 @@
+import { readFileSync } from 'fs';
 import { StrKey } from '@stellar/stellar-base';
 import { z } from 'zod';
-import networksJson from './networks.json';
+import { logger } from '../utils/logger';
+import { REDACTED, isSecretField, resolveSecretFiles } from './secrets';
+import {
+  NetworkProfile,
+  STELLAR_NETWORKS,
+  StellarNetwork,
+  networkProfiles,
+} from './networkProfiles';
 
 const optionalPositiveInt = z
   .union([z.literal('').transform((): undefined => undefined), z.coerce.number().int().positive()])
@@ -8,6 +16,36 @@ const optionalPositiveInt = z
 
 export const LOG_LEVELS = ['debug', 'info', 'warn', 'error', 'silent'] as const;
 export type LogLevel = (typeof LOG_LEVELS)[number];
+
+/** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
+export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
+export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
+export const TESTNET_PASSPHRASE = networkProfiles.testnet.passphrase;
+
+/** Network used when STELLAR_NETWORK is not set outside production. */
+export const DEFAULT_STELLAR_NETWORK: StellarNetwork = 'testnet';
+
+export function getNetworkProfile(network: StellarNetwork): NetworkProfile {
+  return networkProfiles[network];
+}
+
+/** Returns the network whose profile owns the given passphrase, if any. */
+function networkForPassphrase(passphrase: string): StellarNetwork | undefined {
+  return STELLAR_NETWORKS.find((network) => networkProfiles[network].passphrase === passphrase);
+}
+
+/** Returns the network whose profile owns the given RPC URL, if any. */
+function networkForRpcUrl(rpcUrl: string): StellarNetwork | undefined {
+  const normalized = rpcUrl.replace(/\/+$/, '');
+  return STELLAR_NETWORKS.find(
+    (network) => networkProfiles[network].rpcUrl.replace(/\/+$/, '') === normalized
+  );
+}
+
+/** Returns the network whose profile owns the given contract id, if any. */
+function networkForContractId(contractId: string): StellarNetwork | undefined {
+  return STELLAR_NETWORKS.find((network) => networkProfiles[network].contractId === contractId);
+}
 
 /**
  * Documentation metadata for each environment variable.
@@ -29,7 +67,7 @@ export interface EnvVarMeta {
   required?: boolean;
 }
 
-export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
+export const envVarMeta: Record<string, EnvVarMeta> = {
   NODE_ENV: {
     description: 'Runtime environment. Controls production-only validation rules.',
     default: 'development',
@@ -158,37 +196,131 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
     default: 'info',
     example: 'info',
   },
+  STELLAR_NETWORK: {
+    description: 'Named network profile (testnet, mainnet, futurenet, local). Required in production.',
+    example: 'testnet',
+  },
+  STELLAR_RPC_URLS: {
+    description: 'Comma-separated list of Soroban RPC endpoints to try in order. Overrides STELLAR_RPC_URL.',
+    example: TESTNET_RPC_URL,
+  },
+  STELLAR_RPC_HEADERS: {
+    description: 'JSON object of extra headers sent with every Stellar RPC request (e.g. an API key).',
+    secret: true,
+    example: '{"Authorization":"Bearer ..."}',
+  },
+  STELLAR_RPC_HEADERS_FILE: {
+    description: 'Path to a file containing the STELLAR_RPC_HEADERS JSON (wins over STELLAR_RPC_HEADERS).',
+    example: '/run/secrets/rpc_headers',
+  },
+  API_DATABASE_URL: {
+    description: 'Database connection string for the API process. Falls back to DATABASE_URL.',
+    secret: true,
+    example: 'postgres://postgres:postgres@localhost:5432/folder',
+  },
+  INDEXER_DATABASE_URL: {
+    description: 'Database connection string for the indexer process. Falls back to DATABASE_URL.',
+    secret: true,
+    example: 'postgres://postgres:postgres@localhost:5432/folder',
+  },
+  API_NETWORK_DEFAULT: {
+    description: 'Default network passphrase advertised by the API when a request does not specify one.',
+    example: TESTNET_PASSPHRASE,
+  },
+  TRUST_PROXY: {
+    description:
+      "Express 'trust proxy' setting: a hop count, comma-separated trusted CIDRs, 'true' or 'false'. " +
+      'Required in production behind a load balancer so req.ip is correct.',
+    example: '1',
+  },
+  ERROR_TRACKING_DSN: {
+    description: 'DSN for the error-tracking integration. Unset disables error reporting.',
+    secret: true,
+    example: 'https://examplePublicKey@o0.ingest.example.com/0',
+  },
+  CACHE_MAX_SIZE: {
+    description: 'Maximum number of entries kept in the in-process cache.',
+    default: '1000',
+    example: '1000',
+  },
+  CACHE_DEFAULT_TTL_MS: {
+    description: 'Default time-to-live in milliseconds for in-process cache entries.',
+    default: '30000',
+    example: '30000',
+  },
+  FEDERATION_DOMAIN: {
+    description: 'Domain name advertised in stellar.toml federation responses.',
+    default: 'folder',
+    example: 'folder.example.com',
+  },
+  STREAM_MAX_CONNECTIONS_PER_IP: {
+    description: 'Maximum concurrent SSE (/stream) connections allowed per client IP.',
+    default: '5',
+    example: '5',
+  },
+  UPLOAD_MAX_CONCURRENT: {
+    description: 'Maximum number of concurrent upload requests processed at once. Unset disables the limit.',
+    example: '10',
+  },
+  DB_HOST: {
+    description: 'Deprecated alias: Postgres host, combined with DB_PORT/DB_USER/DB_PASSWORD/DB_NAME into DATABASE_URL. Prefer DATABASE_URL directly.',
+    example: 'localhost',
+  },
+  DB_PORT: {
+    description: 'Deprecated alias: Postgres port. See DB_HOST.',
+    example: '5432',
+  },
+  DB_USER: {
+    description: 'Deprecated alias: Postgres user. See DB_HOST.',
+    example: 'postgres',
+  },
+  DB_PASSWORD: {
+    description: 'Deprecated alias: Postgres password. See DB_HOST.',
+    secret: true,
+    example: 'postgres',
+  },
+  DB_NAME: {
+    description: 'Deprecated alias: Postgres database name. See DB_HOST.',
+    example: 'folder',
+  },
+  DB_POOL_MAX: {
+    description: 'Deprecated alias for DB_MAX_CONNECTIONS.',
+    example: '10',
+  },
+  RPC_URL: {
+    description: 'Deprecated alias for STELLAR_RPC_URL.',
+    example: TESTNET_RPC_URL,
+  },
+  RPC_TIMEOUT_MS: {
+    description: 'Deprecated alias for STELLAR_RPC_TIMEOUT_MS.',
+    example: '10000',
+  },
+  IPFS_URL: {
+    description: 'Deprecated alias for IPFS_API_URL.',
+    example: 'http://localhost:5001',
+  },
+  KUBO_URL: {
+    description: 'Deprecated alias for IPFS_API_URL.',
+    example: 'http://localhost:5001',
+  },
+  IPFS_API: {
+    description: 'Deprecated alias for IPFS_API_URL.',
+    example: 'http://localhost:5001',
+  },
+  IPFS_API_URL_LEGACY: {
+    description: 'Deprecated, unused alias kept for backward compatibility. Prefer IPFS_API_URL.',
+    example: 'http://localhost:5001',
+  },
 };
 
-/** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
-export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
-export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
-export const TESTNET_PASSPHRASE = networkProfiles.testnet.passphrase;
+/** `envVarMeta` entry plus its variable name; shape expected by `scripts/gen-config-docs.ts`. */
+export type EnvVarMetadata = EnvVarMeta & { name: string };
 
-/** Network used when STELLAR_NETWORK is not set outside production. */
-export const DEFAULT_STELLAR_NETWORK: StellarNetwork = 'testnet';
-
-export function getNetworkProfile(network: StellarNetwork): NetworkProfile {
-  return networkProfiles[network];
-}
-
-/** Returns the network whose profile owns the given passphrase, if any. */
-function networkForPassphrase(passphrase: string): StellarNetwork | undefined {
-  return STELLAR_NETWORKS.find((network) => networkProfiles[network].passphrase === passphrase);
-}
-
-/** Returns the network whose profile owns the given RPC URL, if any. */
-function networkForRpcUrl(rpcUrl: string): StellarNetwork | undefined {
-  const normalized = rpcUrl.replace(/\/+$/, '');
-  return STELLAR_NETWORKS.find(
-    (network) => networkProfiles[network].rpcUrl.replace(/\/+$/, '') === normalized
-  );
-}
-
-/** Returns the network whose profile owns the given contract id, if any. */
-function networkForContractId(contractId: string): StellarNetwork | undefined {
-  return STELLAR_NETWORKS.find((network) => networkProfiles[network].contractId === contractId);
-}
+/** `envVarMeta`, flattened to an array with `name` attached, for the docs/`.env.example` generator. */
+export const envSchemaMetadata: EnvVarMetadata[] = Object.entries(envVarMeta).map(([name, meta]) => ({
+  name,
+  ...meta,
+}));
 
 export const envSchema = z
   .object({
@@ -215,8 +347,8 @@ export const envSchema = z
       .optional()
       .describe(envVarMeta.DATABASE_DIRECT_URL.description),
     STELLAR_RPC_URL: z
-      .string({ required_error: `STELLAR_RPC_URL is required (testnet: ${TESTNET_RPC_URL})` })
-      .url('STELLAR_RPC_URL must be a valid URL')
+      .union([z.literal('').transform(() => undefined), z.string().url('STELLAR_RPC_URL must be a valid URL')])
+      .optional()
       .describe(envVarMeta.STELLAR_RPC_URL.description),
     STELLAR_RPC_TIMEOUT_MS: z.coerce
       .number()
@@ -275,6 +407,53 @@ export const envSchema = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((value) => value === 'true' || value === '1'),
+
+    // --- Added by #329: every variable the code reads must be declared here. ---
+
+    STELLAR_NETWORK: z.enum(STELLAR_NETWORKS).optional(),
+    STELLAR_RPC_URLS: z.string().optional(),
+    STELLAR_RPC_HEADERS: z.string().optional(),
+    STELLAR_RPC_HEADERS_FILE: z.string().optional(),
+    API_DATABASE_URL: z
+      .union([z.literal('').transform(() => undefined), z.string().min(1)])
+      .optional(),
+    INDEXER_DATABASE_URL: z
+      .union([z.literal('').transform(() => undefined), z.string().min(1)])
+      .optional(),
+    API_NETWORK_DEFAULT: z.string().optional(),
+    TRUST_PROXY: z
+      .union([z.literal('').transform(() => undefined), z.string()])
+      .optional()
+      .transform((value) => {
+        if (value === undefined) return false as boolean | number | string[];
+        if (/^\d+$/.test(value)) return Number(value);
+        if (value === 'true') return true;
+        if (value === 'false') return false;
+        return value.split(',').map((entry) => entry.trim()).filter(Boolean);
+      }),
+    ERROR_TRACKING_DSN: z
+      .union([z.literal('').transform(() => undefined), z.string().url('ERROR_TRACKING_DSN must be a valid URL')])
+      .optional(),
+    CACHE_MAX_SIZE: z.coerce.number().int().positive().default(1000),
+    CACHE_DEFAULT_TTL_MS: z.coerce.number().int().positive().default(30_000),
+    FEDERATION_DOMAIN: z.string().min(1).default('folder'),
+    STREAM_MAX_CONNECTIONS_PER_IP: z.coerce.number().int().positive().default(5),
+    UPLOAD_MAX_CONCURRENT: optionalPositiveInt,
+
+    // Deprecated aliases: still read, but logged once and mapped onto their
+    // canonical name in loadEnv(). Remove once nothing sets them anymore.
+    DB_HOST: z.string().optional(),
+    DB_PORT: z.string().optional(),
+    DB_USER: z.string().optional(),
+    DB_PASSWORD: z.string().optional(),
+    DB_NAME: z.string().optional(),
+    DB_POOL_MAX: z.string().optional(),
+    RPC_URL: z.string().optional(),
+    RPC_TIMEOUT_MS: z.string().optional(),
+    IPFS_URL: z.string().optional(),
+    KUBO_URL: z.string().optional(),
+    IPFS_API: z.string().optional(),
+    IPFS_API_URL_LEGACY: z.string().optional(),
   })
   .superRefine((env, ctx) => {
     const corsOrigin = env.CORS_ORIGIN;
@@ -484,8 +663,68 @@ export function rpcHeaders(
   return headers;
 }
 
+const loggedAliases = new Set<string>();
+
+function warnAliasOnce(legacyKey: string, canonicalKey: string): void {
+  if (loggedAliases.has(legacyKey)) return;
+  loggedAliases.add(legacyKey);
+  logger.warn(`${legacyKey} is deprecated; use ${canonicalKey} instead. See docs/configuration.md`);
+}
+
+/** Resets the "logged once" state between tests. */
+export function resetAliasWarningsForTests(): void {
+  loggedAliases.clear();
+}
+
+/**
+ * Maps every deprecated alias (issue #329) onto its canonical variable,
+ * before validation, so the schema only ever has to understand canonical
+ * names. Each alias is applied only when the canonical variable is unset,
+ * and logs a warning exactly once per process.
+ */
+function applyDeprecatedAliases(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...source };
+
+  if (!env.DATABASE_URL && env.DB_HOST) {
+    warnAliasOnce('DB_HOST', 'DATABASE_URL');
+    const host = env.DB_HOST;
+    const port = env.DB_PORT ?? '5432';
+    const user = env.DB_USER ?? 'postgres';
+    const password = env.DB_PASSWORD ?? '';
+    const name = env.DB_NAME ?? 'postgres';
+    const auth = password
+      ? `${encodeURIComponent(user)}:${encodeURIComponent(password)}`
+      : encodeURIComponent(user);
+    env.DATABASE_URL = `postgresql://${auth}@${host}:${port}/${name}`;
+  }
+  if (!env.DB_MAX_CONNECTIONS && env.DB_POOL_MAX) {
+    warnAliasOnce('DB_POOL_MAX', 'DB_MAX_CONNECTIONS');
+    env.DB_MAX_CONNECTIONS = env.DB_POOL_MAX;
+  }
+
+  if (!env.STELLAR_RPC_URL && env.RPC_URL) {
+    warnAliasOnce('RPC_URL', 'STELLAR_RPC_URL');
+    env.STELLAR_RPC_URL = env.RPC_URL;
+  }
+  if (!env.STELLAR_RPC_TIMEOUT_MS && env.RPC_TIMEOUT_MS) {
+    warnAliasOnce('RPC_TIMEOUT_MS', 'STELLAR_RPC_TIMEOUT_MS');
+    env.STELLAR_RPC_TIMEOUT_MS = env.RPC_TIMEOUT_MS;
+  }
+
+  if (!env.IPFS_API_URL) {
+    const aliasKey = env.IPFS_URL ? 'IPFS_URL' : env.KUBO_URL ? 'KUBO_URL' : env.IPFS_API ? 'IPFS_API' : undefined;
+    if (aliasKey) {
+      warnAliasOnce(aliasKey, 'IPFS_API_URL');
+      env.IPFS_API_URL = env[aliasKey];
+    }
+  }
+
+  return env;
+}
+
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
-  const { env, issues } = resolveSecretFiles(source);
+  const { env: secretResolvedEnv, issues } = resolveSecretFiles(source);
+  const env = applyDeprecatedAliases(secretResolvedEnv);
   const parsed = envSchema.safeParse(env);
 
   const formatIssue = (issue: z.ZodIssue): string => {
@@ -499,19 +738,20 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): AppEnv {
     ...(parsed.success ? [] : parsed.error.errors.map(formatIssue)),
   ];
 
-  if (details.length > 0) {
+  if (!parsed.success || details.length > 0) {
     throw new Error(`Invalid environment configuration: ${details.join('; ')}. See docs/configuration.md`);
   }
 
-  const network = parsed.data.STELLAR_NETWORK ?? DEFAULT_STELLAR_NETWORK;
+  const data = parsed.data;
+  const network = data.STELLAR_NETWORK ?? DEFAULT_STELLAR_NETWORK;
   const profile = networkProfiles[network];
 
   return {
-    ...parsed.data,
+    ...data,
     STELLAR_NETWORK: network,
-    STELLAR_RPC_URL: parsed.data.STELLAR_RPC_URL ?? profile.rpcUrl,
-    STELLAR_NETWORK_PASSPHRASE: parsed.data.STELLAR_NETWORK_PASSPHRASE ?? profile.passphrase,
-    FOLDER_CONTRACT_ID: parsed.data.FOLDER_CONTRACT_ID ?? profile.contractId,
+    STELLAR_RPC_URL: data.STELLAR_RPC_URL ?? profile.rpcUrl,
+    STELLAR_NETWORK_PASSPHRASE: data.STELLAR_NETWORK_PASSPHRASE ?? profile.passphrase,
+    FOLDER_CONTRACT_ID: data.FOLDER_CONTRACT_ID ?? profile.contractId,
   };
 }
 

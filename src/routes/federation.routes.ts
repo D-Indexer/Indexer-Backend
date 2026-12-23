@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { folderService } from '../services/folder.service';
 import { logger } from '../utils/logger';
+import { getEnv } from '../config/env';
 
 /**
  * SEP-2 Federation server implementation.
@@ -24,7 +25,7 @@ import { logger } from '../utils/logger';
  *  - Bad input: HTTP 400 with `{ detail: "..." }`
  */
 
-const FEDERATION_DOMAIN = (process.env.FEDERATION_DOMAIN || 'folder').toLowerCase();
+const FEDERATION_DOMAIN = getEnv().FEDERATION_DOMAIN.toLowerCase();
 
 const querySchema = z.object({
   type: z.enum(['name', 'id']),
@@ -164,6 +165,3 @@ export function createFederationRouter(): Router {
 }
 
 export const federationRouter = createFederationRouter();
-```
-
-Note: This file assumes `folderService` exposes `getByName(name)` and `getByStellarAddress(address)` methods, and that `logger` is available at `../utils/logger`. If the existing service uses different method names (e.g. `findByName`, `findByStellarAddress`), adjust the calls accordingly. The route must be registered in `app.ts` via `app.use(federationRouter)` (or `app.use('/', federationRouter)`) so that `GET /federation` is served at the root path.
