@@ -1,6 +1,14 @@
 import type { Pool } from 'pg';
+import pool from '../db/client';
 import { Folder } from '../types';
 import { CursorOrder, ListCursor, encodeCursor } from '../http/cursor';
+
+// Mirrors the constants of the same name in ../validation/schemas, which this
+// file does not import: that module also pulls in @stellar/stellar-sdk and a
+// set of pre-existing strict-mode type errors unrelated to folder lookups.
+const FOLDER_NAME_MAX_LENGTH = 64;
+const FOLDER_NAME_REGEX = /^[a-z0-9][a-z0-9_-]*[a-z0-9]$|^[a-z0-9]$/;
+const FOLDER_NAME_RESERVED = new Set(['admin', 'contract', 'system']);
 
 type FolderRow = {
   owner: string;
@@ -36,11 +44,25 @@ function mapFolder(row: FolderRow): Folder {
 const COLUMNS = 'owner, name, template_id, claimed_at, updated_at';
 
 /**
+ * Mirrors the `name_canonical` generated column in `database/schema.sql`
+ * (`lower(normalize(name, NFKC))`) so a lookup can bind a parameter against
+ * that indexed column instead of applying a function to it, which would
+ * prevent the planner from using `idx_folders_name_canonical`.
+ *
+ * This must stay byte-for-byte equivalent to the SQL expression: if either
+ * side changes, `Alice`, `alice` and Unicode-normalization variants of the
+ * same name would stop resolving to the same folder.
+ */
+export function canonicalizeFolderName(name: string): string {
+  return name.normalize('NFKC').toLowerCase();
+}
+
+/**
  * Hot SQL queries exported as named constants so query-plan regression tests
  * can run EXPLAIN against exactly the production SQL.
  */
 export const FOLDER_BY_OWNER_QUERY = `SELECT ${COLUMNS} FROM folders WHERE owner = $1`;
-export const FOLDER_BY_NAME_QUERY = `SELECT ${COLUMNS} FROM folders WHERE name = $1`;
+export const FOLDER_BY_NAME_QUERY = `SELECT ${COLUMNS} FROM folders WHERE name_canonical = $1`;
 export const FOLDER_BY_TEMPLATE_ID_QUERY = `SELECT ${COLUMNS} FROM folders WHERE template_id = $1`;
 export const FOLDER_BY_LEDGER_QUERY = `SELECT ${COLUMNS} FROM folders WHERE ledger = $1`;
 
@@ -50,8 +72,14 @@ export async function getFolderByAddress(owner: string): Promise<Folder | null> 
   return row ? mapFolder(row) : null;
 }
 
+/**
+ * Looks up a folder by name, case- and Unicode-normalization-insensitively
+ * (#332): `Alice`, `alice`, and NFC/NFD encodings of the same characters all
+ * resolve to the same folder, matching the on-chain claim that is
+ * authoritative regardless of its byte form.
+ */
 export async function getFolderByName(name: string): Promise<FolderWithModeration | null> {
-  const { rows } = await pool.query<FolderRow>(`SELECT ${COLUMNS} FROM folders WHERE name = $1`, [name]);
+  const { rows } = await pool.query<FolderRow>(FOLDER_BY_NAME_QUERY, [canonicalizeFolderName(name)]);
   const row = rows[0];
   return row ? mapFolder(row) : null;
 }

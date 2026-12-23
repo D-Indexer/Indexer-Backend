@@ -270,6 +270,24 @@ curl localhost:3000/folders/name/smoke-1794262900.folder
 Errors: `400` invalid name, `404` `Folder not found`. Hidden entries are still returned,
 with `moderation: { hidden: true }`.
 
+**Case and Unicode normalization.** The lookup is insensitive to case and to
+Unicode normalization form: `Alice.folder`, `ALICE.FOLDER` and a
+NFD-normalized encoding of the same characters all resolve to the same
+folder. The match is against `folders.name_canonical`, a generated column
+computed as `lower(normalize(name, NFKC))`; the lookup path canonicalizes
+the requested name the same way before comparing.
+
+The on-chain contract is the source of truth for whether a name can be
+claimed, and its own rules on valid and duplicate names are enforced there,
+not by this read model. The indexer never rejects a claim the contract
+accepted: two different owners can each hold a name that collapses to the
+same canonical form (e.g. `Alice.folder` and `alice.folder`). When that
+happens, the lookup above returns whichever claim is currently stored for
+that canonical name, and every colliding claim is recorded in
+`folder_name_collisions` (`name_canonical`, `owner`, `name`,
+`first_seen_at`) so operators can see and resolve the ambiguity; no row is
+ever dropped to enforce uniqueness.
+
 ## `GET /folders`
 
 Keyset-paginated list of folders ordered by `claimed_at` (ascending, ties broken by owner).

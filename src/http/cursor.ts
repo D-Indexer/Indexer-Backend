@@ -48,7 +48,7 @@ export function decodeCursor(raw: string, order: CursorOrder): ListCursor {
   const [version, cursorOrder, at, owner] = parts;
   if (version !== CURSOR_VERSION) throw invalid();
   if (cursorOrder !== order) throw invalid();
-  if (!OWNER_PATTERN.test(owner)) throw invalid();
+  if (at === undefined || owner === undefined || !OWNER_PATTERN.test(owner)) throw invalid();
 
   const timestamp = new Date(at);
   if (Number.isNaN(timestamp.getTime()) || timestamp.toISOString() !== at) throw invalid();

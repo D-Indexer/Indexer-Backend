@@ -38,9 +38,50 @@ describe('folder service', () => {
     const result = await folderService.getFolderByName('alice.folder');
 
     expect(result?.templateId).toBeNull();
-    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining('WHERE lower(name) = lower($1)'), [
+    expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining('WHERE name_canonical = $1'), [
       'alice.folder',
     ]);
+  });
+
+  // #332: lookups resolve any case or Unicode-normalization variant of a name
+  // to the same folder, matching the `name_canonical` generated column.
+  describe('canonicalizeFolderName', () => {
+    it('folds case the same way for every case variant of a name', () => {
+      expect(folderService.canonicalizeFolderName('Alice.folder')).toBe('alice.folder');
+      expect(folderService.canonicalizeFolderName('ALICE.FOLDER')).toBe('alice.folder');
+      expect(folderService.canonicalizeFolderName('alice.folder')).toBe('alice.folder');
+    });
+
+    it('collapses NFC and NFD encodings of the same characters', () => {
+      // "é" as one precomposed codepoint (NFC) vs "e" + combining acute (NFD).
+      const nfc = '\u00e9cole';
+      const nfd = 'e\u0301cole';
+      expect(nfc).not.toBe(nfd);
+      expect(folderService.canonicalizeFolderName(nfc)).toBe(folderService.canonicalizeFolderName(nfd));
+    });
+
+    it('is idempotent for arbitrary Unicode strings', () => {
+      const samples = [
+        'plain-ascii',
+        'Ωμέγα',
+        '\u00e9cole',
+        'e\u0301cole',
+        '\uFF21\uFF22\uFF23', // fullwidth Latin letters, which NFKC folds to ASCII
+        '  spaced  ',
+        '',
+      ];
+      for (const sample of samples) {
+        const once = folderService.canonicalizeFolderName(sample);
+        const twice = folderService.canonicalizeFolderName(once);
+        expect(twice).toBe(once);
+      }
+    });
+
+    it('sends the canonicalized form as the query parameter, not the raw input', async () => {
+      mockQuery.mockResolvedValue({ rows: [] });
+      await folderService.getFolderByName('Alice.Folder');
+      expect(mockQuery).toHaveBeenCalledWith(expect.any(String), ['alice.folder']);
+    });
   });
 });
 
