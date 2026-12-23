@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { getEnv } from '../config/env';
 
 /**
  * Process-wide counting semaphore used to bound the number of concurrent
@@ -14,15 +15,11 @@ import { Request, Response, NextFunction } from 'express';
 const DEFAULT_UPLOAD_MAX_CONCURRENT = 4;
 
 function resolveMaxConcurrent(): number {
-  const raw = process.env.UPLOAD_MAX_CONCURRENT;
-  if (raw === undefined || raw.trim() === '') {
+  const configured = getEnv().UPLOAD_MAX_CONCURRENT;
+  if (configured === undefined) {
     return DEFAULT_UPLOAD_MAX_CONCURRENT;
   }
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 1) {
-    return DEFAULT_UPLOAD_MAX_CONCURRENT;
-  }
-  return parsed;
+  return configured;
 }
 
 const MAX_CONCURRENT = resolveMaxConcurrent();

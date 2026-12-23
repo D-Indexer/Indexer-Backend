@@ -145,3 +145,22 @@ jobs:
           SMOKE_FOLDER: ${{ steps.smoke.outputs.folder }}
           LOG_LEVEL: info
         run: npx jest --runInBand src/__tests__/testnet.integration.test.ts
+
+  alert-on-failure:
+    name: Alert on failure
+    needs: [simulation, testnet]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Open or update tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/alert-on-failure.sh

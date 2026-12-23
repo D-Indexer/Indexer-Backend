@@ -1,26 +1,26 @@
 import { Router, Request, Response } from 'express';
-import { pool } from '../db/pool';
-import { subscribe, Unsubscribe } from '../db/listen';
-import { logger } from '../logger';
+import pool from '../db/client';
+import { subscribeIndexed, IndexedSubscription } from '../db/listen';
+import { logger } from '../utils/logger';
+import { getEnv } from '../config/env';
 
 export const streamRouter = Router();
 
 const HEARTBEAT_INTERVAL_MS = 15_000;
-const DEFAULT_MAX_CONNECTIONS_PER_IP = 5;
 
-const MAX_CONNECTIONS_PER_IP = (() => {
-  const raw = process.env.STREAM_MAX_CONNECTIONS_PER_IP;
-  const parsed = raw ? Number.parseInt(raw, 10) : NaN;
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_CONNECTIONS_PER_IP;
-})();
+const MAX_CONNECTIONS_PER_IP = getEnv().STREAM_MAX_CONNECTIONS_PER_IP;
 
 interface StreamClient {
   id: number;
   ip: string;
   res: Response;
   heartbeat: NodeJS.Timeout;
-  unsubscribe: Unsubscribe | null;
+  unsubscribe: IndexedSubscription | null;
   closed: boolean;
+  cursor: bigint;
+  topics: Set<string> | null;
+  owner: string | null;
+  draining: boolean;
 }
 
 let nextClientId = 1;
@@ -154,11 +154,9 @@ function cleanupClient(client: StreamClient): void {
   client.closed = true;
   clearInterval(client.heartbeat);
   if (client.unsubscribe) {
-    try {
-      client.unsubscribe();
-    } catch (err) {
+    client.unsubscribe.stop().catch((err) => {
       logger.warn({ err }, 'stream: failed to unsubscribe client');
-    }
+    });
     client.unsubscribe = null;
   }
   clients.delete(client);
@@ -226,6 +224,10 @@ streamRouter.get('/stream', async (req: Request, res: Response) => {
     }, HEARTBEAT_INTERVAL_MS),
     unsubscribe: null,
     closed: false,
+    cursor: cursor ?? 0n,
+    topics,
+    owner,
+    draining: false,
   };
   if (typeof client.heartbeat.unref === 'function') {
     client.heartbeat.unref();
@@ -242,7 +244,7 @@ streamRouter.get('/stream', async (req: Request, res: Response) => {
   // Replay missed events before subscribing to live updates.
   if (cursor !== null) {
     try {
-      await replayMissedEvents(res, cursor, topics, owner);
+      client.cursor = await replayMissedEvents(res, cursor, topics, owner);
     } catch (err) {
       logger.error({ err }, 'stream: failed to replay missed events');
       closeClient(client);
@@ -254,21 +256,28 @@ streamRouter.get('/stream', async (req: Request, res: Response) => {
     return;
   }
 
+  // `folder_indexed` notifications only say "something new landed" (plus a
+  // resync signal on reconnect) — they don't carry individual rows. On every
+  // signal we drain any contract_events newer than this client's cursor, so
+  // a missed or coalesced notification can never cause a missed event.
+  const drain = async (): Promise<void> => {
+    if (client.closed || client.draining) {
+      return;
+    }
+    client.draining = true;
+    try {
+      client.cursor = await replayMissedEvents(res, client.cursor, client.topics, client.owner);
+    } catch (err) {
+      logger.warn({ err }, 'stream: failed to drain new events');
+      closeClient(client);
+    } finally {
+      client.draining = false;
+    }
+  };
+
   try {
-    client.unsubscribe = subscribe((event) => {
-      if (client.closed) {
-        return;
-      }
-      const row = event as unknown as ContractEventRow;
-      if (!eventMatches(row, topics, owner)) {
-        return;
-      }
-      try {
-        writeEvent(res, row);
-      } catch (err) {
-        logger.warn({ err }, 'stream: failed to write event');
-        closeClient(client);
-      }
+    client.unsubscribe = subscribeIndexed(() => {
+      void drain();
     });
   } catch (err) {
     logger.error({ err }, 'stream: failed to subscribe client');

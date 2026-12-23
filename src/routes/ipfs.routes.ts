@@ -3,11 +3,11 @@ import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { logger } from '../utils/logger';
 import { isCidReferenced } from '../services/ipfs';
+import { getEnv } from '../config/env';
 
 const router = Router();
 
-const IPFS_GATEWAY = process.env.IPFS_GATEWAY || 'http://127.0.0.1:8080';
-const IPFS_API = process.env.IPFS_API || 'http://127.0.0.1:5001';
+const IPFS_API = getEnv().IPFS_API_URL || 'http://127.0.0.1:5001';
 
 // CIDv0: Qm... (base58btc, 46 chars)
 // CIDv1: b... (base32) or other multibase prefixes; keep it permissive but safe.

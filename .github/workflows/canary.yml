@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      force_failure:
+        description: "Force the canary step to fail, to dry-run the alert-on-failure job"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   # Never run two canaries at once; a stuck run should not pile up.
@@ -50,6 +55,7 @@ jobs:
       CANARY_API_URL: ${{ github.event.inputs.api_url || vars.CANARY_API_URL }}
       CANARY_THRESHOLD_MS: ${{ github.event.inputs.threshold_ms || vars.CANARY_THRESHOLD_MS || '120000' }}
       CANARY_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+      CANARY_FORCE_FAILURE: ${{ github.event.inputs.force_failure || 'false' }}
       # Optional metrics endpoint. No secrets are required for the canary to
       # run; this is only used to push latency samples when configured.
       CANARY_METRICS_URL: ${{ vars.CANARY_METRICS_URL }}
@@ -73,9 +79,26 @@ jobs:
 
       - name: Run canary
         id: canary
+        # Exit code 3 means an infrastructure blip (RPC/network), not a real
+        # regression (see scripts/canary.ts) — retry those a couple of times
+        # before giving up. Exit code 1 (assertion failure) fails immediately.
         run: |
           set -o pipefail
-          npx tsx scripts/canary.ts 2>&1 | tee canary-output.log
+          attempt=1
+          max_attempts=3
+          while true; do
+            npx tsx scripts/canary.ts 2>&1 | tee canary-output.log
+            status=${PIPESTATUS[0]}
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$status" -ne 3 ] || [ "$attempt" -ge "$max_attempts" ]; then
+              exit "$status"
+            fi
+            echo "::warning::Canary attempt $attempt hit an infrastructure error (exit 3); retrying ($((attempt + 1))/$max_attempts)."
+            attempt=$((attempt + 1))
+            sleep 10
+          done
 
       - name: Write job summary
         if: always()
@@ -112,3 +135,22 @@ jobs:
           path: canary-output.log
           if-no-files-found: ignore
           retention-days: 7
+
+  alert-on-failure:
+    name: Alert on failure
+    needs: canary
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Open or update tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash scripts/alert-on-failure.sh

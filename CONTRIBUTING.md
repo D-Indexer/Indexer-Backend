@@ -117,6 +117,24 @@ When it changes, update `src/indexer/decode.ts`, `src/indexer/handlers.ts`,
 `database/schema.sql`, the tests and the event table in
 [`docs/architecture.md`](docs/architecture.md#events) in one PR.
 
+## Merge queue
+
+`main` is protected by a required GitHub merge queue (see issue #327). When a PR's
+checks are green and it's approved, "Merge when ready" adds it to the queue instead of
+merging immediately. GitHub creates a temporary `merge_group` ref with the PR's changes
+already combined on top of the current `main`, and the full CI suite in
+`.github/workflows/ci.yml` (`merge_group:` trigger) runs again against that combined
+result — including the `boot-smoke` job, which boots the built server against real
+Postgres/Kubo services and hits every route in `scripts/route-manifest.json`, failing if
+any router throws at startup. Only if that run is green does GitHub fast-forward `main`.
+This catches the case where a PR is green on its own branch but breaks when combined with
+other PRs merged after it branched.
+
+Enabling the merge queue itself (Settings → Branch protection → "main") is a repository
+admin action and isn't part of this PR; a maintainer needs to turn it on once the
+`merge_group` trigger and `boot-smoke` job above are in place. Required status checks
+should include `check`, `boot-smoke`, `docker` and `devcontainer`.
+
 ## Pull requests
 
 - Branch from `main`. Keep PRs focused; several small commits beat one large one.

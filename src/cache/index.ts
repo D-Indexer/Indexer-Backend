@@ -6,6 +6,8 @@
 // NOTIFY messages arrive. If the LISTEN connection is down, staleness is
 // bounded by the per-key TTL.
 
+import { getEnv } from '../config/env';
+
 export interface CacheEntryOptions {
   /** Time-to-live in milliseconds. Defaults to the cache's default TTL. */
   ttlMs?: number;
@@ -227,8 +229,8 @@ export class LruCache {
 // ---------------------------------------------------------------------------
 
 export const cache = new LruCache({
-  maxSize: Number(process.env.CACHE_MAX_SIZE ?? 1000),
-  defaultTtlMs: Number(process.env.CACHE_DEFAULT_TTL_MS ?? 30_000),
+  maxSize: getEnv().CACHE_MAX_SIZE,
+  defaultTtlMs: getEnv().CACHE_DEFAULT_TTL_MS,
 });
 
 export function get<T = unknown>(key: string): T | undefined {
