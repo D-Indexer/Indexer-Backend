@@ -706,15 +706,15 @@ async function storeEvent(
   }
 
   const status = error ? 'rejected' : decoded ? 'applied' : 'ignored';
+  const eventIdParts = parseEventId(event.id);
   // contract_events is range-partitioned on ledger; the primary key is
-  // (ledger, id) and a separate unique index on id preserves idempotent
-  // inserts. ON CONFLICT (id) targets that unique index.
+  // (ledger, id), which is the idempotency key used for replay.
   const inserted = await client.query(
     `INSERT INTO contract_events
        (id, ledger, ledger_closed_at, tx_hash, contract_id, topic, topic_xdr, value_xdr, data, status, error,
         toid, tx_order, op_order, event_index)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-     ON CONFLICT (id) DO NOTHING
+     ON CONFLICT (ledger, id) DO NOTHING
      RETURNING id`,
     [
       event.id,
@@ -728,39 +728,37 @@ async function storeEvent(
       decoded ? JSON.stringify(decoded) : null,
       status,
       error,
-      toid,
-      txOrder,
-      opOrder,
-      eventIndex,
+      eventIdParts.toid,
+      eventIdParts.txOrder,
+      eventIdParts.opOrder,
+      eventIdParts.eventIndex,
     ]
   );
-  return new Set(rows.map((row) => row.id));
-}
-
-  if (inserted.rowCount === 0) return { outcome: 'duplicate', tags: [] };
+  if (inserted.rowCount === 0) return 'duplicate';
   if (!decoded) {
     if (error) logger.warn('Rejected malformed contract event', { id: event.id, topic, error });
-    return { outcome: status as 'ignored' | 'rejected', tags: [] };
+    return status as 'ignored' | 'rejected';
   }
 
   await client.query('SAVEPOINT apply_event');
   try {
-    await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
+    await applyEvent(client, decoded, new Date(event.ledgerClosedAt), {
+      eventId: event.id,
+      ledger: event.ledger,
+    });
     await enqueueOutbox(client, event, decoded);
     await client.query('RELEASE SAVEPOINT apply_event');
-    return { outcome: 'applied', tags: cacheTagsFor(decoded) };
+    return 'applied';
   } catch (err) {
     if (!isDeterministicDbError(err)) throw err;
     await client.query('ROLLBACK TO SAVEPOINT apply_event');
     const message = err instanceof Error ? err.message : String(err);
     await client.query(
-      network
-        ? "UPDATE contract_events SET status = 'rejected', error = $3 WHERE network = $1 AND id = $2"
-        : "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
-      network ? [network, event.id, message] : [event.id, message]
+      "UPDATE contract_events SET status = 'rejected', error = $3 WHERE ledger = $1 AND id = $2",
+      [event.ledger, event.id, message]
     );
     logger.warn('Rejected contract event the database refused', { id: event.id, topic, error: message });
-    return { outcome: 'rejected', tags: [] };
+    return 'rejected';
   }
 }
 
