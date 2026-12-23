@@ -2,17 +2,38 @@ import 'dotenv/config';
 import { getEnv } from '../config/env';
 import pool from '../db/client';
 import { listGaps, markGapFilled, readState, retryRejected, STATE, writeState } from './stellar';
+import { archivePartitionsBefore, restorePartition } from './partitionArchive';
 
 const USAGE = `Usage:
   npm run indexer -- status                 Print indexer state as JSON
   npm run indexer -- reset-cursor <ledger>  Re-index from <ledger> (already-stored events are skipped)
   npm run indexer -- healthcheck            Exit 1 if the indexer has not succeeded recently
                                             (manual use only; containers probe the embedded
-                                            /healthz and /readyz HTTP endpoints instead)`;
+                                            /healthz and /readyz HTTP endpoints instead)
+  npm run indexer -- partitions archive --before-ledger <N> --archive-dir <directory>
+  npm run indexer -- partitions restore <manifest.json>`;
 
 export async function run(args: string[]): Promise<number> {
   const [command, arg] = args;
   switch (command) {
+    case 'partitions': {
+      const [action, ...options] = args.slice(1);
+      if (action === 'archive' && options[0] === '--before-ledger' && options[2] === '--archive-dir' && options.length === 4) {
+        const beforeLedger = Number(options[1]);
+        const archiveDir = options[3];
+        if (!archiveDir) { console.error(USAGE); return 2; }
+        const manifests = await archivePartitionsBefore(pool, beforeLedger, archiveDir);
+        console.log(JSON.stringify({ archived: manifests }, null, 2));
+        return 0;
+      }
+      const target = options[0];
+      if (action === 'restore' && target && options.length === 1) {
+        console.log(`Restored ${await restorePartition(pool, target)} rows.`);
+        return 0;
+      }
+      console.error(USAGE);
+      return 2;
+    }
     case 'status': {
       const state = await readState(pool);
       const ipfs = await pool.query(
