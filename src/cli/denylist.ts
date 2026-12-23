@@ -26,7 +26,7 @@
 import { createHash } from 'node:crypto';
 import { parseArgs } from 'node:util';
 
-import { getDatabase } from '../db/index.js';
+import { getDatabase } from '../db/index';
 
 /**
  * Allowed reason categories for a denylist entry. Kept intentionally small so
@@ -90,9 +90,7 @@ export function normalizeIdentifier(input: string): { cid: string | null; cidSha
 
 function assertReason(value: string): DenylistReasonCategory {
   if (!(DENYLIST_REASON_CATEGORIES as readonly string[]).includes(value)) {
-    throw new Error(
-      `Invalid reason "${value}". Expected one of: ${DENYLIST_REASON_CATEGORIES.join(', ')}`,
-    );
+    throw new Error(`Invalid reason "${value}". Expected one of: ${DENYLIST_REASON_CATEGORIES.join(', ')}`);
   }
   return value as DenylistReasonCategory;
 }
@@ -134,14 +132,14 @@ export async function addEntry(params: {
          reference = excluded.reference,
          created_by = excluded.created_by,
          created_at = excluded.created_at`,
-      [storedCid, cidSha256, reason, reference, actor, now],
+      [storedCid, cidSha256, reason, reference, actor, now]
     );
 
     await tx.run(
       `INSERT INTO cid_denylist_audit
          (action, cid, cid_sha256, reason, reference, actor, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ['add', storedCid, cidSha256, reason, reference, actor, now],
+      ['add', storedCid, cidSha256, reason, reference, actor, now]
     );
   });
 
@@ -173,10 +171,9 @@ export async function removeEntry(params: {
   let removed = false;
 
   await db.transaction(async (tx) => {
-    const existing = await tx.get<{ cid: string }>(
-      `SELECT cid FROM cid_denylist WHERE cid_sha256 = ?`,
-      [cidSha256],
-    );
+    const existing = await tx.get<{ cid: string }>(`SELECT cid FROM cid_denylist WHERE cid_sha256 = ?`, [
+      cidSha256,
+    ]);
 
     if (existing) {
       await tx.run(`DELETE FROM cid_denylist WHERE cid_sha256 = ?`, [cidSha256]);
@@ -187,7 +184,7 @@ export async function removeEntry(params: {
       `INSERT INTO cid_denylist_audit
          (action, cid, cid_sha256, reason, reference, actor, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ['remove', existing?.cid ?? cid ?? cidSha256, cidSha256, null, reference, actor, now],
+      ['remove', existing?.cid ?? cid ?? cidSha256, cidSha256, null, reference, actor, now]
     );
   });
 
@@ -200,20 +197,19 @@ export async function removeEntry(params: {
 export async function isDenylisted(identifier: string): Promise<boolean> {
   const { cidSha256 } = normalizeIdentifier(identifier);
   const db = await getDatabase();
-  const row = await db.get<{ cid: string }>(
-    `SELECT cid FROM cid_denylist WHERE cid_sha256 = ?`,
-    [cidSha256],
-  );
+  const row = await db.get<{ cid: string }>(`SELECT cid FROM cid_denylist WHERE cid_sha256 = ?`, [cidSha256]);
   return Boolean(row);
 }
 
 /**
  * List current denylist entries, newest first.
  */
-export async function listEntries(params: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<DenylistEntry[]> {
+export async function listEntries(
+  params: {
+    limit?: number;
+    offset?: number;
+  } = {}
+): Promise<DenylistEntry[]> {
   const limit = Math.max(1, Math.min(params.limit ?? 100, 1000));
   const offset = Math.max(0, params.offset ?? 0);
   const db = await getDatabase();
@@ -229,7 +225,7 @@ export async function listEntries(params: {
        FROM cid_denylist
       ORDER BY created_at DESC
       LIMIT ? OFFSET ?`,
-    [limit, offset],
+    [limit, offset]
   );
   return rows.map((r) => ({
     cid: r.cid,
@@ -244,10 +240,12 @@ export async function listEntries(params: {
 /**
  * List audit records for the denylist, newest first.
  */
-export async function listAudit(params: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<DenylistAuditRecord[]> {
+export async function listAudit(
+  params: {
+    limit?: number;
+    offset?: number;
+  } = {}
+): Promise<DenylistAuditRecord[]> {
   const limit = Math.max(1, Math.min(params.limit ?? 100, 1000));
   const offset = Math.max(0, params.offset ?? 0);
   const db = await getDatabase();
@@ -265,7 +263,7 @@ export async function listAudit(params: {
        FROM cid_denylist_audit
       ORDER BY id DESC
       LIMIT ? OFFSET ?`,
-    [limit, offset],
+    [limit, offset]
   );
   return rows.map((r) => ({
     id: r.id,
@@ -291,7 +289,7 @@ function printUsage(): void {
       '',
       `Reason categories: ${DENYLIST_REASON_CATEGORIES.join(', ')}`,
       '',
-    ].join('\n'),
+    ].join('\n')
   );
 }
 
@@ -325,7 +323,7 @@ async function main(argv: string[]): Promise<number> {
         actor: requireOption(values.by, 'by'),
       });
       process.stdout.write(
-        `Added denylist entry: cid=${entry.cid} sha256=${entry.cidSha256} reason=${entry.reason} reference=${entry.reference}\n`,
+        `Added denylist entry: cid=${entry.cid} sha256=${entry.cidSha256} reason=${entry.reason} reference=${entry.reference}\n`
       );
       return 0;
     }
@@ -349,9 +347,7 @@ async function main(argv: string[]): Promise<number> {
         reference: values.reference,
       });
       process.stdout.write(
-        removed
-          ? `Removed denylist entry for ${identifier}\n`
-          : `No denylist entry found for ${identifier}\n`,
+        removed ? `Removed denylist entry for ${identifier}\n` : `No denylist entry found for ${identifier}\n`
       );
       return removed ? 0 : 2;
     }
@@ -374,7 +370,7 @@ async function main(argv: string[]): Promise<number> {
       }
       for (const e of entries) {
         process.stdout.write(
-          `${e.createdAt}\t${e.reason}\t${e.cid}\t${e.cidSha256}\t${e.reference}\t${e.createdBy}\n`,
+          `${e.createdAt}\t${e.reason}\t${e.cid}\t${e.cidSha256}\t${e.reference}\t${e.createdBy}\n`
         );
       }
       return 0;
@@ -398,7 +394,7 @@ async function main(argv: string[]): Promise<number> {
       }
       for (const r of records) {
         process.stdout.write(
-          `${r.createdAt}\t${r.action}\t${r.cid}\t${r.cidSha256}\t${r.reason ?? '-'}\t${r.reference ?? '-'}\t${r.actor}\n`,
+          `${r.createdAt}\t${r.action}\t${r.cid}\t${r.cidSha256}\t${r.reason ?? '-'}\t${r.reference ?? '-'}\t${r.actor}\n`
         );
       }
       return 0;

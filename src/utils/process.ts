@@ -1,4 +1,4 @@
-import type { Logger } from './logger.js';
+import type { Logger } from './logger';
 
 export interface ProcessHandlersOptions {
   logger: Logger;
@@ -21,15 +21,12 @@ function formatError(err: unknown): { message: string; stack?: string } {
 async function runShutdown(
   shutdown: (reason: string) => Promise<void> | void,
   reason: string,
-  logger: Logger,
+  logger: Logger
 ): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<void>((resolve) => {
     timer = setTimeout(() => {
-      logger.error(
-        { reason, timeoutMs: SHUTDOWN_TIMEOUT_MS },
-        'Graceful shutdown timed out; forcing exit',
-      );
+      logger.error({ reason, timeoutMs: SHUTDOWN_TIMEOUT_MS }, 'Graceful shutdown timed out; forcing exit');
       resolve();
     }, SHUTDOWN_TIMEOUT_MS);
     if (typeof timer.unref === 'function') {
@@ -75,6 +72,3 @@ export function logStartupFailure(logger: Logger, err: unknown, context?: Record
   const { message, stack } = formatError(err);
   logger.error({ ...context, err: message, stack }, 'Startup failure');
 }
-```
-
-Note: the `Logger` import path assumes `src/utils/logger.ts` exports a `Logger` type. If the existing logger module uses a different name or path, adjust the import accordingly.

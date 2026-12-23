@@ -53,16 +53,17 @@ function sendError(res: Response, status: number, detail: string): void {
  * Normalise a federation name (`<name>*<domain>`) into its components.
  * Returns null if the format is invalid.
  */
-function parseFederationName(
-  q: string,
-): { name: string; domain: string } | null {
+function parseFederationName(q: string): { name: string; domain: string } | null {
   const trimmed = q.trim();
   const starIndex = trimmed.indexOf('*');
   if (starIndex <= 0 || starIndex === trimmed.length - 1) {
     return null;
   }
   const name = trimmed.slice(0, starIndex).trim().toLowerCase();
-  const domain = trimmed.slice(starIndex + 1).trim().toLowerCase();
+  const domain = trimmed
+    .slice(starIndex + 1)
+    .trim()
+    .toLowerCase();
   if (!name || !domain) {
     return null;
   }
@@ -78,10 +79,7 @@ function normaliseFolderName(name: string): string {
   return lower.endsWith('.folder') ? lower.slice(0, -'.folder'.length) : lower;
 }
 
-async function handleForwardLookup(
-  res: Response,
-  q: string,
-): Promise<void> {
+async function handleForwardLookup(res: Response, q: string): Promise<void> {
   const parsed = parseFederationName(q);
   if (!parsed) {
     sendError(res, 400, 'Invalid federation address format; expected <name>*<domain>');
@@ -164,6 +162,3 @@ export function createFederationRouter(): Router {
 }
 
 export const federationRouter = createFederationRouter();
-```
-
-Note: This file assumes `folderService` exposes `getByName(name)` and `getByStellarAddress(address)` methods, and that `logger` is available at `../utils/logger`. If the existing service uses different method names (e.g. `findByName`, `findByStellarAddress`), adjust the calls accordingly. The route must be registered in `app.ts` via `app.use(federationRouter)` (or `app.use('/', federationRouter)`) so that `GET /federation` is served at the root path.

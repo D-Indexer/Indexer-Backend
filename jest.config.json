@@ -1,11 +1,14 @@
 {
   "preset": "ts-jest",
   "testEnvironment": "node",
+  "transform": {
+    "^.+\\.ts$": ["ts-jest", { "isolatedModules": true }]
+  },
   "testMatch": ["**/__tests__/**/*.test.ts"],
   "testPathIgnorePatterns": ["/node_modules/", "/dist/"],
   "modulePathIgnorePatterns": ["<rootDir>/dist/"],
   "moduleFileExtensions": ["ts", "js"],
   "setupFiles": ["<rootDir>/src/__tests__/jest.env.ts"],
-  "globalSetup": "<rootDir>/src/__tests__/globalSetup.ts",
-  "globalTeardown": "<rootDir>/src/__tests__/globalTeardown.ts"
+  "coverageDirectory": "coverage",
+  "coverageReporters": ["json", "text-summary"]
 }
