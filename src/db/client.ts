@@ -1,184 +1,194 @@
-import { Pool, type PoolConfig } from 'pg';
-import { getEnv, getDirectDatabaseUrl } from '../config/env';
-import cache from '../cache';
+import { Client, Pool, type PoolConfig } from 'pg';
+import type { LruCache } from '../cache';
+import { getEnv, type AppEnv } from '../config/env';
+import { logger } from '../utils/logger';
 
-export type PoolEnv = Pick<
-  AppEnv,
-  'DATABASE_URL' | 'DB_MAX_CONNECTIONS' | 'DB_IDLE_TIMEOUT_MS' | 'DB_CONNECTION_TIMEOUT_MS'
->;
+export type PoolEnv = Pick<AppEnv, 'DB_MAX_CONNECTIONS' | 'DB_IDLE_TIMEOUT_MS' | 'DB_CONNECTION_TIMEOUT_MS'>;
 
-const poolConfig: PoolConfig = {
-  connectionString: env.DATABASE_URL,
-  max: env.DB_MAX_CONNECTIONS,
-  idleTimeoutMillis: env.DB_IDLE_TIMEOUT_MS,
-  connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT_MS,
-};
+/** Error text safe to log: connection strings may contain credentials. */
+function redactError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  return message.replace(/postgres(ql)?:\/\/\S+/gi, 'postgres://[redacted]');
+}
 
-const pool = new Pool(poolConfig);
+export function createPool(connectionString: string, env: PoolEnv, extra: PoolConfig = {}): Pool {
+  const created = new Pool({
+    connectionString,
+    max: env.DB_MAX_CONNECTIONS,
+    idleTimeoutMillis: env.DB_IDLE_TIMEOUT_MS,
+    connectionTimeoutMillis: env.DB_CONNECTION_TIMEOUT_MS,
+    ...extra,
+  });
+  // Without a listener, an idle backend being terminated (failover, restart)
+  // is an unhandled 'error' event and crashes the process.
+  created.on('error', (err) => logger.warn('Idle database client error', { error: redactError(err) }));
+  return created;
+}
+
+let defaultPool: Pool | null = null;
+
+function getDefaultPool(): Pool {
+  if (!defaultPool) {
+    const env = getEnv();
+    defaultPool = createPool(env.DATABASE_URL, env);
+  }
+  return defaultPool;
+}
+
+/**
+ * Process-wide pool for CLIs and module-level helpers; the API and the indexer
+ * get theirs from `src/container.ts`. It is created on first use, so importing
+ * this module needs no environment.
+ */
+const pool: Pool = new Proxy({} as Pool, {
+  get(_target, property) {
+    const target = getDefaultPool();
+    const value: unknown = Reflect.get(target, property, target);
+    return typeof value === 'function' ? (value.bind(target) as unknown) : value;
+  },
+});
 
 export default pool;
+
+/** End the process-wide pool, if it was ever used. The next query opens a new one. */
+export async function closeDefaultPool(): Promise<void> {
+  const current = defaultPool;
+  defaultPool = null;
+  await current?.end();
+}
+
+/** Retry `SELECT 1` with exponential backoff until the database answers or `timeoutMs` passes. */
+export async function waitForDatabase(
+  db: Pick<Pool, 'query'>,
+  options: { timeoutMs: number; maxDelayMs: number }
+): Promise<void> {
+  const deadline = Date.now() + options.timeoutMs;
+  for (let delay = 50; ; delay = Math.min(delay * 2, options.maxDelayMs)) {
+    try {
+      await db.query('SELECT 1');
+      return;
+    } catch (err) {
+      if (Date.now() + delay >= deadline) {
+        throw new Error(`Database not reachable within ${options.timeoutMs} ms: ${redactError(err)}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
 
 const CACHE_INVALIDATE_CHANNEL = 'cache_invalidate';
 
 const RECONNECT_BASE_DELAY_MS = 500;
-const RECONNECT_MAX_DELAY_MS = 30000;
+const RECONNECT_MAX_DELAY_MS = 30_000;
 
-let listenClient: Client | null = null;
-let listenStarted = false;
-let listenDown = false;
-let reconnectAttempts = 0;
-let reconnectTimer: NodeJS.Timeout | null = null;
-let shuttingDown = false;
+export interface CacheInvalidationOptions {
+  /**
+   * LISTEN is session state: this must be a direct connection, never a
+   * transaction-mode PgBouncer (see docs/database-connections.md).
+   */
+  connectionString: string;
+  cache: Pick<LruCache, 'invalidateTag' | 'flush'>;
+}
+
+export interface CacheInvalidationListener {
+  start(): void;
+  stop(): Promise<void>;
+  /** Whether LISTEN is active. While it is not, staleness is bounded by the cache TTL. */
+  isUp(): boolean;
+}
 
 /**
- * Whether the dedicated LISTEN connection is currently up.
- * When false, the cache falls back to TTL-based expiry.
+ * Applies `cache_invalidate` notifications to a cache over a dedicated,
+ * auto-reconnecting connection.
  */
-export function isListenUp(): boolean {
-  return listenStarted && !listenDown && listenClient !== null;
-}
+export function createCacheInvalidationListener(
+  options: CacheInvalidationOptions
+): CacheInvalidationListener {
+  const { connectionString, cache } = options;
+  let running = false;
+  let up = false;
+  let attempts = 0;
+  let client: Client | null = null;
+  let reconnectTimer: NodeJS.Timeout | null = null;
 
-function parseTags(payload: string | undefined): string[] {
-  if (!payload) {
-    return [];
+  function handleNotification(payload: string | undefined): void {
+    const tags = (payload ?? '')
+      .split(',')
+      .map((tag) => tag.trim())
+      .filter((tag) => tag.length > 0);
+    // An empty payload means "invalidate everything".
+    if (tags.length === 0) cache.flush();
+    for (const tag of tags) cache.invalidateTag(tag);
   }
-  return payload
-    .split(',')
-    .map((tag) => tag.trim())
-    .filter((tag) => tag.length > 0);
-}
 
-function handleNotification(payload: string | undefined): void {
-  const tags = parseTags(payload);
-  if (tags.length === 0) {
-    // Empty payload means "invalidate everything".
-    cache.flush();
-    return;
-  }
-  for (const tag of tags) {
-    cache.invalidateTag(tag);
-  }
-}
-
-function scheduleReconnect(): void {
-  if (shuttingDown || reconnectTimer) {
-    return;
-  }
-  const delay = Math.min(
-    RECONNECT_BASE_DELAY_MS * 2 ** reconnectAttempts,
-    RECONNECT_MAX_DELAY_MS,
-  );
-  reconnectAttempts += 1;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    void connectListener();
-  }, delay);
-  // Do not keep the process alive solely for reconnects.
-  if (typeof reconnectTimer.unref === 'function') {
+  function discard(broken: Client): void {
+    if (client !== broken) return;
+    client = null;
+    up = false;
+    void closeQuietly(broken);
+    if (!running) return;
+    const delay = Math.min(RECONNECT_BASE_DELAY_MS * 2 ** attempts, RECONNECT_MAX_DELAY_MS);
+    attempts += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, delay);
+    // Do not keep the process alive solely for reconnects.
     reconnectTimer.unref();
   }
-}
 
-function markDown(client: Client): void {
-  if (listenClient !== client) {
-    return;
-  }
-  listenDown = true;
-  listenClient = null;
-  try {
-    client.removeAllListeners();
-    void client.end().catch(() => {
-      /* ignore */
+  async function connect(): Promise<void> {
+    const current = new Client({ connectionString });
+    client = current;
+    current.on('notification', (msg) => {
+      if (msg.channel === CACHE_INVALIDATE_CHANNEL) handleNotification(msg.payload);
     });
-  } catch {
-    /* ignore */
-  }
-  scheduleReconnect();
-}
-
-async function connectListener(): Promise<void> {
-  if (shuttingDown) {
-    return;
-  }
-
-  // LISTEN is session state: it must use a direct connection, never a
-  // transaction-mode PgBouncer (see docs/database-connections.md).
-  const client = new Client({ connectionString: getDirectDatabaseUrl(env) });
-  listenClient = client;
-
-  client.on('notification', (msg) => {
-    if (msg.channel === CACHE_INVALIDATE_CHANNEL) {
-      handleNotification(msg.payload);
-    }
-  });
-
-  client.on('error', () => {
-    markDown(client);
-  });
-
-  client.on('end', () => {
-    markDown(client);
-  });
-
-  try {
-    await client.connect();
-    await client.query(`LISTEN ${CACHE_INVALIDATE_CHANNEL}`);
-    if (listenClient !== client) {
-      // Was torn down while connecting.
-      return;
-    }
-    listenDown = false;
-    reconnectAttempts = 0;
-    // Flush on (re)connect to avoid serving entries that may have gone
-    // stale while the LISTEN connection was down.
-    cache.flush();
-  } catch {
-    markDown(client);
-  }
-}
-
-/**
- * Start the dedicated LISTEN connection used for cache invalidation.
- * Safe to call multiple times; only the first call has an effect.
- */
-export function startCacheInvalidationListener(): void {
-  if (listenStarted || shuttingDown) {
-    return;
-  }
-  listenStarted = true;
-  void connectListener();
-}
-
-/**
- * Stop the LISTEN connection and cancel any pending reconnect.
- */
-export async function stopCacheInvalidationListener(): Promise<void> {
-  shuttingDown = true;
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  const client = listenClient;
-  listenClient = null;
-  listenDown = true;
-  if (client) {
+    current.on('error', () => discard(current));
+    current.on('end', () => discard(current));
     try {
-      client.removeAllListeners();
-      await client.end();
+      await current.connect();
+      await current.query(`LISTEN ${CACHE_INVALIDATE_CHANNEL}`);
+      if (client !== current) return;
+      up = true;
+      attempts = 0;
+      // Notifications sent while disconnected are lost, so nothing cached can be trusted.
+      cache.flush();
     } catch {
-      /* ignore */
+      discard(current);
     }
+  }
+
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      void connect();
+    },
+    async stop() {
+      running = false;
+      up = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      const current = client;
+      client = null;
+      if (current) await closeQuietly(current);
+    },
+    isUp: () => up,
+  };
+}
+
+async function closeQuietly(client: Client): Promise<void> {
+  client.removeAllListeners();
+  // The socket can still fail while closing.
+  client.on('error', () => undefined);
+  try {
+    await client.end();
+  } catch {
+    /* already closed */
   }
 }
 
-/**
- * Publish a NOTIFY message on the cache invalidation channel.
- * `tags` are joined with commas; an empty list invalidates everything.
- */
-export async function publishCacheInvalidation(tags: string[]): Promise<void> {
-  const payload = tags.join(',');
-  await pool.query('SELECT pg_notify($1, $2)', [
-    CACHE_INVALIDATE_CHANNEL,
-    payload,
-  ]);
+/** Invalidate `tags` in every process that listens; an empty list invalidates everything. */
+export async function publishCacheInvalidation(db: Pick<Pool, 'query'>, tags: string[]): Promise<void> {
+  await db.query('SELECT pg_notify($1, $2)', [CACHE_INVALIDATE_CHANNEL, tags.join(',')]);
 }

@@ -1,40 +1,47 @@
-import { Request, Response } from 'express';
+import type { RequestHandler } from 'express';
 import * as portfolioService from '../services/portfolio';
-import { stellarAddressSchema } from '../validation/schemas';
-import { badRequest, notFound } from '../http/errors';
-import { validateManifest } from '../validation/manifest';
+import type { PortfolioService } from '../services/portfolio';
+import { resolveUrl, type IpfsService } from '../services/ipfs';
+import { atLedgerQuerySchema, stellarAddressSchema } from '../validation/schemas';
+import { notFound } from '../http/errors';
+import { parseOrBadRequest } from '../http/parse';
+import { conditionalGet, NO_CACHE, resourceEtag, type CachePolicy } from '../middleware/conditionalGet';
 
-export const getByAddress = async (req: Request, res: Response): Promise<void> => {
-  const address = req.params.address;
-  if (typeof address !== 'string') throw badRequest('Invalid address');
+export interface PortfolioController {
+  getByAddress: RequestHandler;
+  getMetadata: RequestHandler;
+}
 
-  const parsed = stellarAddressSchema.safeParse(address);
-  if (!parsed.success) {
-    const firstError = parsed.error.errors[0];
-    throw badRequest(firstError ? firstError.message : 'Invalid address');
-  }
+export function createPortfolioController(
+  service: PortfolioService,
+  ipfs: Pick<IpfsService, 'resolveUrl'> = { resolveUrl },
+  cachePolicy: CachePolicy = NO_CACHE
+): PortfolioController {
+  return {
+    async getByAddress(req, res) {
+      const address = parseOrBadRequest(stellarAddressSchema, req.params['address']);
+      const { atLedger } = parseOrBadRequest(atLedgerQuerySchema, req.query ?? {});
 
-  const ledgerParsed = atLedgerSchema.safeParse(req.query.atLedger);
-  if (!ledgerParsed.success) throw badRequest(ledgerParsed.error.errors[0].message);
+      const portfolio = await (atLedger === undefined
+        ? service.getPortfolio(address)
+        : service.getPortfolio(address, atLedger));
+      if (!portfolio) throw notFound('Portfolio not found');
+      if (conditionalGet(resourceEtag(portfolio.updatedAt), portfolio.updatedAt, req, res, cachePolicy)) {
+        return;
+      }
+      res.json(portfolio);
+    },
 
-  const atLedger = ledgerParsed.data;
+    /** ERC-721 metadata; the contract keys portfolios by owner, so the token id is the owner address. */
+    async getMetadata(req, res) {
+      const owner = parseOrBadRequest(stellarAddressSchema, req.params['tokenId']);
+      const portfolio = await service.getPortfolio(owner);
+      if (!portfolio) throw notFound('Token not found');
+      const image = portfolio.ipfsCid === null ? null : await ipfs.resolveUrl(portfolio.ipfsCid);
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      res.json(portfolioService.portfolioMetadata(portfolio, image));
+    },
+  };
+}
 
-  if (atLedger !== undefined) {
-    const result = await portfolioService.getPortfolioAtLedger(parsed.data, atLedger);
-    if (result === null) throw notFound('Portfolio not found');
-    if (result === 'out_of_range') {
-      throw badRequest(
-        `atLedger ${atLedger} is outside the indexed ledger range`,
-      );
-    }
-    res.json(result);
-    return;
-  }
-
-  const portfolio = res.locals?.network
-    ? await portfolioService.getPortfolio(parsed.data, res.locals.network)
-    : await portfolioService.getPortfolio(parsed.data);
-  if (!portfolio) throw notFound('Portfolio not found');
-  conditionalGet(resourceEtag(portfolio.updatedAt), portfolio.updatedAt, req, res);
-  res.json(portfolio);
-};
+export const { getByAddress, getMetadata } = createPortfolioController(portfolioService);

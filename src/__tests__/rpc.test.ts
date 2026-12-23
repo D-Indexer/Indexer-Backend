@@ -20,14 +20,14 @@ describe('rpc client', () => {
   it('sends one filter for multiple contracts', async () => {
     const fetchImpl = jest.fn().mockResolvedValue(jsonResponse(ok));
     await client(fetchImpl).getEvents({ contractIds: ['CONE', 'CTWO'], limit: 50, cursor: 'cur' });
-    const body = JSON.parse(fetchImpl.mock.calls[0][1].body);
+    const body = JSON.parse(fetchImpl.mock.calls[0]?.[1].body);
     expect(body.params.filters).toEqual([{ type: 'contract', contractIds: ['CONE', 'CTWO'] }]);
   });
   it('sends a contract-filtered getEvents request', async () => {
     const fetchImpl = jest.fn().mockResolvedValue(jsonResponse(ok));
     await client(fetchImpl).getEvents({ contractId: 'CABC', limit: 50, cursor: 'cur' });
 
-    const body = JSON.parse(fetchImpl.mock.calls[0][1].body);
+    const body = JSON.parse(fetchImpl.mock.calls[0]?.[1].body);
     expect(body.method).toBe('getEvents');
     expect(body.params).toEqual({
       filters: [{ type: 'contract', contractIds: ['CABC'] }],

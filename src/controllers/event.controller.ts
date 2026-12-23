@@ -1,27 +1,29 @@
-import { Request, Response } from 'express';
-import * as eventService from '../services/event';
-import { asyncHandler } from '../middleware/asyncHandler';
+import type { RequestHandler } from 'express';
+import type { EventService } from '../services/event';
 import { badRequest, notFound } from '../http/errors';
+import { parseOrBadRequest } from '../http/parse';
 import { eventIdSchema, eventListQuerySchema } from '../validation/schemas';
 
-export const list = asyncHandler(async (req: Request, res: Response) => {
-  const parsed = eventListQuerySchema.safeParse(req.query);
-  if (!parsed.success) throw badRequest(parsed.error.errors[0].message);
+export interface EventController {
+  list: RequestHandler;
+  getOne: RequestHandler;
+}
 
-  const { fromLedger, toLedger } = parsed.data;
-  if (fromLedger !== undefined && toLedger !== undefined && fromLedger > toLedger) {
-    throw badRequest('fromLedger must be less than or equal to toLedger');
-  }
+export function createEventController(service: EventService): EventController {
+  return {
+    async list(req, res) {
+      const query = parseOrBadRequest(eventListQuerySchema, req.query);
+      const { fromLedger, toLedger } = query;
+      if (fromLedger !== undefined && toLedger !== undefined && fromLedger > toLedger) {
+        throw badRequest('fromLedger must be less than or equal to toLedger');
+      }
+      res.json(await service.listEvents(query));
+    },
 
-  const page = await eventService.listEvents(parsed.data);
-  res.json(page);
-});
-
-export const getOne = asyncHandler(async (req: Request, res: Response) => {
-  const parsed = eventIdSchema.safeParse(req.params.id);
-  if (!parsed.success) throw badRequest(parsed.error.errors[0].message);
-
-  const event = await eventService.getEvent(parsed.data);
-  if (!event) throw notFound('Event not found');
-  res.json(event);
-});
+    async getOne(req, res) {
+      const event = await service.getEvent(parseOrBadRequest(eventIdSchema, req.params['id']));
+      if (!event) throw notFound('Event not found');
+      res.json(event);
+    },
+  };
+}

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { StrKey, MuxedAccount } from '@stellar/stellar-sdk';
+import { StrKey, MuxedAccount } from '@stellar/stellar-base';
+import { parseCid } from '../services/cid';
 
 /**
  * Validates a Stellar address using the SDK's checksum-verified strkey decoder.
@@ -59,7 +60,7 @@ export const addressLookupSchema = z.object({
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: [index],
-            message: parsed.error.errors[0].message,
+            message: parsed.error.errors[0]?.message ?? 'Invalid Stellar address',
           });
         }
       });
@@ -102,175 +103,83 @@ export const uploadFileSchema = z.object({
 });
 
 /**
- * `?atLedger=` query parameter: a non-negative integer ledger sequence.
- * Accepts a string (as it arrives from the query string) or a number.
+ * `?atLedger=` value: a non-negative integer ledger sequence, or undefined when
+ * the parameter is absent. Accepts a string (as it arrives in the query) or a number.
  */
-export const atLedgerQuerySchema = z
-  .union([z.string(), z.number()])
-  .transform((v) => (typeof v === 'number' ? v : v.trim()))
-  .refine((v) => typeof v === 'number' || /^\d+$/.test(v), 'atLedger must be a non-negative integer')
-  .transform((v) => (typeof v === 'number' ? v : Number(v)))
-  .refine((n) => Number.isSafeInteger(n) && n >= 0, 'atLedger must be a non-negative integer');
+export const atLedgerSchema = z
+  .union([z.string(), z.number()], {
+    errorMap: () => ({ message: 'atLedger must be a non-negative integer' }),
+  })
+  .refine((v) => typeof v === 'number' || /^\d+$/.test(v.trim()), 'atLedger must be a non-negative integer')
+  .transform(Number)
+  .refine((n) => Number.isSafeInteger(n) && n >= 0, 'atLedger must be a non-negative integer')
+  .optional();
+
+/** The query string of the endpoints that take `?atLedger=`. */
+export const atLedgerQuerySchema = z.object({ atLedger: atLedgerSchema });
+
+/** `?includeHistorical=true` on the by-CID portfolio lookup. */
+export const byCidQuerySchema = z.object({
+  includeHistorical: z
+    .enum(['true', 'false'], { message: 'includeHistorical must be true or false' })
+    .optional()
+    .transform((v) => v === 'true'),
+});
+
+/** Contract event topics the indexer decodes (see src/indexer/decode.ts). */
+export const EVENT_TOPICS = [
+  'init',
+  'adm_add',
+  'adm_rm',
+  'folder_cl',
+  'tmpl_reg',
+  'tmpl_set',
+  'port_mint',
+  'port_upd',
+  'port_xfer',
+] as const;
+
+export const EVENT_STATUSES = ['applied', 'ignored', 'rejected', 'orphaned'] as const;
+
+const ledgerSchema = z
+  .string()
+  .regex(/^\d+$/, 'Ledger must be a number')
+  .transform(Number)
+  .refine((n) => n <= 0xffffffff, 'Ledger must be at most 4294967295');
+
+/** `cursor` is the opaque `nextCursor` from a previous page: `<ledger>:<id>`. */
+export const eventCursorSchema = z
+  .string()
+  .regex(/^\d+:[^:]+$/, 'Invalid cursor')
+  .transform((value) => {
+    const [ledger = '', id = ''] = value.split(':');
+    return { ledger: Number(ledger), id };
+  });
+
+export const eventListQuerySchema = z.object({
+  topic: z.enum(EVENT_TOPICS, { message: 'Unsupported topic' }).optional(),
+  owner: stellarAddressSchema.optional(),
+  status: z.enum(EVENT_STATUSES, { message: 'Unsupported status' }).optional(),
+  fromLedger: ledgerSchema.optional(),
+  toLedger: ledgerSchema.optional(),
+  limit: z
+    .string()
+    .regex(/^\d+$/, 'Limit must be a number')
+    .transform(Number)
+    .refine((n) => n >= 1 && n <= 100, 'Limit must be between 1 and 100')
+    .optional(),
+  cursor: eventCursorSchema.optional(),
+});
+
+export const eventIdSchema = z
+  .string()
+  .trim()
+  .min(1, 'Event ID is required')
+  .max(128, 'Event ID is too long');
 
 // ---------------------------------------------------------------------------
-// CID validation / normalisation (CIDv0 + CIDv1)
+// CID validation (CIDv0 + CIDv1); parsing lives in src/services/cid.ts
 // ---------------------------------------------------------------------------
-
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-const BASE32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
-
-const BASE58_MAP: Record<string, number> = {};
-for (let i = 0; i < BASE58_ALPHABET.length; i++) BASE58_MAP[BASE58_ALPHABET[i]] = i;
-
-const BASE32_MAP: Record<string, number> = {};
-for (let i = 0; i < BASE32_ALPHABET.length; i++) BASE32_MAP[BASE32_ALPHABET[i]] = i;
-
-function base58Decode(input: string): Uint8Array | null {
-  if (input.length === 0) return null;
-  let zeros = 0;
-  while (zeros < input.length && input[zeros] === '1') zeros++;
-  const bytes: number[] = [];
-  for (let i = zeros; i < input.length; i++) {
-    const val = BASE58_MAP[input[i]];
-    if (val === undefined) return null;
-    let carry = val;
-    for (let j = 0; j < bytes.length; j++) {
-      carry += bytes[j] * 58;
-      bytes[j] = carry & 0xff;
-      carry >>= 8;
-    }
-    while (carry > 0) {
-      bytes.push(carry & 0xff);
-      carry >>= 8;
-    }
-  }
-  const out = new Uint8Array(zeros + bytes.length);
-  for (let i = 0; i < bytes.length; i++) out[zeros + i] = bytes[bytes.length - 1 - i];
-  return out;
-}
-
-function base32Decode(input: string): Uint8Array | null {
-  if (input.length === 0) return null;
-  let bits = 0;
-  let value = 0;
-  const out: number[] = [];
-  for (const ch of input) {
-    const val = BASE32_MAP[ch];
-    if (val === undefined) return null;
-    value = (value << 5) | val;
-    bits += 5;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push((value >> bits) & 0xff);
-    }
-  }
-  return new Uint8Array(out);
-}
-
-function base32Encode(bytes: Uint8Array): string {
-  let bits = 0;
-  let value = 0;
-  let out = '';
-  for (const byte of bytes) {
-    value = (value << 8) | byte;
-    bits += 8;
-    while (bits >= 5) {
-      bits -= 5;
-      out += BASE32_ALPHABET[(value >> bits) & 0x1f];
-    }
-  }
-  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 0x1f];
-  return out;
-}
-
-function base58Encode(bytes: Uint8Array): string {
-  let zeros = 0;
-  while (zeros < bytes.length && bytes[zeros] === 0) zeros++;
-  const digits: number[] = [];
-  for (let i = zeros; i < bytes.length; i++) {
-    let carry = bytes[i];
-    for (let j = 0; j < digits.length; j++) {
-      carry += digits[j] << 8;
-      digits[j] = carry % 58;
-      carry = (carry / 58) | 0;
-    }
-    while (carry > 0) {
-      digits.push(carry % 58);
-      carry = (carry / 58) | 0;
-    }
-  }
-  let out = '1'.repeat(zeros);
-  for (let i = digits.length - 1; i >= 0; i--) out += BASE58_ALPHABET[digits[i]];
-  return out;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (const b of bytes) out += b.toString(16).padStart(2, '0');
-  return out;
-}
-
-const CIDV0_REGEX = /^Qm[1-9A-HJ-NP-Za-km-z]{44}$/;
-const CIDV1_REGEX = /^b[a-z2-7]+$/;
-
-interface ParsedCid {
-  version: 0 | 1;
-  /** Multihash bytes (code + length + digest). */
-  multihash: Uint8Array;
-  /** Canonical CIDv1 base32 string. */
-  canonical: string;
-  /** Hex of the multihash digest, used as the normalised lookup key. */
-  digestHex: string;
-}
-
-function parseCid(input: string): ParsedCid | null {
-  const cid = input.trim();
-  if (cid.length === 0) return null;
-
-  // CIDv0: base58btc-encoded sha2-256 multihash, always starts with "Qm".
-  if (CIDV0_REGEX.test(cid)) {
-    const multihash = base58Decode(cid);
-    if (!multihash || multihash.length !== 34) return null;
-    if (multihash[0] !== 0x12 || multihash[1] !== 0x20) return null;
-    const digest = multihash.subarray(2);
-    const v1Bytes = new Uint8Array(2 + multihash.length);
-    v1Bytes[0] = 0x01; // CIDv1
-    v1Bytes[1] = 0x70; // dag-pb
-    v1Bytes.set(multihash, 2);
-    return {
-      version: 0,
-      multihash,
-      canonical: 'b' + base32Encode(v1Bytes),
-      digestHex: bytesToHex(digest),
-    };
-  }
-
-  // CIDv1: multibase base32 (lowercase, prefix "b").
-  if (CIDV1_REGEX.test(cid)) {
-    const bytes = base32Decode(cid.slice(1));
-    if (!bytes || bytes.length < 4) return null;
-    if (bytes[0] !== 0x01) return null; // must be CIDv1
-    // Skip the codec varint.
-    let idx = 1;
-    while (idx < bytes.length && (bytes[idx] & 0x80) !== 0) idx++;
-    idx++;
-    if (idx >= bytes.length) return null;
-    const multihash = bytes.subarray(idx);
-    if (multihash.length < 2) return null;
-    // Multihash code varint (we only support sha2-256 = 0x12).
-    if (multihash[0] !== 0x12 || multihash[1] !== 0x20) return null;
-    if (multihash.length !== 34) return null;
-    const digest = multihash.subarray(2);
-    return {
-      version: 1,
-      multihash,
-      canonical: 'b' + base32Encode(bytes),
-      digestHex: bytesToHex(digest),
-    };
-  }
-
-  return null;
-}
 
 /**
  * CID schema: validates a CIDv0 or CIDv1 string and normalises it.
@@ -282,16 +191,15 @@ export const cidSchema = z
   .trim()
   .min(1, 'CID is required')
   .max(128, 'CID is too long')
-  .superRefine((value, ctx) => {
-    if (!parseCid(value)) {
+  .transform((value, ctx) => {
+    const parsed = parseCid(value);
+    if (!parsed) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Invalid CID (expected CIDv0 or CIDv1)',
       });
+      return z.NEVER;
     }
-  })
-  .transform((value) => {
-    const parsed = parseCid(value)!;
     return {
       input: value,
       version: parsed.version,
@@ -299,20 +207,6 @@ export const cidSchema = z
       digestHex: parsed.digestHex,
     };
   });
-
-export type ParsedCid = z.infer<typeof cidSchema>;
-
-/** Normalise a CID to its canonical CIDv1 base32 form, or null if invalid. */
-export function normaliseCid(value: string): string | null {
-  const parsed = parseCid(value);
-  return parsed ? parsed.canonical : null;
-}
-
-/** Normalised lookup key (hex digest) for a CID, or null if invalid. */
-export function cidLookupKey(value: string): string | null {
-  const parsed = parseCid(value);
-  return parsed ? parsed.digestHex : null;
-}
 
 // ---------------------------------------------------------------------------
 // Keyset pagination (limit + cursor)
@@ -341,10 +235,7 @@ export const keysetPaginationSchema = z.object({
     .max(512, 'cursor is too long')
     .optional()
     .transform((v) => (v === undefined || v === '' ? undefined : v))
-    .refine(
-      (v) => v === undefined || /^[A-Za-z0-9_-]+$/.test(v),
-      'cursor must be a valid pagination token',
-    ),
+    .refine((v) => v === undefined || /^[A-Za-z0-9_-]+$/.test(v), 'cursor must be a valid pagination token'),
 });
 
 export type KeysetPagination = z.infer<typeof keysetPaginationSchema>;
@@ -357,10 +248,10 @@ export function encodeCursor(parts: Array<string | number>): string {
 /** Decode a keyset cursor; returns null when malformed. */
 export function decodeCursor(cursor: string): Array<string | number> | null {
   try {
-    const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
     if (!Array.isArray(parsed)) return null;
     if (!parsed.every((p) => typeof p === 'string' || typeof p === 'number')) return null;
-    return parsed;
+    return parsed as Array<string | number>;
   } catch {
     return null;
   }

@@ -1,4 +1,7 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { Client } from 'pg';
+import pool, { closeDefaultPool } from '../db/client';
+import { resetEnvCacheForTests } from '../config/env';
+import { describeDb, waitFor } from './testUtils';
 
 /**
  * Tests for src/db/client.ts
@@ -10,36 +13,15 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
  * The Postgres-backed tests are skipped when no test database is configured.
  */
 
-const TEST_DATABASE_URL =
-  process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL ?? '';
+const TEST_DATABASE_URL = process.env['TEST_DATABASE_URL'] ?? '';
 
-const hasDatabase = TEST_DATABASE_URL.length > 0;
-
-describe.skipIf(!hasDatabase)('db client idle error handling (#224)', () => {
-  let pg: typeof import('pg');
-  let clientModule: typeof import('../db/client');
-
-  beforeAll(async () => {
-    pg = await import('pg');
-    clientModule = await import('../db/client');
+describeDb('db client idle error handling (#224)', () => {
+  beforeAll(() => {
+    process.env['DATABASE_URL'] = TEST_DATABASE_URL;
+    resetEnvCacheForTests();
   });
 
-  afterEach(async () => {
-    // Best-effort cleanup between tests.
-    try {
-      await clientModule.closeDb?.();
-    } catch {
-      // ignore
-    }
-  });
-
-  afterAll(async () => {
-    try {
-      await clientModule.closeDb?.();
-    } catch {
-      // ignore
-    }
-  });
+  afterEach(closeDefaultPool);
 
   it('survives pg_terminate_backend on idle backends and serves the next query', async () => {
     const unhandled: unknown[] = [];
@@ -51,12 +33,12 @@ describe.skipIf(!hasDatabase)('db client idle error handling (#224)', () => {
 
     try {
       // Warm the pool so at least one idle client exists.
-      const first = await clientModule.query('SELECT 1 AS ok');
+      const first = await pool.query('SELECT 1 AS ok');
       expect(first.rows[0]).toEqual({ ok: 1 });
 
       // Terminate every idle backend belonging to this database, excluding
       // our own admin connection.
-      const admin = new pg.Client({ connectionString: TEST_DATABASE_URL });
+      const admin = new Client({ connectionString: TEST_DATABASE_URL });
       await admin.connect();
       try {
         await admin.query(
@@ -64,17 +46,17 @@ describe.skipIf(!hasDatabase)('db client idle error handling (#224)', () => {
              FROM pg_stat_activity
             WHERE datname = current_database()
               AND pid <> pg_backend_pid()
-              AND state = 'idle'`,
+              AND state = 'idle'`
         );
       } finally {
         await admin.end();
       }
 
-      // Give the pool a moment to observe the terminated sockets.
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      // Wait for the pool to observe the terminated socket and drop the client.
+      await waitFor(() => pool.totalCount === 0);
 
       // The next query must succeed (pool discards dead clients and reconnects).
-      const second = await clientModule.query('SELECT 2 AS ok');
+      const second = await pool.query('SELECT 2 AS ok');
       expect(second.rows[0]).toEqual({ ok: 2 });
 
       // No unhandled errors should have escaped.
@@ -94,25 +76,25 @@ describe.skipIf(!hasDatabase)('db client idle error handling (#224)', () => {
     process.on('uncaughtException', onUnhandled);
 
     try {
-      const admin = new pg.Client({ connectionString: TEST_DATABASE_URL });
+      const admin = new Client({ connectionString: TEST_DATABASE_URL });
       await admin.connect();
       try {
         for (let i = 0; i < 3; i += 1) {
-          await clientModule.query('SELECT 1');
+          await pool.query('SELECT 1');
           await admin.query(
             `SELECT pg_terminate_backend(pid)
                FROM pg_stat_activity
               WHERE datname = current_database()
                 AND pid <> pg_backend_pid()
-                AND state = 'idle'`,
+                AND state = 'idle'`
           );
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          await waitFor(() => pool.totalCount === 0);
         }
       } finally {
         await admin.end();
       }
 
-      const result = await clientModule.query('SELECT 42 AS ok');
+      const result = await pool.query('SELECT 42 AS ok');
       expect(result.rows[0]).toEqual({ ok: 42 });
       expect(unhandled).toEqual([]);
     } finally {
@@ -149,9 +131,7 @@ interface ReadPoolSelection {
  * Mirrors the selection logic in src/db/client.ts. Kept here as a pure helper
  * so the tests do not depend on module-level pool state.
  */
-async function selectReadPool(
-  opts: ReadPoolSelectionOptions,
-): Promise<ReadPoolSelection> {
+async function selectReadPool(opts: ReadPoolSelectionOptions): Promise<ReadPoolSelection> {
   if (!opts.hasReadUrl) {
     return { pool: 'primary', reason: 'no-read-url' };
   }
@@ -176,7 +156,7 @@ async function selectReadPool(
 
 describe('read pool selection (#223)', () => {
   it('uses the primary when DATABASE_READ_URL is not configured', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 0);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 0);
 
     const result = await selectReadPool({
       hasReadUrl: false,
@@ -190,7 +170,7 @@ describe('read pool selection (#223)', () => {
   });
 
   it('uses the replica when configured and lag is within bounds', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 50);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 50);
 
     const result = await selectReadPool({
       hasReadUrl: true,
@@ -203,7 +183,7 @@ describe('read pool selection (#223)', () => {
   });
 
   it('falls back to the primary when the replica lag exceeds the threshold', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 5000);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 5000);
 
     const result = await selectReadPool({
       hasReadUrl: true,
@@ -215,7 +195,7 @@ describe('read pool selection (#223)', () => {
   });
 
   it('falls back to the primary when the lag probe returns null (unknown)', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => null);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => null);
 
     const result = await selectReadPool({
       hasReadUrl: true,
@@ -227,8 +207,8 @@ describe('read pool selection (#223)', () => {
   });
 
   it('honours minLedger read-your-writes when the replica is caught up', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 10);
-    const replicaLedgerProbe = vi.fn<ReplicaLedgerProbe>(async () => 100);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 10);
+    const replicaLedgerProbe = jest.fn<ReturnType<ReplicaLedgerProbe>, []>(async () => 100);
 
     const result = await selectReadPool({
       hasReadUrl: true,
@@ -243,8 +223,8 @@ describe('read pool selection (#223)', () => {
   });
 
   it('falls back to the primary when the replica is behind minLedger', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 10);
-    const replicaLedgerProbe = vi.fn<ReplicaLedgerProbe>(async () => 90);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 10);
+    const replicaLedgerProbe = jest.fn<ReturnType<ReplicaLedgerProbe>, []>(async () => 90);
 
     const result = await selectReadPool({
       hasReadUrl: true,
@@ -258,8 +238,8 @@ describe('read pool selection (#223)', () => {
   });
 
   it('falls back to the primary when the replica ledger is unknown', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 10);
-    const replicaLedgerProbe = vi.fn<ReplicaLedgerProbe>(async () => null);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 10);
+    const replicaLedgerProbe = jest.fn<ReturnType<ReplicaLedgerProbe>, []>(async () => null);
 
     const result = await selectReadPool({
       hasReadUrl: true,
@@ -273,8 +253,8 @@ describe('read pool selection (#223)', () => {
   });
 
   it('does not consult the replica ledger when minLedger is not provided', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 10);
-    const replicaLedgerProbe = vi.fn<ReplicaLedgerProbe>(async () => 0);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 10);
+    const replicaLedgerProbe = jest.fn<ReturnType<ReplicaLedgerProbe>, []>(async () => 0);
 
     const result = await selectReadPool({
       hasReadUrl: true,
@@ -288,8 +268,8 @@ describe('read pool selection (#223)', () => {
   });
 
   it('prefers lag check over ledger check (lagging replica short-circuits)', async () => {
-    const lagProbe = vi.fn<LagProbe>(async () => 5000);
-    const replicaLedgerProbe = vi.fn<ReplicaLedgerProbe>(async () => 100);
+    const lagProbe = jest.fn<ReturnType<LagProbe>, []>(async () => 5000);
+    const replicaLedgerProbe = jest.fn<ReturnType<ReplicaLedgerProbe>, []>(async () => 100);
 
     const result = await selectReadPool({
       hasReadUrl: true,

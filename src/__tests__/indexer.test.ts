@@ -1,10 +1,10 @@
-import { LedgerRangeError, EventSource, GetEventsResult } from '../indexer/rpc';
+import { resetEnvCacheForTests } from '../config/env';
+import { LedgerRangeError, type EventSource, type GetEventsResult } from '../indexer/rpc';
 import {
-  adaptiveDelay,
   backoffDelay,
   createIndexer,
   CursorInvalidError,
-  IndexerConfig,
+  type IndexerConfig,
   isValidCursor,
   ledgerFromCursor,
   pollOnce,
@@ -13,24 +13,27 @@ import {
 } from '../indexer/stellar';
 import { addr, makeEvent, OWNER, str, TESTNET_CONTRACT, testnetEvents, u32 } from './eventFixtures';
 import { cassetteSource, listCassettes } from './rpcCassette';
+import { waitFor } from './testUtils';
 
-type Call = { sql: string; params?: unknown[] };
+type Call = { sql: string; params?: unknown[] | undefined };
 
 /** Records every query; behaviour can be overridden per test. */
 function fakeDb(options: { state?: Record<string, string>; existingIds?: string[]; failOn?: RegExp } = {}) {
   const calls: Call[] = [];
   const existing = new Set(options.existingIds ?? []);
+  const state = new Map(Object.entries(options.state ?? {}));
   const query = jest.fn(async (sql: string, params?: unknown[]) => {
     calls.push({ sql, params });
     if (options.failOn?.test(sql)) throw new Error('connection terminated');
     if (sql.startsWith('SELECT key, value FROM indexer_state')) {
       return {
-        rows: Object.entries(options.state ?? {}).map(([key, value]) => ({ key, value })),
+        rows: [...state].map(([key, value]) => ({ key, value })),
         rowCount: 0,
       };
     }
+    if (sql.includes('INSERT INTO indexer_state')) state.set(String(params?.[0]), String(params?.[1]));
     if (sql.includes('INSERT INTO contract_events')) {
-      const id = (params as string[])[0];
+      const id = String(params?.[0]);
       if (existing.has(id)) return { rows: [], rowCount: 0 };
       existing.add(id);
       return { rows: [{ id }], rowCount: 1 };
@@ -71,12 +74,12 @@ describe('processPage', () => {
 
     const result = await processPage(db, TESTNET_CONTRACT, page());
 
-    expect(result).toEqual({ applied: 10, ignored: 0, rejected: 0, duplicates: 0 });
+    expect(result).toEqual({ applied: 10, ignored: 0, rejected: 0, duplicates: 0, orphaned: 0 });
     const order = sqls(calls);
     expect(order[0]).toBe('BEGIN');
     expect(order[order.length - 1]).toBe('COMMIT');
     const cursorWrite = calls.findIndex((c) => c.params?.[0] === 'cursor');
-    expect(calls[cursorWrite].params).toEqual(['cursor', 'next-cursor']);
+    expect(calls[cursorWrite]?.params).toEqual(['cursor', 'next-cursor']);
     expect(cursorWrite).toBeLessThan(order.length - 1);
     expect(client.release).toHaveBeenCalled();
   });
@@ -146,10 +149,20 @@ describe('processPage', () => {
 describe('portfolio ownership transfers', () => {
   const NEW_OWNER = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
 
+  beforeAll(() => {
+    process.env['PORTFOLIO_TRANSFERS_ENABLED'] = 'true';
+    resetEnvCacheForTests();
+  });
+
+  afterAll(() => {
+    delete process.env['PORTFOLIO_TRANSFERS_ENABLED'];
+    resetEnvCacheForTests();
+  });
+
   it('moves ownership and records history without losing portfolio data', async () => {
     const { db, calls } = fakeDb();
-    const mint = makeEvent('port_init', [addr(OWNER), str('bafyportfolio')]);
-    const transfer = makeEvent('port_xfer', [addr(OWNER), addr(NEW_OWNER), u32(1)]);
+    const mint = makeEvent('port_mint', [addr(OWNER), u32(1), str('bafyportfolio')]);
+    const transfer = makeEvent('port_xfer', [u32(1), addr(OWNER), addr(NEW_OWNER)]);
 
     const result = await processPage(db, TESTNET_CONTRACT, page([mint, transfer]));
 
@@ -190,11 +203,14 @@ describe('pollOnce', () => {
 
     await pollOnce({ db, rpc, config });
 
-    expect(rpc.getEvents).toHaveBeenCalledWith({
-      contractId: TESTNET_CONTRACT,
-      limit: 100,
-      startLedger: 100,
-    });
+    expect(rpc.getEvents).toHaveBeenCalledWith(
+      {
+        contractId: TESTNET_CONTRACT,
+        limit: 100,
+        startLedger: 100,
+      },
+      undefined
+    );
   });
 
   it('prefers the saved cursor, then a reset start ledger, then INDEXER_START_LEDGER', async () => {
@@ -225,12 +241,15 @@ describe('pollOnce', () => {
 
     await pollOnce({ db, rpc, config });
 
-    expect(rpc.getEvents).toHaveBeenCalledWith({
-      contractId: TESTNET_CONTRACT,
-      limit: 100,
-      startLedger: 5654242,
-    });
-    expect(calls.find((c) => c.params?.[0] === 'cursor')?.params).toEqual(['cursor', null]);
+    expect(rpc.getEvents).toHaveBeenCalledWith(
+      {
+        contractId: TESTNET_CONTRACT,
+        limit: 100,
+        startLedger: 5654242,
+      },
+      undefined
+    );
+    expect(calls.find((c) => c.params?.[0] === 'cursor')?.params).toEqual(['cursor']);
     const recovered = calls.find((c) => c.params?.[0] === 'cursor_recovered');
     expect(JSON.parse(recovered!.params![1] as string)).toMatchObject({
       invalidCursor: 'garbage',
@@ -274,11 +293,14 @@ describe('pollOnce', () => {
 
     await pollOnce({ db, rpc, config: { ...config, onRetentionGap: 'skip' } });
 
-    expect(rpc.getEvents).toHaveBeenLastCalledWith({
-      contractId: TESTNET_CONTRACT,
-      limit: 100,
-      startLedger: 100,
-    });
+    expect(rpc.getEvents).toHaveBeenLastCalledWith(
+      {
+        contractId: TESTNET_CONTRACT,
+        limit: 100,
+        startLedger: 100,
+      },
+      undefined
+    );
     const gap = calls.find((c) => c.params?.[0] === 'last_gap');
     expect(JSON.parse(gap!.params![1] as string)).toMatchObject({
       missedFrom: 50,
@@ -340,11 +362,14 @@ describe('pollOnce', () => {
 
     await pollOnce({ db, rpc, config: { ...config, startLedger: 5 } });
 
-    expect(rpc.getEvents).toHaveBeenLastCalledWith({
-      contractId: TESTNET_CONTRACT,
-      limit: 100,
-      startLedger: 100,
-    });
+    expect(rpc.getEvents).toHaveBeenLastCalledWith(
+      {
+        contractId: TESTNET_CONTRACT,
+        limit: 100,
+        startLedger: 100,
+      },
+      undefined
+    );
     const gap = calls.find((c) => c.params?.[0] === 'last_gap');
     expect(JSON.parse(gap!.params![1] as string)).toMatchObject({
       missedFrom: 5,
@@ -390,16 +415,24 @@ describe('recorded RPC cassettes', () => {
     await pollOnce({ db, rpc, config: { ...config, startLedger: 100 } });
     await pollOnce({ db, rpc, config: { ...config, startLedger: 100 } });
 
-    expect(rpc.getEvents).toHaveBeenNthCalledWith(1, {
-      contractId: TESTNET_CONTRACT,
-      limit: 100,
-      startLedger: 100,
-    });
-    expect(rpc.getEvents).toHaveBeenNthCalledWith(2, {
-      contractId: TESTNET_CONTRACT,
-      limit: 100,
-      cursor: '0024284788768636927-0000000001',
-    });
+    expect(rpc.getEvents).toHaveBeenNthCalledWith(
+      1,
+      {
+        contractId: TESTNET_CONTRACT,
+        limit: 100,
+        startLedger: 100,
+      },
+      undefined
+    );
+    expect(rpc.getEvents).toHaveBeenNthCalledWith(
+      2,
+      {
+        contractId: TESTNET_CONTRACT,
+        limit: 100,
+        cursor: '0024284788768636927-0000000001',
+      },
+      undefined
+    );
     expect(calls.filter((c) => c.params?.[0] === 'cursor').map((c) => c.params![1])).toEqual([
       '0024284788768636927-0000000001',
       '0024284788768636927-4294967295',
@@ -412,11 +445,14 @@ describe('recorded RPC cassettes', () => {
 
     await pollOnce({ db, rpc, config });
 
-    expect(rpc.getEvents).toHaveBeenCalledWith({
-      contractId: TESTNET_CONTRACT,
-      limit: 100,
-      cursor: '0024284788768636927-4294967295',
-    });
+    expect(rpc.getEvents).toHaveBeenCalledWith(
+      {
+        contractId: TESTNET_CONTRACT,
+        limit: 100,
+        cursor: '0024284788768636927-4294967295',
+      },
+      undefined
+    );
     expect(calls.some((c) => c.sql.includes('INSERT INTO contract_events'))).toBe(false);
     expect(calls.find((c) => c.params?.[0] === 'cursor')?.params).toEqual([
       'cursor',
@@ -450,15 +486,15 @@ describe('recorded RPC cassettes', () => {
 
   it('fails the test on an unrecorded request', async () => {
     const rpc = cassetteSource('empty-page');
-    await expect(
-      rpc.getEvents({ contractId: TESTNET_CONTRACT, limit: 100, startLedger: 1 })
-    ).rejects.toThrow(/no cassette entry/);
+    await expect(rpc.getEvents({ contractId: TESTNET_CONTRACT, limit: 100, startLedger: 1 })).rejects.toThrow(
+      /no cassette entry/
+    );
   });
 });
 
 describe('indexer loop', () => {
   it('reads the ledger out of an RPC event id', () => {
-    expect(ledgerFromCursor(testnetEvents[0].id)).toBe(testnetEvents[0].ledger);
+    expect(ledgerFromCursor(testnetEvents[0]!.id)).toBe(testnetEvents[0]!.ledger);
   });
 
   it('validates saved cursors', () => {
@@ -517,8 +553,7 @@ describe('indexer loop', () => {
     expect(errorWrite).toBeDefined();
 
     release!();
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(rpc.getEvents.mock.calls.length).toBeGreaterThan(1);
+    await waitFor(() => rpc.getEvents.mock.calls.length > 1);
     await indexer.stop();
   });
 

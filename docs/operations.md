@@ -55,9 +55,10 @@ composition root and entrypoints.
 }
 ```
 
-  docker-compose and the Dockerfile `HEALTHCHECK` for the indexer service probe `/healthz`
-  on this port. Set `INDEXER_HTTP_PORT=0` to disable the server (e.g. when running the
-  indexer as a library).
+docker-compose and the Dockerfile `HEALTHCHECK` for the indexer service probe `/healthz`
+on this port. Set `INDEXER_HTTP_PORT=0` to disable the server (e.g. when running the
+indexer as a library).
+
 - **CLI**: `npm run indexer -- healthcheck` (or `node dist/indexer/cli.js healthcheck` in
   the image) is kept for manual use. It exits `1` if the indexer hasn't completed a poll
   within `INDEXER_STALE_AFTER_MS`. It is expensive (starts a process and opens a DB
@@ -87,9 +88,7 @@ archival, so the indexer tracks it separately:
   "status": "ok",
   "archival": {
     "checked_at": "2026-11-10T07:37:31.004Z",
-    "soon_to_expire": [
-      { "entity": "folder", "id": "42", "live_until_ledger": "5655000" }
-    ],
+    "soon_to_expire": [{ "entity": "folder", "id": "42", "live_until_ledger": "5655000" }],
     "archived": [{ "entity": "portfolio", "id": "7", "live_until_ledger": "5650000" }]
   }
 }
@@ -217,11 +216,13 @@ checking with backoff but doesn't move. Choose one:
 
 1. **Accept the gap** and continue from the oldest retained ledger. Events in the gap are
    missing from the read model. The window moves forward every ledger, so leave a margin:
+
    ```bash
    npm run indexer -- reset-cursor <oldest ledger from the error + 100>
    # in the container image (no ts-node there):
    docker compose exec indexer node dist/indexer/cli.js reset-cursor <ledger>
    ```
+
    Or set `INDEXER_ON_RETENTION_GAP=skip` and restart. It does the same automatically
    now and in future, recording the gap in `index_gaps` (and `indexer_state.last_gap`).
 
@@ -251,6 +252,7 @@ checking with backoff but doesn't move. Choose one:
    npm run indexer -- fill-gap <id>
    # or: UPDATE index_gaps SET filled_at = NOW() WHERE id = <id>;
    ```
+
 2. **Rebuild from an RPC with longer retention.** Point `STELLAR_RPC_URL` at an RPC that
    still has the missing ledgers (self-hosted with a larger retention window, or a provider
    with history), run `reset-cursor` to the first missing ledger, and let it catch up. Then
@@ -538,11 +540,11 @@ docker compose --profile chaos up
 With the profile enabled, the API and indexer connect through the proxies instead of the
 upstreams directly:
 
-| Proxy      | Listen (in compose network) | Upstream            | Used by                       |
-| ---------- | --------------------------- | ------------------- | ----------------------------- |
-| `postgres` | `toxiproxy:8666`            | `postgres:5432`     | API and indexer (`DATABASE_URL`) |
-| `kubo`     | `toxiproxy:8667`            | `ipfs:5001`         | API (`IPFS_API_URL`)          |
-| `rpc`      | `toxiproxy:8668`            | `STELLAR_RPC_URL`   | indexer (`STELLAR_RPC_URL`)   |
+| Proxy      | Listen (in compose network) | Upstream          | Used by                          |
+| ---------- | --------------------------- | ----------------- | -------------------------------- |
+| `postgres` | `toxiproxy:8666`            | `postgres:5432`   | API and indexer (`DATABASE_URL`) |
+| `kubo`     | `toxiproxy:8667`            | `ipfs:5001`       | API (`IPFS_API_URL`)             |
+| `rpc`      | `toxiproxy:8668`            | `STELLAR_RPC_URL` | indexer (`STELLAR_RPC_URL`)      |
 
 The Toxiproxy admin API is on `127.0.0.1:8474`. Without the profile the stack behaves as
 before and connects to the upstreams directly.
@@ -594,10 +596,13 @@ forwarding traffic, and `reset_peer` to drop connections. Run `scripts/chaos/smo
 starting the profile to confirm the proxies route traffic.
 
 ## Shutdown
+
 =======
 
-Both processes handle SIGTERM/SIGINT. The API stops accepting connections and closes the
-pool. The indexer finishes the in-flight page (one transaction) and stops. Either exits
+Both processes handle SIGTERM/SIGINT. The API stops accepting connections,
+closes idle keep-alive sockets, answers the requests still in flight with `Connection: close`
+and closes the pool. Connections still open after `SHUTDOWN_FORCE_CLOSE_MS` are destroyed and
+the exit code is 1. The indexer finishes the in-flight page (one transaction) and stops. Either exits
 non-zero after `SHUTDOWN_TIMEOUT_MS`. An interrupted page is rolled back and re-read on the
 next start.
 

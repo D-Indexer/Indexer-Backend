@@ -16,6 +16,7 @@
  *   2 usage error
  */
 import { Pool } from 'pg';
+import { getEnv } from '../config/env';
 
 const USAGE = `Usage: abuse <command> [options]
 
@@ -61,9 +62,9 @@ function parseArgs(argv: string[]): ParsedArgs {
   let command: string | undefined;
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
+    const arg = argv[i] ?? '';
     if (arg === '-h' || arg === '--help') {
-      flags.help = 'true';
+      flags['help'] = 'true';
       continue;
     }
     if (arg.startsWith('--')) {
@@ -114,17 +115,17 @@ function normalizeHash(hash: string): string {
 }
 
 async function cmdTopUploaders(pool: Pool, args: ParsedArgs): Promise<void> {
-  const day = args.flags.day ?? todayUtc();
+  const day = args.flags['day'] ?? todayUtc();
   if (!isValidDay(day)) {
     usageError(`invalid --day value: ${day} (expected YYYY-MM-DD)`);
   }
 
-  const by = args.flags.by ?? 'bytes';
+  const by = args.flags['by'] ?? 'bytes';
   if (by !== 'bytes' && by !== 'files') {
     usageError(`invalid --by value: ${by} (expected bytes or files)`);
   }
 
-  const limitRaw = args.flags.limit ?? '20';
+  const limitRaw = args.flags['limit'] ?? '20';
   const limit = Number.parseInt(limitRaw, 10);
   if (!Number.isInteger(limit) || limit <= 0 || limit > 1000) {
     usageError(`invalid --limit value: ${limitRaw} (expected integer 1-1000)`);
@@ -138,7 +139,7 @@ async function cmdTopUploaders(pool: Pool, args: ParsedArgs): Promise<void> {
       WHERE day = $1
       ORDER BY ${orderColumn} DESC, client_hash ASC
       LIMIT $2`,
-    [day, limit],
+    [day, limit]
   );
 
   if (rows.length === 0) {
@@ -147,17 +148,13 @@ async function cmdTopUploaders(pool: Pool, args: ParsedArgs): Promise<void> {
   }
 
   process.stdout.write(`Top uploaders for ${day} (by ${by}):\n\n`);
-  process.stdout.write(
-    `${'client_hash'.padEnd(66)} ${'bytes'.padStart(14)} ${'files'.padStart(10)}\n`,
-  );
+  process.stdout.write(`${'client_hash'.padEnd(66)} ${'bytes'.padStart(14)} ${'files'.padStart(10)}\n`);
   process.stdout.write(`${'-'.repeat(66)} ${'-'.repeat(14)} ${'-'.repeat(10)}\n`);
   for (const row of rows) {
     const clientHash = String(row.client_hash);
     const byteCount = String(row.byte_count ?? 0);
     const fileCount = String(row.file_count ?? 0);
-    process.stdout.write(
-      `${clientHash.padEnd(66)} ${byteCount.padStart(14)} ${fileCount.padStart(10)}\n`,
-    );
+    process.stdout.write(`${clientHash.padEnd(66)} ${byteCount.padStart(14)} ${fileCount.padStart(10)}\n`);
   }
 }
 
@@ -170,13 +167,13 @@ async function cmdBlockContent(pool: Pool, args: ParsedArgs): Promise<void> {
     usageError(`invalid SHA-256 hash: ${hash}`);
   }
   const normalized = normalizeHash(hash);
-  const reason = args.flags.reason ?? null;
+  const reason = args.flags['reason'] ?? null;
 
   await pool.query(
     `INSERT INTO content_blocklist (content_hash, reason)
      VALUES ($1, $2)
      ON CONFLICT (content_hash) DO UPDATE SET reason = EXCLUDED.reason`,
-    [normalized, reason],
+    [normalized, reason]
   );
 
   process.stdout.write(`Blocked content hash ${normalized}.\n`);
@@ -192,10 +189,7 @@ async function cmdUnblockContent(pool: Pool, args: ParsedArgs): Promise<void> {
   }
   const normalized = normalizeHash(hash);
 
-  const result = await pool.query(
-    `DELETE FROM content_blocklist WHERE content_hash = $1`,
-    [normalized],
-  );
+  const result = await pool.query(`DELETE FROM content_blocklist WHERE content_hash = $1`, [normalized]);
 
   if (result.rowCount === 0) {
     process.stdout.write(`Content hash ${normalized} was not blocklisted.\n`);
@@ -210,13 +204,13 @@ async function cmdBlockClient(pool: Pool, args: ParsedArgs): Promise<void> {
     usageError('block-client requires a client hash argument');
   }
   const normalized = normalizeHash(hash);
-  const reason = args.flags.reason ?? null;
+  const reason = args.flags['reason'] ?? null;
 
   await pool.query(
     `INSERT INTO client_blocklist (client_hash, reason)
      VALUES ($1, $2)
      ON CONFLICT (client_hash) DO UPDATE SET reason = EXCLUDED.reason`,
-    [normalized, reason],
+    [normalized, reason]
   );
 
   process.stdout.write(`Blocked client hash ${normalized}.\n`);
@@ -229,10 +223,7 @@ async function cmdUnblockClient(pool: Pool, args: ParsedArgs): Promise<void> {
   }
   const normalized = normalizeHash(hash);
 
-  const result = await pool.query(
-    `DELETE FROM client_blocklist WHERE client_hash = $1`,
-    [normalized],
-  );
+  const result = await pool.query(`DELETE FROM client_blocklist WHERE client_hash = $1`, [normalized]);
 
   if (result.rowCount === 0) {
     process.stdout.write(`Client hash ${normalized} was not blocklisted.\n`);
@@ -242,7 +233,7 @@ async function cmdUnblockClient(pool: Pool, args: ParsedArgs): Promise<void> {
 }
 
 async function cmdListBlocks(pool: Pool, args: ParsedArgs): Promise<void> {
-  const type = args.flags.type ?? 'content';
+  const type = args.flags['type'] ?? 'content';
   if (type !== 'content' && type !== 'client') {
     usageError(`invalid --type value: ${type} (expected content or client)`);
   }
@@ -251,7 +242,7 @@ async function cmdListBlocks(pool: Pool, args: ParsedArgs): Promise<void> {
     const { rows } = await pool.query(
       `SELECT content_hash, reason, created_at
          FROM content_blocklist
-        ORDER BY created_at DESC`,
+        ORDER BY created_at DESC`
     );
     if (rows.length === 0) {
       process.stdout.write('No blocklisted content hashes.\n');
@@ -268,7 +259,7 @@ async function cmdListBlocks(pool: Pool, args: ParsedArgs): Promise<void> {
   const { rows } = await pool.query(
     `SELECT client_hash, reason, created_at
        FROM client_blocklist
-      ORDER BY created_at DESC`,
+      ORDER BY created_at DESC`
   );
   if (rows.length === 0) {
     process.stdout.write('No blocklisted client hashes.\n');
@@ -284,12 +275,12 @@ async function cmdListBlocks(pool: Pool, args: ParsedArgs): Promise<void> {
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
 
-  if (args.flags.help === 'true' || args.command === undefined) {
+  if (args.flags['help'] === 'true' || args.command === undefined) {
     process.stdout.write(USAGE);
-    process.exit(args.command === undefined && args.flags.help !== 'true' ? 2 : 0);
+    process.exit(args.command === undefined && args.flags['help'] !== 'true' ? 2 : 0);
   }
 
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl = getEnv().DATABASE_URL;
   if (!databaseUrl) {
     process.stderr.write('Error: DATABASE_URL environment variable is required.\n');
     process.exit(1);

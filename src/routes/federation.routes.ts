@@ -1,6 +1,6 @@
-import { Router, Request, Response } from 'express';
+import { Router, type Response } from 'express';
 import { z } from 'zod';
-import { folderService } from '../services/folder.service';
+import type { FolderService } from '../services/folder';
 import { logger } from '../utils/logger';
 
 /**
@@ -15,7 +15,7 @@ import { logger } from '../utils/logger';
  *  - `.folder` names are stored lowercased and trimmed. The federation
  *    `<name>` portion is normalised by lowercasing and trimming, matching
  *    the stored representation. The `<domain>` portion is lowercased.
- *  - Only the configured federation domain (FEDERATION_DOMAIN) is accepted
+ *  - Only the configured federation domain is accepted
  *    for forward lookups; other domains return 404.
  *
  * Responses follow SEP-2:
@@ -23,8 +23,6 @@ import { logger } from '../utils/logger';
  *  - Not found: HTTP 404 with `{ detail: "..." }`
  *  - Bad input: HTTP 400 with `{ detail: "..." }`
  */
-
-const FEDERATION_DOMAIN = (process.env.FEDERATION_DOMAIN || 'folder').toLowerCase();
 
 const querySchema = z.object({
   type: z.enum(['name', 'id']),
@@ -53,16 +51,17 @@ function sendError(res: Response, status: number, detail: string): void {
  * Normalise a federation name (`<name>*<domain>`) into its components.
  * Returns null if the format is invalid.
  */
-function parseFederationName(
-  q: string,
-): { name: string; domain: string } | null {
+function parseFederationName(q: string): { name: string; domain: string } | null {
   const trimmed = q.trim();
   const starIndex = trimmed.indexOf('*');
   if (starIndex <= 0 || starIndex === trimmed.length - 1) {
     return null;
   }
   const name = trimmed.slice(0, starIndex).trim().toLowerCase();
-  const domain = trimmed.slice(starIndex + 1).trim().toLowerCase();
+  const domain = trimmed
+    .slice(starIndex + 1)
+    .trim()
+    .toLowerCase();
   if (!name || !domain) {
     return null;
   }
@@ -78,73 +77,84 @@ function normaliseFolderName(name: string): string {
   return lower.endsWith('.folder') ? lower.slice(0, -'.folder'.length) : lower;
 }
 
-async function handleForwardLookup(
-  res: Response,
-  q: string,
-): Promise<void> {
-  const parsed = parseFederationName(q);
-  if (!parsed) {
-    sendError(res, 400, 'Invalid federation address format; expected <name>*<domain>');
-    return;
-  }
+export interface FederationRoutesDeps {
+  folders: Pick<FolderService, 'getFolderByName' | 'getFolderByAddress'>;
+  /** The `<domain>` part of the federation names served here. */
+  domain?: string;
+}
 
-  if (parsed.domain !== FEDERATION_DOMAIN) {
-    // Unknown domain: per SEP-2, treat as not found.
-    sendError(res, 404, 'Federation address not found');
-    return;
-  }
+export function createFederationRouter(deps: FederationRoutesDeps): Router {
+  const { folders } = deps;
+  const domain = (deps.domain ?? 'folder').toLowerCase();
+  const router = Router();
 
-  const folderName = normaliseFolderName(parsed.name);
+  async function handleForwardLookup(res: Response, q: string): Promise<void> {
+    const parsed = parseFederationName(q);
+    if (!parsed) {
+      sendError(res, 400, 'Invalid federation address format; expected <name>*<domain>');
+      return;
+    }
 
-  try {
-    const folder = await folderService.getByName(folderName);
-    if (!folder || !folder.stellarAddress) {
+    if (parsed.domain !== domain) {
+      // Unknown domain: per SEP-2, treat as not found.
       sendError(res, 404, 'Federation address not found');
       return;
     }
 
-    const body: FederationResponse = {
-      stellar_address: `${folderName}*${FEDERATION_DOMAIN}`,
-      account_id: folder.stellarAddress,
-    };
-    setFederationHeaders(res);
-    res.status(200).json(body);
-  } catch (err) {
-    logger.error('Federation forward lookup failed', { error: err, q });
-    sendError(res, 500, 'Internal server error');
-  }
-}
+    const folderName = normaliseFolderName(parsed.name);
 
-async function handleReverseLookup(res: Response, q: string): Promise<void> {
-  const accountId = q.trim();
-  if (!accountId) {
-    sendError(res, 400, 'Invalid account id');
-    return;
+    try {
+      const folder = await folders.getFolderByName(folderName);
+      if (!folder) {
+        sendError(res, 404, 'Federation address not found');
+        return;
+      }
+
+      const body: FederationResponse = {
+        stellar_address: `${folderName}*${domain}`,
+        account_id: folder.owner,
+      };
+      setFederationHeaders(res);
+      res.status(200).json(body);
+    } catch (err) {
+      logger.error('Federation forward lookup failed', {
+        error: err instanceof Error ? err.message : err,
+        q,
+      });
+      sendError(res, 500, 'Internal server error');
+    }
   }
 
-  try {
-    const folder = await folderService.getByStellarAddress(accountId);
-    if (!folder) {
-      sendError(res, 404, 'Account not found');
+  async function handleReverseLookup(res: Response, q: string): Promise<void> {
+    const accountId = q.trim();
+    if (!accountId) {
+      sendError(res, 400, 'Invalid account id');
       return;
     }
 
-    const body: FederationResponse = {
-      stellar_address: `${folder.name.toLowerCase()}*${FEDERATION_DOMAIN}`,
-      account_id: accountId,
-    };
-    setFederationHeaders(res);
-    res.status(200).json(body);
-  } catch (err) {
-    logger.error('Federation reverse lookup failed', { error: err, q });
-    sendError(res, 500, 'Internal server error');
+    try {
+      const folder = await folders.getFolderByAddress(accountId);
+      if (!folder) {
+        sendError(res, 404, 'Account not found');
+        return;
+      }
+
+      const body: FederationResponse = {
+        stellar_address: `${folder.name.toLowerCase()}*${domain}`,
+        account_id: accountId,
+      };
+      setFederationHeaders(res);
+      res.status(200).json(body);
+    } catch (err) {
+      logger.error('Federation reverse lookup failed', {
+        error: err instanceof Error ? err.message : err,
+        q,
+      });
+      sendError(res, 500, 'Internal server error');
+    }
   }
-}
 
-export function createFederationRouter(): Router {
-  const router = Router();
-
-  router.get('/federation', async (req: Request, res: Response) => {
+  router.get('/federation', async (req, res) => {
     const result = querySchema.safeParse(req.query);
     if (!result.success) {
       sendError(res, 400, 'Invalid query parameters; expected type and q');
@@ -162,8 +172,3 @@ export function createFederationRouter(): Router {
 
   return router;
 }
-
-export const federationRouter = createFederationRouter();
-```
-
-Note: This file assumes `folderService` exposes `getByName(name)` and `getByStellarAddress(address)` methods, and that `logger` is available at `../utils/logger`. If the existing service uses different method names (e.g. `findByName`, `findByStellarAddress`), adjust the calls accordingly. The route must be registered in `app.ts` via `app.use(federationRouter)` (or `app.use('/', federationRouter)`) so that `GET /federation` is served at the root path.

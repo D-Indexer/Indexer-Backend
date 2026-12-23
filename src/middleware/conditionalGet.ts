@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import { Request, Response, NextFunction } from 'express';
-import { getEnv } from '../config/env';
+import type { AppEnv } from '../config/env';
+
+export type CachePolicy = Pick<AppEnv, 'API_CACHE_MAX_AGE_S' | 'API_CACHE_SWR_S'>;
+
+/** Default policy: responses are revalidated every time. */
+export const NO_CACHE: CachePolicy = { API_CACHE_MAX_AGE_S: 0, API_CACHE_SWR_S: 0 };
 
 /** Bump when a response body shape changes so cached copies are invalidated. */
 export const RESPONSE_SHAPE_VERSION = 'v1';
@@ -40,10 +45,16 @@ function notModifiedSince(header: string, lastModified: Date): boolean {
 /**
  * Conditional GET for read endpoints: sets `Cache-Control`, `ETag` and
  * `Last-Modified`, and answers `304 Not Modified` (no body) when the client's
- * `If-None-Match` / `If-Modified-Since` still matches.
+ * `If-None-Match` / `If-Modified-Since` still matches. Returns true when it
+ * answered, in which case the caller must not send a body.
  */
-export function conditionalGet(etag: string, lastModified: Date | null, req: Request, res: Response): void {
-  const env = getEnv();
+export function conditionalGet(
+  etag: string,
+  lastModified: Date | null,
+  req: Request,
+  res: Response,
+  env: CachePolicy
+): boolean {
   res.setHeader(
     'Cache-Control',
     env.API_CACHE_MAX_AGE_S > 0
@@ -52,6 +63,7 @@ export function conditionalGet(etag: string, lastModified: Date | null, req: Req
   );
   res.setHeader('ETag', etag);
   if (lastModified) res.setHeader('Last-Modified', lastModified.toUTCString());
+  res.setHeader('Vary', 'Origin');
 
   const ifNoneMatch = req.header('if-none-match');
   const ifModifiedSince = req.header('if-modified-since');
@@ -64,10 +76,9 @@ export function conditionalGet(etag: string, lastModified: Date | null, req: Req
 
   if (fresh) {
     res.status(304).end();
-    return;
+    return true;
   }
-
-  res.setHeader('Vary', 'Origin');
+  return false;
 }
 
 /** `Cache-Control: no-store` for endpoints whose responses must never be cached. */

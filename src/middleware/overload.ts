@@ -2,8 +2,8 @@
  * #188 – Event-loop-lag-based load shedding and per-route deadline middleware.
  *
  * createOverloadMiddleware:
- *   Measures event-loop delay with perf_hooks.monitorEventLoopDelay (1 s
- *   resolution). When the p99 lag exceeds OVERLOAD_LAG_THRESHOLD_MS, every
+ *   Measures event-loop delay with perf_hooks.monitorEventLoopDelay over
+ *   windows of WINDOW_MS. When the last window's p99 lag exceeds OVERLOAD_LAG_THRESHOLD_MS, every
  *   request except GET /health/* is rejected with 503 + Retry-After.
  *
  * withDeadline(timeoutMs):
@@ -11,9 +11,9 @@
  *   Sets res.headersSent guard so a timed-out response is never double-sent.
  *   The AbortSignal on req.abortSignal lets downstream fetch/DB calls cancel.
  */
-import { Request, Response, NextFunction } from 'express';
-import { monitorEventLoopDelay } from 'perf_hooks';
-import { AppEnv } from '../config/env';
+import type { NextFunction, Request, Response } from 'express';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
+import type { AppEnv } from '../config/env';
 
 // Augment Express Request so handlers can read the abort signal.
 declare global {
@@ -24,6 +24,9 @@ declare global {
   }
 }
 
+const RESOLUTION_MS = 20;
+const WINDOW_MS = 5_000;
+
 export interface OverloadMonitor {
   middleware: (req: Request, res: Response, next: NextFunction) => void;
   stop: () => void;
@@ -32,8 +35,23 @@ export interface OverloadMonitor {
 export function createOverloadMiddleware(
   env: Pick<AppEnv, 'OVERLOAD_LAG_THRESHOLD_MS' | 'OVERLOAD_RETRY_AFTER_S'>
 ): OverloadMonitor {
-  const histogram = monitorEventLoopDelay({ resolution: 1000 });
+  const histogram = monitorEventLoopDelay({ resolution: RESOLUTION_MS });
   histogram.enable();
+  let windowStart = performance.now();
+  let lagMs = 0;
+
+  /** p99 lag of the last complete window, so a past stall stops counting once it is over. */
+  function currentLagMs(): number {
+    const now = performance.now();
+    if (now - windowStart >= WINDOW_MS) {
+      // The histogram holds the time between two samples in nanoseconds, which
+      // includes the sampling interval itself.
+      lagMs = Math.max(0, histogram.percentile(99) / 1e6 - RESOLUTION_MS);
+      histogram.reset();
+      windowStart = now;
+    }
+    return lagMs;
+  }
 
   function middleware(req: Request, res: Response, next: NextFunction): void {
     // Always let liveness / readiness probes through.
@@ -42,10 +60,7 @@ export function createOverloadMiddleware(
       return;
     }
 
-    // perf_hooks reports in nanoseconds; convert to ms.
-    const p99Ms = histogram.percentile(99) / 1e6;
-
-    if (p99Ms > env.OVERLOAD_LAG_THRESHOLD_MS) {
+    if (currentLagMs() > env.OVERLOAD_LAG_THRESHOLD_MS) {
       res.set('Retry-After', String(env.OVERLOAD_RETRY_AFTER_S));
       res.status(503).json({
         error: 'Server temporarily overloaded — high event-loop lag. Please retry shortly.',

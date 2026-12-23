@@ -67,7 +67,7 @@ jobs:
           # Enables the Postgres-backed indexer tests (idempotency, atomic cursor).
           TEST_DATABASE_URL: postgresql://folder:folder@localhost:5432/folder_test
           # Enables the IPFS integration tests that hit the real Kubo node above.
-          IPFS_INTEGRATION: "1"
+          IPFS_INTEGRATION: '1'
           IPFS_API_URL: http://localhost:5001
         run: npm test
 
@@ -101,7 +101,7 @@ jobs:
           FOLDER_CONTRACT_ID: CDDQK74SMH4RB4HYLHM6BYZPTAMDMRISHW5Q274KADVZVFD57K43O6KV
           IPFS_API_URL: http://localhost:5001
           IPFS_GATEWAY: https://ipfs.io/ipfs
-          PORT: "3000"
+          PORT: '3000'
         run: |
           node dist/server.js &
           SERVER_PID=$!
@@ -236,7 +236,7 @@ jobs:
         env:
           TEST_DATABASE_URL: postgresql://folder:folder@localhost:5432/folder_test
           PGHOST: localhost
-          PGPORT: "5432"
+          PGPORT: '5432'
           PGUSER: folder
           PGPASSWORD: folder
         run: sh scripts/schema-upgrade-check.sh
@@ -352,7 +352,7 @@ jobs:
       - name: Run e2e scenario
         env:
           STELLAR_RPC_URL: http://localhost:8000/soroban/rpc
-          STELLAR_NETWORK_PASSPHRASE: "Standalone Network ; February 2017"
+          STELLAR_NETWORK_PASSPHRASE: 'Standalone Network ; February 2017'
           FOLDER_CONTRACT_WASM: ${{ env.E2E_ARTIFACTS_DIR }}/folder-contract.wasm
         run: npm run test:e2e
 

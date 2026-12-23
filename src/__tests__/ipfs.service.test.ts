@@ -1,10 +1,19 @@
+import { resetEnvCacheForTests } from '../config/env';
+import { cidV1RawSha256 } from '../services/cid';
 import { pinFile, resolveUrl } from '../services/ipfs';
 import { runWithContext, getContext } from '../utils/context';
+
+/** For fakes that answer with a CID that isn't the content's own. */
+function useEnv(env: Record<string, string>): void {
+  Object.assign(process.env, env);
+  resetEnvCacheForTests();
+}
 
 describe('ipfs service', () => {
   afterEach(() => {
     jest.restoreAllMocks();
-    delete process.env.IPFS_VERIFY_CID;
+    delete process.env['IPFS_VERIFY_CID'];
+    delete process.env['IPFS_API_AUTH'];
     resetEnvCacheForTests();
   });
 
@@ -33,6 +42,7 @@ describe('ipfs service', () => {
   });
 
   it('sends the Authorization header when IPFS_API_AUTH is configured', async () => {
+    useEnv({ IPFS_VERIFY_CID: 'false', IPFS_API_AUTH: 'test-secret' });
     const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
       json: async () => ({ Hash: 'bafyAuthed' }),
@@ -46,6 +56,7 @@ describe('ipfs service', () => {
   });
 
   it('omits the Authorization header when IPFS_API_AUTH is unset', async () => {
+    useEnv({ IPFS_VERIFY_CID: 'false' });
     const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
       json: async () => ({ Hash: 'bafyAnon' }),
@@ -67,6 +78,15 @@ describe('ipfs service', () => {
 
     await expect(pinFile(Buffer.from('d'), 'a.png')).rejects.toMatchObject({ statusCode: 504, expose: true });
     await expect(pinFile(Buffer.from('d'), 'a.png')).rejects.toMatchObject({ statusCode: 502, expose: true });
+  });
+
+  it('rejects a CID that does not match the uploaded bytes', async () => {
+    jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ Hash: cidV1RawSha256(Buffer.from('other')) }),
+    } as Response);
+
+    await expect(pinFile(Buffer.from('data'), 'profile.png')).rejects.toMatchObject({ statusCode: 502 });
   });
 
   it('fails when Kubo does not return a CID', async () => {
@@ -91,14 +111,13 @@ describe('ipfs service', () => {
   });
 
   it('propagates the current request id to outbound Kubo calls', async () => {
+    useEnv({ IPFS_VERIFY_CID: 'false' });
     const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
       json: async () => ({ Hash: 'bafyAdded' }),
     } as Response);
 
-    await runWithContext({ requestId: 'req-abc-123' }, () =>
-      pinFile(Buffer.from('data'), 'profile.png'),
-    );
+    await runWithContext({ requestId: 'req-abc-123' }, () => pinFile(Buffer.from('data'), 'profile.png'));
 
     const [, init] = fetchMock.mock.calls[0] as [URL, RequestInit];
     const headers = new Headers(init.headers);
@@ -106,6 +125,7 @@ describe('ipfs service', () => {
   });
 
   it('records the Kubo call duration in the request context', async () => {
+    useEnv({ IPFS_VERIFY_CID: 'false' });
     jest.spyOn(global, 'fetch').mockResolvedValueOnce({
       ok: true,
       json: async () => ({ Hash: 'bafyAdded' }),
@@ -117,8 +137,8 @@ describe('ipfs service', () => {
     });
 
     expect(timings).toBeDefined();
-    expect(timings?.ipfs?.count).toBe(1);
-    expect(typeof timings?.ipfs?.durationMs).toBe('number');
-    expect(timings?.ipfs?.durationMs).toBeGreaterThanOrEqual(0);
+    expect(timings?.['ipfs']?.count).toBe(1);
+    expect(typeof timings?.['ipfs']?.durationMs).toBe('number');
+    expect(timings?.['ipfs']?.durationMs).toBeGreaterThanOrEqual(0);
   });
 });

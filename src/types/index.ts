@@ -28,24 +28,18 @@ export interface ContractEvent {
   valueXdr: string;
   /** Decoded event fields, or null for `ignored` / `rejected` events. */
   data: Record<string, unknown> | null;
-  status: 'applied' | 'ignored' | 'rejected';
+  status: 'applied' | 'ignored' | 'rejected' | 'orphaned';
   error: string | null;
   indexedAt: Date;
 }
 
 /** A minted portfolio NFT (contract events `port_mint` / `port_upd` / `tmpl_set`). */
 export interface Portfolio {
-  /** Stable portfolio identifier (NFT token id); primary key. */
-  tokenId: number;
-  /** Current owner; indexed attribute, may change on transfer. */
+  /** Current owner; may change on transfer. */
   owner: string;
   templateId: number;
   /** Canonical CIDv1 base32, or null when the on-chain string is not a parseable CID. */
   ipfsCid: string | null;
-  /** Original on-chain CID string, preserved verbatim. */
-  ipfsCidRaw: string;
-  /** Whether the on-chain CID string parsed successfully. */
-  cidValid: boolean;
   mintedAt: Date;
   updatedAt: Date;
 }
@@ -60,4 +54,12 @@ export interface PortfolioOwnershipHistory {
   toOwner: string;
   /** Ledger timestamp of the ownership change. */
   transferredAt: Date;
+}
+
+/** ERC-721-style metadata document served by `GET /nft/:tokenId/metadata`. */
+export interface NftMetadata {
+  name: string;
+  description: string;
+  image?: string;
+  attributes: { trait_type: string; value: string | number }[];
 }

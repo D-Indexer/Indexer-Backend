@@ -1,7 +1,7 @@
 import { getEnv } from '../config/env';
 import { logger } from '../utils/logger';
 
-type Db = { query(sql: string, params?: unknown[]): Promise<unknown> };
+type Db = { query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }> };
 
 export type ReconcileResult = { pinned: number; unavailable: number; checked: number };
 
@@ -75,10 +75,10 @@ export async function reconcileCid(
 export async function reconcileAll(db: Db, fetchImpl: typeof fetch = fetch): Promise<ReconcileResult> {
   const result: ReconcileResult = { pinned: 0, unavailable: 0, checked: 0 };
   const cids = new Set<string>();
-  const portfolioResult = await db.query('SELECT ipfs_cid FROM portfolios');
-  for (const row of (portfolioResult as { rows: Array<{ ipfs_cid: string }> }).rows) cids.add(row.ipfs_cid);
+  const portfolioResult = await db.query('SELECT ipfs_cid FROM portfolios WHERE ipfs_cid IS NOT NULL');
+  for (const row of portfolioResult.rows as Array<{ ipfs_cid: string }>) cids.add(row.ipfs_cid);
   const templateResult = await db.query('SELECT metadata_uri FROM templates');
-  for (const row of (templateResult as { rows: Array<{ metadata_uri: string }> }).rows) {
+  for (const row of templateResult.rows as Array<{ metadata_uri: string }>) {
     if (row.metadata_uri.startsWith('ipfs://')) cids.add(row.metadata_uri.slice('ipfs://'.length));
   }
 

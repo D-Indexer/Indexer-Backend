@@ -11,10 +11,10 @@ URL it must use.
 
 ## The two URLs
 
-| Variable              | Points at                                | Used for                                         |
-| --------------------- | ---------------------------------------- | ------------------------------------------------ |
+| Variable              | Points at                                | Used for                                          |
+| --------------------- | ---------------------------------------- | ------------------------------------------------- |
 | `DATABASE_URL`        | the pooler (PgBouncer, transaction mode) | everything that is transaction-safe (the default) |
-| `DATABASE_DIRECT_URL` | Postgres directly, bypassing the pooler  | session-required connections (see below)         |
+| `DATABASE_DIRECT_URL` | Postgres directly, bypassing the pooler  | session-required connections (see below)          |
 
 `DATABASE_DIRECT_URL` is optional. When it is unset, `getDirectDatabaseUrl()`
 in `src/config/env.ts` falls back to `DATABASE_URL`, so deployments without a
@@ -26,13 +26,13 @@ migrations.
 
 ## What breaks in transaction mode
 
-| Pattern                                           | Why it breaks                                                             | Use instead                                                                 |
-| ------------------------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `LISTEN`                                          | the subscription lives on a server connection the client no longer holds | a dedicated `pg.Client` on `DATABASE_DIRECT_URL`                            |
-| `pg_advisory_lock` / `pg_try_advisory_lock`       | the lock is held by a shared server connection                            | `pg_advisory_xact_lock` inside a transaction, or a direct connection        |
-| `SET ...` / `set_config(..., false)`              | the setting leaks to whichever client gets that server connection next   | `SET LOCAL ...` / `set_config(..., true)` inside `BEGIN ... COMMIT`         |
-| Named prepared statements (`{ name: '...' }` in `pg`) | the statement exists only on one server connection                     | unnamed statements (the `pg` default). PgBouncer ≥ 1.21 with `max_prepared_statements` also works |
-| Temp tables or `WITH HOLD` cursors that span transactions | session-scoped                                                    | keep them inside one transaction                                            |
+| Pattern                                                   | Why it breaks                                                            | Use instead                                                                                       |
+| --------------------------------------------------------- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- |
+| `LISTEN`                                                  | the subscription lives on a server connection the client no longer holds | a dedicated `pg.Client` on `DATABASE_DIRECT_URL`                                                  |
+| `pg_advisory_lock` / `pg_try_advisory_lock`               | the lock is held by a shared server connection                           | `pg_advisory_xact_lock` inside a transaction, or a direct connection                              |
+| `SET ...` / `set_config(..., false)`                      | the setting leaks to whichever client gets that server connection next   | `SET LOCAL ...` / `set_config(..., true)` inside `BEGIN ... COMMIT`                               |
+| Named prepared statements (`{ name: '...' }` in `pg`)     | the statement exists only on one server connection                       | unnamed statements (the `pg` default). PgBouncer ≥ 1.21 with `max_prepared_statements` also works |
+| Temp tables or `WITH HOLD` cursors that span transactions | session-scoped                                                           | keep them inside one transaction                                                                  |
 
 These are transaction-safe: single queries, `BEGIN ... COMMIT` on one
 checked-out `PoolClient`, `SELECT ... FOR UPDATE [SKIP LOCKED]`,
@@ -43,27 +43,27 @@ the unnamed prepared statement).
 
 ### Session-required: must use `DATABASE_DIRECT_URL`
 
-| Where                                                      | What                                                                        |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `src/db/client.ts`: `connectListener`                      | `LISTEN cache_invalidate` for cache invalidation                            |
-| `src/db/listen.ts`: `subscribeIndexed`                     | `LISTEN folder_indexed`. Defaults to `DATABASE_DIRECT_URL`; callers can override `connectionString` |
-| `src/featureFlags.ts`: `listener` option                   | `LISTEN` for flag invalidation. Callers must pass a dedicated direct `Client` |
-| `src/indexer/main.ts`: indexer lock (`tryLockIndexer`)     | process-lifetime session lock. Runs on a dedicated direct `Client`          |
-| `src/indexer/main.ts`: `migrate()` at startup              | schema DDL. Runs on a short-lived direct pool                               |
-| `src/db/migrate.ts` (`npm run db:migrate`)                 | schema DDL. Runs on a direct pool                                           |
-| `src/__tests__/testUtils.ts`: `setupWorkerSchema` / `teardownWorkerSchema` | test DDL. Uses `TEST_DATABASE_DIRECT_URL` / `DATABASE_DIRECT_URL` when set |
+| Where                                                                      | What                                                                                                |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `src/db/client.ts`: `createCacheInvalidationListener`                      | `LISTEN cache_invalidate` for cache invalidation                                                    |
+| `src/db/listen.ts`: `subscribeIndexed`                                     | `LISTEN folder_indexed`. Defaults to `DATABASE_DIRECT_URL`; callers can override `connectionString` |
+| `src/featureFlags.ts`: `listener` option                                   | `LISTEN` for flag invalidation. Callers must pass a dedicated direct `Client`                       |
+| `src/indexer/main.ts`: indexer lock (`tryLockIndexer`)                     | process-lifetime session lock. Runs on a dedicated direct `Client`                                  |
+| `src/indexer/main.ts`: `migrate()` at startup                              | schema DDL. Runs on a short-lived direct pool                                                       |
+| `src/db/migrate.ts` (`npm run db:migrate`)                                 | schema DDL. Runs on a direct pool                                                                   |
+| `src/__tests__/testUtils.ts`: `setupWorkerSchema` / `teardownWorkerSchema` | test DDL. Uses `TEST_DATABASE_DIRECT_URL` / `DATABASE_DIRECT_URL` when set                          |
 
 ### Transaction-safe: pooled `DATABASE_URL`
 
-| Where                                                    | Notes                                                                 |
-| -------------------------------------------------------- | --------------------------------------------------------------------- |
-| `src/container.ts` main pool (API, services)             | single queries                                                        |
-| `src/indexer/stellar.ts`: `processPageInContext`, `recordGap` | `BEGIN ... COMMIT` on one client, `FOR UPDATE`                    |
-| `src/jobs/runner.ts`: `claimOne` and status updates      | `FOR UPDATE SKIP LOCKED` inside one transaction, leases are rows      |
-| `src/middleware/idempotency.ts`                          | single queries                                                        |
-| `src/db/client.ts`: `publishCacheInvalidation`           | `pg_notify` is transaction-safe                                       |
-| `src/featureFlags.ts`: flag writes and `pg_notify`       | single queries                                                        |
-| `src/cli/*` (`abuse`, `flags`, `moderation`, `webhooks`, `doctor`) | single queries                                              |
+| Where                                                              | Notes                                                            |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------- |
+| `src/container.ts` main pool (API, services)                       | single queries                                                   |
+| `src/indexer/stellar.ts`: `processPageInContext`, `recordGap`      | `BEGIN ... COMMIT` on one client, `FOR UPDATE`                   |
+| `src/jobs/runner.ts`: `claimOne` and status updates                | `FOR UPDATE SKIP LOCKED` inside one transaction, leases are rows |
+| `src/middleware/idempotency.ts`                                    | single queries                                                   |
+| `src/db/client.ts`: `publishCacheInvalidation`                     | `pg_notify` is transaction-safe                                  |
+| `src/featureFlags.ts`: flag writes and `pg_notify`                 | single queries                                                   |
+| `src/cli/*` (`abuse`, `flags`, `moderation`, `webhooks`, `doctor`) | single queries                                                   |
 
 ### Known caveat: the test harness
 

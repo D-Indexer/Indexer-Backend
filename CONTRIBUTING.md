@@ -73,7 +73,8 @@ container's working directory.
 | Suite                                               | Runs                                          | Needs                                  |
 | --------------------------------------------------- | --------------------------------------------- | -------------------------------------- |
 | Unit tests (`src/__tests__/*.test.ts`)              | always                                        | nothing; DB and RPC are faked          |
-| Postgres tests (`indexer.db.test.ts`)               | when `TEST_DATABASE_URL` is set; always in CI | a throwaway database (it is wiped)     |
+| Postgres tests (`*.db.test.ts`, `simulation/`, …)   | when `TEST_DATABASE_URL` is set; always in CI | a throwaway database (it is wiped)     |
+| Kubo integration (`ipfs.integration.test.ts`)       | when `IPFS_INTEGRATION=1`; in CI              | a Kubo node at `IPFS_API_URL`          |
 | Testnet integration (`testnet.integration.test.ts`) | when `TESTNET_INTEGRATION=1`; nightly in CI   | `TEST_DATABASE_URL` and network access |
 
 Run the Postgres tests locally against the compose database's server, using a separate
@@ -100,10 +101,14 @@ Event fixtures in `src/__tests__/fixtures/testnet-events.json` are real `getEven
 from the testnet contract. Prefer them, or `makeEvent()` in `eventFixtures.ts`, over
 hand-written XDR.
 
+All tests run on Jest and live under `src/__tests__/`. ESLint rejects test-framework imports
+anywhere else, because production images don't install them. Gate a suite that needs Postgres
+with `describeDb`, and wait for a condition with `waitFor`, both from `testUtils.ts`.
+
 What we expect from a change:
 
 - Bug fixes come with a test that fails without the fix.
-- Indexer changes that touch SQL get a case in `indexer.db.test.ts`.
+- Indexer changes that touch SQL get a case in `indexer.db.test.ts` or `handlers.db.test.ts`.
 - New endpoints validate their input with Zod (`src/validation/schemas.ts`) and are
   documented in [`docs/api.md`](docs/api.md) with request, response and error examples.
 - New configuration goes in `src/config/env.ts`, `.env.example`,
