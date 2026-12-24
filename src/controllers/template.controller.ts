@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import * as templateService from '../services/template';
 import { badRequest, notFound } from '../http/errors';
+import { sendSerialized } from '../http/serialize';
+import { serializeTemplate, serializeTemplateList } from '../validation/responseSchemas';
 import { templateIdSchema } from '../validation/schemas';
 
 export const list = async (_req: Request, res: Response): Promise<void> => {
@@ -15,7 +17,7 @@ export const list = async (_req: Request, res: Response): Promise<void> => {
     req,
     res
   );
-  res.json(templates);
+  sendSerialized(res, serializeTemplateList, templates);
 };
 
 export const getOne = async (req: Request, res: Response): Promise<void> => {
@@ -46,5 +48,5 @@ export const getOne = async (req: Request, res: Response): Promise<void> => {
 
   if (!template) throw notFound('Template not found');
   conditionalGet(resourceEtag(template.registeredAt), template.registeredAt, req, res);
-  res.json(template);
+  sendSerialized(res, serializeTemplate, template);
 };
