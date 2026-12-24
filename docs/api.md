@@ -670,3 +670,59 @@ uses a separate cursor. To stay within provider quotas:
 - Recently active entities are checked first; entities whose TTL is far from expiry are
   refreshed less often.
 - If the RPC returns a rate-limit error the poll backs off and retries on the next interval.
+
+
+---
+
+## Sparse Fieldsets & Related-Resource Expansion
+
+Read endpoints for `folders`, `portfolios`, and `templates` support optional `fields=` and `include=` query parameters.
+
+### `fields=`
+Comma-separated list of top-level fields to return. Unknown fields return `400 Bad Request` with the resource's allowed field list in the error message and `details.allowedFields`.
+
+Allowed fields per resource:
+- **folder**: `owner`, `name`, `templateId`, `claimedAt`, `updatedAt`, `moderation`
+- **portfolio**: `tokenId`, `owner`, `templateId`, `ipfsCid`, `ipfsCidRaw`, `cidValid`, `mintedAt`, `updatedAt`
+- **template**: `id`, `metadataUri`, `creator`, `registeredAt`
+
+### `include=`
+Comma-separated list of directly related resources to expand inline (maximum depth 1; nested paths like `template.folders` are rejected with `400 Bad Request`). Related rows are resolved in batches using `WHERE ... = ANY($1)` (never N+1).
+
+Allowed includes per resource:
+- **folder**: `template`, `portfolio`
+- **portfolio**: `template`, `folder`
+- **template**: `folders`, `portfolios`
+
+### Caching & ETags
+The effective `fields` and `include` parameters are folded into the `ETag` hash (`resourceEtag` / `collectionEtag`), so conditional `GET` requests with different fieldsets or expansions never collide in cache.
+
+---
+
+## Streaming Exports (`GET /exports/:resource`)
+
+Stream large datasets without buffering the entire result set in memory.
+
+- **Supported resources**: `folders`, `portfolios`, `templates`
+- **Content negotiation (`Accept`)**:
+  - `application/x-ndjson` (default when `Accept` is omitted or `*/*`) — newline-delimited JSON objects
+  - `text/csv` — RFC 4180 CSV with header row
+  - Any other `Accept` type returns `406 Not Acceptable`
+- **Snapshot consistency**: Reads execute inside a `REPEATABLE READ READ ONLY` PostgreSQL transaction using a server-side `NO SCROLL` cursor (`DECLARE ... CURSOR` / `FETCH`), and emit `X-Indexed-Ledger` (header and trailer) reflecting the exact snapshot ledger.
+- **Backpressure & abort**: Rows are streamed through `stream.pipeline` with backpressure. Disconnecting mid-stream aborts the cursor, rolls back the transaction, and releases the DB connection.
+- **Concurrency limit**: Each client is limited to **1** concurrent export; additional simultaneous requests return `429 Too Many Requests` with `Retry-After`.
+
+---
+
+## Pagination Cursor Opacity
+
+Keyset pagination cursors are **opaque** tokens formatted as:
+
+```text
+v1.<base64url-payload>.<truncated-hmac-sha256>
+```
+
+- Clients must treat cursors as opaque strings and never construct, parse, or modify them.
+- Each cursor is cryptographically signed with HMAC-SHA256 using `CURSOR_SECRET` (with seamless key rotation via `CURSOR_SECRET_PREVIOUS`).
+- Each cursor is bound to its listing scope `(resource, sort, filters)` and cannot be replayed across different endpoints, sort orders, or filter combinations.
+- Any version mismatch, MAC failure, malformed payload, or scope mismatch returns `400 Bad Request` with `code: "invalid_cursor"`.

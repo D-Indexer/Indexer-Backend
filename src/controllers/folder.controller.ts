@@ -3,6 +3,8 @@ import * as folderService from '../services/folder';
 import { folderNameSchema, stellarAddressSchema } from '../validation/schemas';
 import { badRequest, notFound } from '../http/errors';
 import { cacheTags } from '../middleware/cacheTags';
+import { conditionalGet, resourceEtag } from '../middleware/conditionalGet';
+import { parseSparseFields, projectFields } from '../http/sparseFields';
 
 export const getByAddress = async (req: Request, res: Response): Promise<void> => {
   const address = req.params.address;
@@ -15,10 +17,19 @@ export const getByAddress = async (req: Request, res: Response): Promise<void> =
   const query = atLedgerQuerySchema.safeParse(req.query);
   if (!query.success) throw badRequest(query.error.errors[0].message);
 
+  const sparse = parseSparseFields('folder', req.query as Record<string, unknown>);
+
   const folder = await folderService.getFolderByAddress(parsed.data, query.data.atLedger);
   if (!folder) throw notFound('Folder not found');
-  conditionalGet(resourceEtag(folder.updatedAt), folder.updatedAt, req, res);
-  res.json(folder);
+
+  const [expanded] =
+    sparse.include.length > 0
+      ? await folderService.expandFolders([folder], sparse.include)
+      : [folder];
+
+  conditionalGet(resourceEtag(folder.updatedAt, sparse.cacheKey), folder.updatedAt, req, res);
+  if (res.writableEnded) return;
+  res.json(projectFields(expanded as unknown as Record<string, unknown>, sparse.fields, sparse.include));
 };
 
 export const getByName = async (req: Request, res: Response): Promise<void> => {
@@ -32,8 +43,17 @@ export const getByName = async (req: Request, res: Response): Promise<void> => {
   const query = atLedgerQuerySchema.safeParse(req.query);
   if (!query.success) throw badRequest(query.error.errors[0].message);
 
+  const sparse = parseSparseFields('folder', req.query as Record<string, unknown>);
+
   const folder = await folderService.getFolderByName(parsed.data, query.data.atLedger);
   if (!folder) throw notFound('Folder not found');
-  conditionalGet(resourceEtag(folder.updatedAt), folder.updatedAt, req, res);
-  res.json(folder);
+
+  const [expanded] =
+    sparse.include.length > 0
+      ? await folderService.expandFolders([folder], sparse.include)
+      : [folder];
+
+  conditionalGet(resourceEtag(folder.updatedAt, sparse.cacheKey), folder.updatedAt, req, res);
+  if (res.writableEnded) return;
+  res.json(projectFields(expanded as unknown as Record<string, unknown>, sparse.fields, sparse.include));
 };
