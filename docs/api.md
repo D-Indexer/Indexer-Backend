@@ -670,3 +670,16 @@ uses a separate cursor. To stay within provider quotas:
 - Recently active entities are checked first; entities whose TTL is far from expiry are
   refreshed less often.
 - If the RPC returns a rate-limit error the poll backs off and retries on the next interval.
+
+## Deprecations
+
+Deprecated endpoints and fields emit standard HTTP lifecycle headers driven by route
+metadata in `src/middleware/deprecation.ts`:
+
+- `Deprecation`: RFC 9745 structured-field Unix timestamp (e.g. `@1735689600`).
+- `Sunset`: RFC 8594 HTTP-date indicating planned removal (when scheduled).
+- `Link`: `<docs-url>; rel="deprecation"` pointing to migration documentation.
+
+| Scope | Target | Deprecated | Sunset | Replacement | Docs |
+| ----- | ------ | ---------- | ------ | ----------- | ---- |
+| — | _No active deprecations_ | — | — | — | — |

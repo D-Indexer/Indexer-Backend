@@ -435,3 +435,50 @@ jobs:
             echo "::error::zombie processes accumulated (${zombies})"
             exit 1
           fi
+
+  api-fuzz:
+    runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: folder
+          POSTGRES_PASSWORD: folder
+          POSTGRES_DB: folder_fuzz
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U folder"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Run OpenAPI contract fuzzing (Schemathesis)
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://folder:folder@localhost:5432/folder_fuzz
+          STELLAR_RPC_URL: https://soroban-testnet.stellar.org
+          FOLDER_CONTRACT_ID: CDDQK74SMH4RB4HYLHM6BYZPTAMDMRISHW5Q274KADVZVFD57K43O6KV
+          IPFS_API_URL: http://localhost:5001
+          IPFS_GATEWAY: https://ipfs.io/ipfs
+          FUZZ_MAX_EXAMPLES: "500"
+          FUZZ_TIMEOUT_SECONDS: "600"
+        run: ./scripts/fuzz-api.sh
