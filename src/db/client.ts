@@ -1,6 +1,7 @@
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, type PoolClient, type PoolConfig, type QueryConfig, type QueryResult, type QueryResultRow } from 'pg';
 import { getEnv, getDirectDatabaseUrl } from '../config/env';
 import cache from '../cache';
+import { getDbTimeout } from '../utils/context';
 
 export type PoolEnv = Pick<
   AppEnv,
@@ -15,6 +16,49 @@ const poolConfig: PoolConfig = {
 };
 
 const pool = new Pool(poolConfig);
+
+/**
+ * Execute a query on `db` (defaulting to the shared pool) with the active
+ * per-route `query_timeout` from AsyncLocalStorage context when set.
+ * Safe under PgBouncer transaction pooling because `query_timeout` is enforced
+ * per-query on the client without mutating session state.
+ */
+export async function queryWithRouteTimeout<R extends QueryResultRow = QueryResultRow>(
+  textOrConfig: string | QueryConfig,
+  values?: unknown[],
+  db: Pick<Pool, 'query'> = pool,
+): Promise<QueryResult<R>> {
+  const timeoutMs = getDbTimeout();
+  if (typeof textOrConfig === 'string') {
+    if (timeoutMs !== undefined) {
+      return db.query<R>({ text: textOrConfig, values, query_timeout: timeoutMs } as QueryConfig);
+    }
+    return db.query<R>(textOrConfig, values);
+  }
+  if (timeoutMs !== undefined && !('query_timeout' in textOrConfig)) {
+    return db.query<R>({ ...textOrConfig, query_timeout: timeoutMs } as QueryConfig);
+  }
+  return db.query<R>(textOrConfig);
+}
+
+/**
+ * Apply `SET LOCAL statement_timeout` inside an active transaction on `client`
+ * using the per-route timeout budget from AsyncLocalStorage context (or an
+ * explicit override). Because `SET LOCAL` is transaction-scoped, it is safe
+ * with PgBouncer transaction pooling.
+ */
+export async function withRouteTimeout<T>(
+  client: Pick<PoolClient, 'query'>,
+  fn: () => Promise<T>,
+  overrideTimeoutMs?: number,
+): Promise<T> {
+  const timeoutMs = overrideTimeoutMs ?? getDbTimeout();
+  if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    const ms = Math.floor(timeoutMs);
+    await client.query(`SET LOCAL statement_timeout = ${ms}`);
+  }
+  return fn();
+}
 
 export default pool;
 

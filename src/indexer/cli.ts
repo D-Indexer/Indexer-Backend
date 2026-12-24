@@ -2,13 +2,80 @@ import 'dotenv/config';
 import { getEnv } from '../config/env';
 import pool from '../db/client';
 import { listGaps, markGapFilled, readState, retryRejected, STATE, writeState } from './stellar';
+import { rebuildReadModel, rollbackReadModel } from './rebuild';
 
 const USAGE = `Usage:
   npm run indexer -- status                 Print indexer state as JSON
   npm run indexer -- reset-cursor <ledger>  Re-index from <ledger> (already-stored events are skipped)
+  npm run indexer -- rebuild --into <schema> [--batch-size <n>] [--catch-up-ledgers <k>] [--rollback-ttl-hours <h>] [--no-swap]
+                                            Replay stored events into <schema> and swap atomically
+  npm run indexer -- rebuild --rollback <schema>
+                                            Atomically roll back to a previously swapped schema
   npm run indexer -- healthcheck            Exit 1 if the indexer has not succeeded recently
                                             (manual use only; containers probe the embedded
                                             /healthz and /readyz HTTP endpoints instead)`;
+
+export type ParsedRebuildArgs =
+  | { mode: 'rebuild'; targetSchema: string; batchSize?: number; catchUpThresholdLedgers?: number; rollbackTtlHours?: number; swap: boolean }
+  | { mode: 'rollback'; fromSchema: string };
+
+export function parseRebuildArgs(args: string[]): ParsedRebuildArgs | null {
+  let targetSchema: string | undefined;
+  let rollbackSchema: string | undefined;
+  let batchSize: number | undefined;
+  let catchUpThresholdLedgers: number | undefined;
+  let rollbackTtlHours: number | undefined;
+  let swap = true;
+
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    switch (flag) {
+      case '--into':
+        targetSchema = args[++i];
+        break;
+      case '--rollback':
+        rollbackSchema = args[++i];
+        break;
+      case '--batch-size': {
+        const val = Number(args[++i]);
+        if (!Number.isInteger(val) || val <= 0) return null;
+        batchSize = val;
+        break;
+      }
+      case '--catch-up-ledgers': {
+        const val = Number(args[++i]);
+        if (!Number.isInteger(val) || val < 0) return null;
+        catchUpThresholdLedgers = val;
+        break;
+      }
+      case '--rollback-ttl-hours': {
+        const val = Number(args[++i]);
+        if (!Number.isInteger(val) || val <= 0) return null;
+        rollbackTtlHours = val;
+        break;
+      }
+      case '--no-swap':
+        swap = false;
+        break;
+      default:
+        return null;
+    }
+  }
+
+  if (rollbackSchema && targetSchema) return null;
+  if (rollbackSchema) return { mode: 'rollback', fromSchema: rollbackSchema };
+  if (targetSchema) {
+    return {
+      mode: 'rebuild',
+      targetSchema,
+      batchSize,
+      catchUpThresholdLedgers,
+      rollbackTtlHours,
+      swap,
+    };
+  }
+  return null;
+}
 
 export async function run(args: string[]): Promise<number> {
   const [command, arg] = args;
@@ -80,6 +147,28 @@ export async function run(args: string[]): Promise<number> {
       const { stale } = await readStaleness(pool, getEnv().INDEXER_STALE_AFTER_MS);
       if (stale) console.error(`indexer unhealthy: ${JSON.stringify(state)}`);
       return stale ? 1 : 0;
+    }
+    case 'rebuild': {
+      const parsed = parseRebuildArgs(args.slice(1));
+      if (!parsed) {
+        console.error('rebuild: invalid arguments');
+        console.error(USAGE);
+        return 2;
+      }
+      if (parsed.mode === 'rollback') {
+        const result = await rollbackReadModel(pool, { fromSchema: parsed.fromSchema });
+        console.log(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      const result = await rebuildReadModel(pool, {
+        targetSchema: parsed.targetSchema,
+        batchSize: parsed.batchSize,
+        catchUpThresholdLedgers: parsed.catchUpThresholdLedgers,
+        rollbackTtlHours: parsed.rollbackTtlHours,
+        swap: parsed.swap,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      return 0;
     }
     case 'orphans': {
       const { rows } = await pool.query(

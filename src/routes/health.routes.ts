@@ -3,6 +3,7 @@ import pool from '../db/client';
 import { getEnv } from '../config/env';
 import { readState, STATE } from '../indexer/stellar';
 import { getCacheStats } from '../cache';
+import { ROUTE_TIMEOUT_BUDGETS, routeTimeout } from '../middleware/routeTimeout';
 
 export interface HealthRoutesDeps {
   db: Pool;
@@ -101,6 +102,7 @@ router.get('/live', (req, res) => {
  */
 router.get(
   '/ready',
+  routeTimeout(ROUTE_TIMEOUT_BUDGETS['GET /health/ready'], 'GET /health/ready'),
   asyncHandler(async (req, res) => {
     if (isShuttingDown()) {
       res.setHeader('Connection', 'close');
@@ -131,7 +133,7 @@ router.get(
  * visibility but doesn't affect the status code; the indexer process has its
  * own healthcheck (`npm run indexer -- healthcheck`).
  */
-router.get('/', async (req, res) => {
+router.get('/', routeTimeout(ROUTE_TIMEOUT_BUDGETS['GET /health'], 'GET /health'), async (req, res) => {
   let dbOk = false;
   let state: Partial<Record<string, string>> = {};
   try {
