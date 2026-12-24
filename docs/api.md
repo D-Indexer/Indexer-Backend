@@ -476,6 +476,10 @@ Errors: `400` malformed JSON, `422` schema violations.
 - The API validates against the version declared in the manifest; an unknown
   `schemaVersion` is a `422` with `path: "/schemaVersion"`.
 
+## `GET /ipfs/:cid`
+
+Fetch the root object for a CID referenced by a visible portfolio. The same access checks apply to subpaths.
+
 ## `GET /ipfs/:cid/*`
 
 Content-addressed gateway proxy. Serves content from the local Kubo node **only** for CIDs
