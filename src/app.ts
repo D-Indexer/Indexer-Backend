@@ -5,6 +5,7 @@ import { createTemplateRoutes } from './routes/template.routes';
 import { createUploadRoutes } from './routes/upload.routes';
 import { createPortfolioRoutes } from './routes/portfolio.routes';
 import { createHealthRoutes } from './routes/health.routes';
+import { createExportRoutes } from './routes/export.routes';
 import { errorHandler } from './middleware/errorHandler';
 import { multerErrorHandler } from './middleware/multerErrorHandler';
 import { notFoundHandler } from './middleware/notFound';
@@ -124,6 +125,7 @@ export function createApp(deps: AppDependencies) {
   app.use('/folders', createFolderRoutes(deps));
   app.use('/templates', createTemplateRoutes(deps));
   app.use('/portfolios', createPortfolioRoutes(deps));
+  app.use('/exports', createExportRoutes(deps as { db?: import('pg').Pool }));
   app.use('/upload', requireFeature(featureFlags, ROUTE_FLAGS.uploads), createUploadRoutes(deps));
   app.use('/health', createHealthRoutes(deps));
 

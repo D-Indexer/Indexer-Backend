@@ -158,6 +158,16 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
     default: 'info',
     example: 'info',
   },
+  CURSOR_SECRET: {
+    description: 'Primary HMAC secret used to sign and verify pagination cursors.',
+    example: 'change-me-to-a-32-byte-random-secret',
+    secret: true,
+  },
+  CURSOR_SECRET_PREVIOUS: {
+    description: 'Previous HMAC secret accepted during cursor key rotation.',
+    example: 'previous-32-byte-random-secret',
+    secret: true,
+  },
 };
 
 /** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
@@ -275,6 +285,12 @@ export const envSchema = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((value) => value === 'true' || value === '1'),
+    CURSOR_SECRET: z
+      .union([z.literal('').transform(() => undefined), z.string().min(16)])
+      .optional(),
+    CURSOR_SECRET_PREVIOUS: z
+      .union([z.literal('').transform(() => undefined), z.string().min(16)])
+      .optional(),
   })
   .superRefine((env, ctx) => {
     const corsOrigin = env.CORS_ORIGIN;

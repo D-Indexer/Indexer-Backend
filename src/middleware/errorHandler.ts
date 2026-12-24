@@ -60,8 +60,15 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     }
   }
 
+  if (err instanceof HttpError && err.headers) {
+    for (const [key, value] of Object.entries(err.headers)) {
+      res.setHeader(key, value);
+    }
+  }
+
   res.status(statusCode).json({
     error: message,
+    ...(err instanceof HttpError && err.code !== undefined ? { code: err.code } : {}),
     ...(err instanceof HttpError && err.details !== undefined ? { details: err.details } : {}),
     requestId: _req.id,
   });
