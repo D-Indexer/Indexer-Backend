@@ -691,7 +691,8 @@ export function parseEventId(id: string): {
 async function storeEvent(
   client: PoolClient,
   contractId: string,
-  event: RawEvent
+  event: RawEvent,
+  eventIdx = 0
 ): Promise<'applied' | 'ignored' | 'rejected' | 'orphaned' | 'duplicate'> {
   let topic = '';
   let decoded: DecodedEvent | null = null;
@@ -743,23 +744,32 @@ async function storeEvent(
     return { outcome: status as 'ignored' | 'rejected', tags: [] };
   }
 
-  await client.query('SAVEPOINT apply_event');
+  const savepoint = `event_${eventIdx}`;
+  await client.query(`SAVEPOINT ${savepoint}`);
   try {
     await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
     await enqueueOutbox(client, event, decoded);
-    await client.query('RELEASE SAVEPOINT apply_event');
+    await client.query(`RELEASE SAVEPOINT ${savepoint}`);
     return { outcome: 'applied', tags: cacheTagsFor(decoded) };
   } catch (err) {
     if (!isDeterministicDbError(err)) throw err;
-    await client.query('ROLLBACK TO SAVEPOINT apply_event');
-    const message = err instanceof Error ? err.message : String(err);
+    await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+    await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+    const sqlstate = (err as { code?: string })?.code ?? 'UNKNOWN';
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = `[${sqlstate}] ${rawMessage}`;
     await client.query(
       network
         ? "UPDATE contract_events SET status = 'rejected', error = $3 WHERE network = $1 AND id = $2"
         : "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
       network ? [network, event.id, message] : [event.id, message]
     );
-    logger.warn('Rejected contract event the database refused', { id: event.id, topic, error: message });
+    logger.warn('Quarantined contract event after deterministic database error', {
+      id: event.id,
+      topic,
+      sqlstate,
+      error: rawMessage,
+    });
     return { outcome: 'rejected', tags: [] };
   }
 }
@@ -795,13 +805,23 @@ async function enqueueOutbox(client: PoolClient, event: RawEvent, decoded: Decod
  * Events already stored (same RPC event id) are skipped, so replaying a page
  * after a crash or a manual cursor rewind is safe.
  */
-export async function processPage(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+export async function processPage(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  options?: Pick<IndexerConfig, 'maxRejectionRate' | 'minRejectionSample'>
+): Promise<PageResult> {
   return runWithContext({ pageId: page.cursor, cursor: page.cursor }, () =>
-    processPageInContext(db, contractId, page)
+    processPageInContext(db, contractId, page, options)
   );
 }
 
-async function processPageInContext(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+async function processPageInContext(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  options?: Pick<IndexerConfig, 'maxRejectionRate' | 'minRejectionSample'>
+): Promise<PageResult> {
   const result: PageResult = { applied: 0, ignored: 0, rejected: 0, duplicates: 0 };
   const affectedKeys = new Set<string>();
   const client = await db.connect();
@@ -817,9 +837,10 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       [STATE.version]
     );
     const expectedVersion = Number(rows[0]?.value ?? 0) || 0;
-    for (const event of page.events) {
+    for (let idx = 0; idx < page.events.length; idx++) {
+      const event = page.events[idx];
       if (event.contractId !== contractId) continue;
-      const outcome = await storeEvent(client, contractId, event);
+      const outcome = await storeEvent(client, contractId, event, idx);
       if (outcome === 'applied') {
         try {
           const decoded = decodeEvent(event);
@@ -836,6 +857,12 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
         for (const key of affectedEntityKeys(event)) affectedKeys.add(key);
       }
     }
+    // Guard with rejection-rate circuit breaker BEFORE advancing the cursor or
+    // committing the page so systemic handler/schema bugs still halt.
+    if (options) {
+      assertRejectionRate(result, options);
+    }
+
     // The paging cursor encodes how far the RPC scanned (the chain tip for a
     // partial page), which is further than the last event's ledger.
     const lastLedger = scannedLedger(page);
@@ -1109,8 +1136,7 @@ export async function pollOnce(deps: IndexerDependencies): Promise<{ events: num
   // the page is empty (e.g. a caught-up poll at the chain tip).
   await ensurePartitions(deps.db, Math.max(scannedLedger(page), page.latestLedger));
 
-  const result = await processPage(deps.db, deps.config.contractId, page);
-  assertRejectionRate(result, deps.config);
+  const result = await processPage(deps.db, deps.config.contractId, page, deps.config);
   if (page.events.length > 0) {
     logger.info('Indexed events', {
       applied: result.applied,

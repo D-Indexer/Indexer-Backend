@@ -11,6 +11,7 @@ import { notFoundHandler } from './middleware/notFound';
 import { requestId } from './middleware/requestId';
 import { readConsistency } from './middleware/readConsistency';
 import { securityHeaders } from './middleware/securityHeaders';
+import { jsonBodyGuard, queryPollutionGuard, safeJsonReviver } from './middleware/bodyGuard';
 import { noStore } from './middleware/conditionalGet';
 import { AppEnv } from './config/env';
 import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
@@ -103,7 +104,9 @@ export function createApp(deps: AppDependencies) {
   });
   app.use(securityHeaders);
   app.use(cors({ origin: corsOrigin(env) }));
-  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT }));
+  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT, reviver: safeJsonReviver }));
+  app.use(jsonBodyGuard());
+  app.use(queryPollutionGuard());
   const defaultNetworkPassphrase = env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE;
   app.use(networkMiddleware(defaultNetworkPassphrase));
 
