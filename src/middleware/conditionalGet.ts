@@ -24,10 +24,11 @@ export function collectionEtag(items: Array<{ marker: string | Date | null | und
 
 function etagMatches(header: string, etag: string): boolean {
   if (header.trim() === '*') return true;
+  const normalizedTarget = etag.trim().replace(/^W\//, '');
   return header
     .split(',')
     .map((candidate) => candidate.trim().replace(/^W\//, ''))
-    .some((candidate) => candidate === etag);
+    .some((candidate) => candidate === normalizedTarget);
 }
 
 function notModifiedSince(header: string, lastModified: Date): boolean {
@@ -67,7 +68,7 @@ export function conditionalGet(etag: string, lastModified: Date | null, req: Req
     return;
   }
 
-  res.setHeader('Vary', 'Origin');
+  res.vary('Origin');
 }
 
 /** `Cache-Control: no-store` for endpoints whose responses must never be cached. */

@@ -12,6 +12,8 @@ import { requestId } from './middleware/requestId';
 import { readConsistency } from './middleware/readConsistency';
 import { securityHeaders } from './middleware/securityHeaders';
 import { noStore } from './middleware/conditionalGet';
+import { compressionMiddleware } from './middleware/compression';
+import { deprecationMiddleware } from './middleware/deprecation';
 import { AppEnv } from './config/env';
 import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
 
@@ -103,6 +105,8 @@ export function createApp(deps: AppDependencies) {
   });
   app.use(securityHeaders);
   app.use(cors({ origin: corsOrigin(env) }));
+  app.use(compressionMiddleware({ enabled: env.COMPRESSION_ENABLED }));
+  app.use(deprecationMiddleware());
   app.use(express.json({ limit: env.REQUEST_BODY_LIMIT }));
   const defaultNetworkPassphrase = env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE;
   app.use(networkMiddleware(defaultNetworkPassphrase));

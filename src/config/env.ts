@@ -158,6 +158,11 @@ export const envVarMeta: Record<keyof AppEnv, EnvVarMeta> = {
     default: 'info',
     example: 'info',
   },
+  COMPRESSION_ENABLED: {
+    description: 'Enable Brotli/gzip HTTP response compression for payloads >= 1 KB.',
+    default: 'true',
+    example: 'true',
+  },
 };
 
 /** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
@@ -274,6 +279,10 @@ export const envSchema = z
     PORTFOLIO_TRANSFERS_ENABLED: z
       .enum(['true', 'false', '1', '0'])
       .default('false')
+      .transform((value) => value === 'true' || value === '1'),
+    COMPRESSION_ENABLED: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
       .transform((value) => value === 'true' || value === '1'),
   })
   .superRefine((env, ctx) => {
