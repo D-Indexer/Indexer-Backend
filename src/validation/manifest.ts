@@ -1,3 +1,4 @@
+import { cidSchema } from './schemas';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020';
@@ -165,7 +166,16 @@ export function validateManifest(input: unknown): ManifestValidationResult {
 
   const version = (input as { schemaVersion: number }).schemaVersion;
   const validate = loadSchema(version);
-  const valid = validate(input) as boolean;
+  // The public HTTP format uses numeric versions and CID shorthand.
+  const body = input as { items?: unknown };
+  const valid = validate({
+    ...body, schemaVersion: String(version),
+    items: Array.isArray(body.items) ? body.items.map(entry => {
+      if (!entry || typeof entry !== 'object' || !('cid' in entry) || 'uri' in entry) return entry;
+      const {cid, ...rest} = entry;
+      return { ...rest, uri: typeof cid === 'string' && cidSchema.safeParse(cid).success ? 'ipfs://' + cid : null };
+    }) : body.items,
+  });
 
   if (valid) {
     return { valid: true, errors: [] };

@@ -1,3 +1,4 @@
+import { createIpfsRoutes } from './routes/ipfs.routes';
 import express, { RequestHandler } from 'express';
 import cors from 'cors';
 import { createFolderRoutes } from './routes/folder.routes';
@@ -22,7 +23,7 @@ import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
  */
 export interface AppDependencies {
   env: AppEnv;
-  db: unknown;
+  db: import('pg').Pool;
   services: Record<string, unknown>;
   featureFlags: FeatureFlagService;
 }
@@ -111,7 +112,7 @@ export function createApp(deps: AppDependencies) {
   app.use(overloadMiddleware);
 
   // #187 – Shed load when the DB pool is saturated.
-  app.use(dbLoadShedding(pool, env));
+  app.use(dbLoadShedding(deps.db, env));
 
   app.get('/', (_req, res) => {
     res.json({
@@ -121,6 +122,7 @@ export function createApp(deps: AppDependencies) {
     });
   });
 
+  app.use('/ipfs', createIpfsRoutes(deps));
   app.use('/folders', createFolderRoutes(deps));
   app.use('/templates', createTemplateRoutes(deps));
   app.use('/portfolios', createPortfolioRoutes(deps));

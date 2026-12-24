@@ -2,11 +2,8 @@ import { Router, Request, Response } from 'express';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { logger } from '../utils/logger';
-import { isCidReferenced } from '../services/ipfs';
+import type { Dependencies } from './collections';
 
-const router = Router();
-
-const IPFS_GATEWAY = process.env.IPFS_GATEWAY || 'http://127.0.0.1:8080';
 const IPFS_API = process.env.IPFS_API || 'http://127.0.0.1:5001';
 
 // CIDv0: Qm... (base58btc, 46 chars)
@@ -70,7 +67,7 @@ function setSecurityHeaders(res: Response, cid: string): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox",
+    "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
   );
 }
 
@@ -84,12 +81,7 @@ function buildUpstreamUrl(cid: string, subPath: string): string {
   return encodedPath ? `${base}/${encodedPath}` : base;
 }
 
-async function streamFromKubo(
-  req: Request,
-  res: Response,
-  cid: string,
-  subPath: string,
-): Promise<void> {
+async function streamFromKubo(req: Request, res: Response, cid: string, subPath: string): Promise<void> {
   const url = buildUpstreamUrl(cid, subPath);
 
   const headers: Record<string, string> = {};
@@ -101,7 +93,7 @@ async function streamFromKubo(
   try {
     upstream = await fetch(url, { method: 'POST', headers });
   } catch (err) {
-    logger.error({ err, cid }, 'Failed to contact Kubo for IPFS content');
+    logger.error('Failed to contact Kubo for IPFS content', { err, cid });
     if (!res.headersSent) {
       res.status(502).json({ error: 'IPFS gateway unavailable' });
     }
@@ -116,7 +108,7 @@ async function streamFromKubo(
   }
 
   if (!upstream.ok && upstream.status !== 206) {
-    logger.warn({ cid, status: upstream.status }, 'Kubo returned non-OK status');
+    logger.warn('Kubo returned non-OK status', { cid, status: upstream.status });
     if (!res.headersSent) {
       res.status(502).json({ error: 'IPFS gateway error' });
     }
@@ -147,79 +139,90 @@ async function streamFromKubo(
   }
 
   const nodeStream = Readable.fromWeb(
-    upstream.body as unknown as import('stream/web').ReadableStream<Uint8Array>,
+    upstream.body as unknown as import('stream/web').ReadableStream<Uint8Array>
   );
 
   try {
     await pipeline(nodeStream, res);
   } catch (err) {
     // Client disconnects / aborted streams are expected; log at debug level.
-    logger.debug({ err, cid }, 'IPFS stream terminated');
+    logger.debug('IPFS stream terminated', { err, cid });
     if (!res.writableEnded) {
       res.destroy();
     }
   }
 }
 
-router.get('/:cid/*', async (req: Request, res: Response) => {
-  const rawCid = req.params.cid;
-  const subPath = (req.params as Record<string, unknown>)[0] as string | undefined;
-
-  if (!rawCid || !isValidCid(rawCid)) {
-    res.status(400).json({ error: 'Invalid CID' });
-    return;
+export function createIpfsRoutes({ db }: Dependencies): Router {
+  const router = Router();
+  async function isCidReferenced(cid: string) {
+    const result = await db.query(
+      'SELECT 1 FROM portfolios WHERE ipfs_cid=$1 AND NOT EXISTS (SELECT 1 FROM hidden_portfolios h WHERE h.owner=portfolios.owner) LIMIT 1',
+      [cid]
+    );
+    return result.rowCount === 1;
   }
+  router.get('/:cid/*path', async (req: Request, res: Response) => {
+    const rawCid = req.params.cid;
+    const subPath = (req.params as { path?: string[] }).path?.join('/');
 
-  const cid = rawCid;
+    if (typeof rawCid !== 'string' || !isValidCid(rawCid)) {
+      res.status(400).json({ error: 'Invalid CID' });
+      return;
+    }
 
-  let referenced: boolean;
-  try {
-    referenced = await isCidReferenced(cid);
-  } catch (err) {
-    logger.error({ err, cid }, 'Failed to check IPFS allow-list');
-    res.status(500).json({ error: 'Internal error' });
-    return;
-  }
+    const cid = rawCid;
 
-  if (!referenced) {
-    // Do not contact Kubo for unreferenced CIDs.
-    res.status(404).json({ error: 'Not found' });
-    return;
-  }
+    let referenced: boolean;
+    try {
+      referenced = await isCidReferenced(cid);
+    } catch (err) {
+      logger.error('Failed to check IPFS allow-list', { err, cid });
+      res.status(500).json({ error: 'Internal error' });
+      return;
+    }
 
-  const safeSubPath = (subPath ?? '').replace(/^\/+/, '');
-  if (safeSubPath.split('/').some((seg) => seg === '..' || seg === '.')) {
-    res.status(400).json({ error: 'Invalid path' });
-    return;
-  }
+    if (!referenced) {
+      // Do not contact Kubo for unreferenced CIDs.
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
 
-  await streamFromKubo(req, res, cid, safeSubPath);
-});
+    const safeSubPath = (subPath ?? '').replace(/^\/+/, '');
+    if (safeSubPath.split('/').some((seg) => seg === '..' || seg === '.')) {
+      res.status(400).json({ error: 'Invalid path' });
+      return;
+    }
 
-// Also support the bare CID (no sub-path) case.
-router.get('/:cid', async (req: Request, res: Response) => {
-  const rawCid = req.params.cid;
+    await streamFromKubo(req, res, cid, safeSubPath);
+  });
 
-  if (!rawCid || !isValidCid(rawCid)) {
-    res.status(400).json({ error: 'Invalid CID' });
-    return;
-  }
+  // Also support the bare CID (no sub-path) case.
+  router.get('/:cid', async (req: Request, res: Response) => {
+    const rawCid = req.params.cid;
 
-  let referenced: boolean;
-  try {
-    referenced = await isCidReferenced(rawCid);
-  } catch (err) {
-    logger.error({ err, cid: rawCid }, 'Failed to check IPFS allow-list');
-    res.status(500).json({ error: 'Internal error' });
-    return;
-  }
+    if (typeof rawCid !== 'string' || !isValidCid(rawCid)) {
+      res.status(400).json({ error: 'Invalid CID' });
+      return;
+    }
 
-  if (!referenced) {
-    res.status(404).json({ error: 'Not found' });
-    return;
-  }
+    let referenced: boolean;
+    try {
+      referenced = await isCidReferenced(rawCid);
+    } catch (err) {
+      logger.error('Failed to check IPFS allow-list', { err, cid: rawCid });
+      res.status(500).json({ error: 'Internal error' });
+      return;
+    }
 
-  await streamFromKubo(req, res, rawCid, '');
-});
+    if (!referenced) {
+      res.status(404).json({ error: 'Not found' });
+      return;
+    }
 
-export default router;
+    await streamFromKubo(req, res, rawCid, '');
+  });
+
+  return router;
+}
+export default createIpfsRoutes;
