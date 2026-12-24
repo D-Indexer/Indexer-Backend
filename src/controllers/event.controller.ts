@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import * as eventService from '../services/event';
 import { asyncHandler } from '../middleware/asyncHandler';
 import { badRequest, notFound } from '../http/errors';
+import { sendSerialized } from '../http/serialize';
+import { serializeEvent, serializeEventPage } from '../validation/responseSchemas';
 import { eventIdSchema, eventListQuerySchema } from '../validation/schemas';
 
 export const list = asyncHandler(async (req: Request, res: Response) => {
@@ -14,7 +16,7 @@ export const list = asyncHandler(async (req: Request, res: Response) => {
   }
 
   const page = await eventService.listEvents(parsed.data);
-  res.json(page);
+  sendSerialized(res, serializeEventPage, page);
 });
 
 export const getOne = asyncHandler(async (req: Request, res: Response) => {
@@ -23,5 +25,5 @@ export const getOne = asyncHandler(async (req: Request, res: Response) => {
 
   const event = await eventService.getEvent(parsed.data);
   if (!event) throw notFound('Event not found');
-  res.json(event);
+  sendSerialized(res, serializeEvent, event);
 });

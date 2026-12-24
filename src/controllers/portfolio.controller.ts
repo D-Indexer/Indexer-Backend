@@ -2,6 +2,8 @@ import { Request, Response } from 'express';
 import * as portfolioService from '../services/portfolio';
 import { stellarAddressSchema } from '../validation/schemas';
 import { badRequest, notFound } from '../http/errors';
+import { sendSerialized } from '../http/serialize';
+import { serializePortfolio } from '../validation/responseSchemas';
 import { validateManifest } from '../validation/manifest';
 
 export const getByAddress = async (req: Request, res: Response): Promise<void> => {
@@ -27,7 +29,7 @@ export const getByAddress = async (req: Request, res: Response): Promise<void> =
         `atLedger ${atLedger} is outside the indexed ledger range`,
       );
     }
-    res.json(result);
+    sendSerialized(res, serializePortfolio, result);
     return;
   }
 
@@ -36,5 +38,5 @@ export const getByAddress = async (req: Request, res: Response): Promise<void> =
     : await portfolioService.getPortfolio(parsed.data);
   if (!portfolio) throw notFound('Portfolio not found');
   conditionalGet(resourceEtag(portfolio.updatedAt), portfolio.updatedAt, req, res);
-  res.json(portfolio);
+  sendSerialized(res, serializePortfolio, portfolio);
 };
