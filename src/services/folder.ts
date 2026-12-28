@@ -1,7 +1,8 @@
 import type { Pool } from 'pg';
-import pool from '../db/client';
-import { Folder } from '../types';
+import { Folder, Portfolio, Template } from '../types';
 import { CursorOrder, ListCursor, encodeCursor } from '../http/cursor';
+import { getTemplatesByIds } from './template';
+import { getPortfoliosByOwners } from './portfolio';
 
 // Mirrors the constants of the same name in ../validation/schemas, which this
 // file does not import: that module also pulls in @stellar/stellar-sdk and a
@@ -88,6 +89,8 @@ export type FolderPage = {
   items: Folder[];
   /** Cursor for the next page, or null when this is the last page. */
   nextCursor: string | null;
+  /** Folders across all pages. */
+  total: ListingTotal;
 };
 
 /**
@@ -111,22 +114,116 @@ export async function listFolders(options: {
   }
   params.push(limit + 1);
 
-  const { rows } = await pool.query<FolderRow>(
-    `SELECT ${COLUMNS} FROM folders f
+  const [{ rows }, total] = await Promise.all([
+    pool.query<FolderRow>(
+      `SELECT ${COLUMNS} FROM folders f
       WHERE ${where.join(' AND ')}
       ORDER BY f.${order} ASC, f.owner ASC
       LIMIT $${params.length}`,
-    params
-  );
+      params
+    ),
+    getListingTotal('folders'),
+  ]);
 
   const page = rows.slice(0, limit);
   const last = page[page.length - 1];
   const nextCursor =
     rows.length > limit && last
-      ? encodeCursor({ order, at: last.claimed_at.toISOString(), owner: last.owner })
+      ? encodeCursor(
+          { order, at: last.claimed_at.toISOString(), owner: last.owner },
+          { resource: 'folders', sort: order },
+        )
       : null;
 
-  return { items: page.map(mapFolder), nextCursor };
+  return { items: page.map(mapFolder), nextCursor, total };
+}
+
+export async function getFoldersByOwners(
+  owners: readonly string[],
+  db: Pick<Pool, 'query'> = pool,
+): Promise<Map<string, Folder>> {
+  const unique = Array.from(new Set(owners));
+  const map = new Map<string, Folder>();
+  if (unique.length === 0) return map;
+
+  const { rows } = await db.query<FolderRow>(
+    `SELECT ${COLUMNS} FROM folders WHERE owner = ANY($1)`,
+    [unique],
+  );
+  for (const row of rows) {
+    map.set(row.owner, mapFolder(row));
+  }
+  return map;
+}
+
+export async function getFoldersByTemplateIds(
+  templateIds: readonly number[],
+  db: Pick<Pool, 'query'> = pool,
+): Promise<Map<number, Folder[]>> {
+  const unique = Array.from(new Set(templateIds));
+  const map = new Map<number, Folder[]>();
+  if (unique.length === 0) return map;
+
+  const { rows } = await db.query<FolderRow>(
+    `SELECT ${COLUMNS} FROM folders WHERE template_id = ANY($1) ORDER BY claimed_at ASC, owner ASC`,
+    [unique],
+  );
+  for (const row of rows) {
+    const folder = mapFolder(row);
+    if (folder.templateId !== null) {
+      const list = map.get(folder.templateId) ?? [];
+      list.push(folder);
+      map.set(folder.templateId, list);
+    }
+  }
+  return map;
+}
+
+export type ExpandedFolder = FolderWithModeration & {
+  template?: Template | null;
+  portfolio?: Portfolio | null;
+};
+
+/**
+ * Batch-expand related resources (`template`, `portfolio`) for a list of
+ * folders using `WHERE ... = ANY($1)` queries (never N+1).
+ */
+export async function expandFolders(
+  folders: readonly FolderWithModeration[],
+  include: readonly string[],
+  db: Pick<Pool, 'query'> = pool,
+): Promise<ExpandedFolder[]> {
+  if (folders.length === 0 || include.length === 0) {
+    return folders.map((f) => ({ ...f }));
+  }
+
+  const includeSet = new Set(include);
+  const [templatesById, portfoliosByOwner] = await Promise.all([
+    includeSet.has('template')
+      ? getTemplatesByIds(
+          folders.map((f) => f.templateId).filter((id): id is number => id !== null),
+          db,
+        )
+      : Promise.resolve(new Map<number, Template>()),
+    includeSet.has('portfolio')
+      ? getPortfoliosByOwners(
+          folders.map((f) => f.owner),
+          db,
+        )
+      : Promise.resolve(new Map<string, Portfolio>()),
+  ]);
+
+  return folders.map((folder) => {
+    const expanded: ExpandedFolder = { ...folder };
+    if (includeSet.has('template')) {
+      expanded.template =
+        folder.templateId !== null ? (templatesById.get(folder.templateId) ?? null) : null;
+    }
+    if (includeSet.has('portfolio')) {
+      expanded.portfolio = portfoliosByOwner.get(folder.owner) ?? null;
+    }
+    return expanded;
+  });
 }
 
 export type NameAvailability = {

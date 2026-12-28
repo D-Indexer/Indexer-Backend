@@ -1,5 +1,7 @@
 import type { Pool } from 'pg';
-import { Portfolio } from '../types';
+import { Folder, Portfolio, Template } from '../types';
+import { getTemplatesByIds } from './template';
+import { getFoldersByOwners } from './folder';
 
 type PortfolioRow = {
   token_id: string | number;
@@ -78,4 +80,89 @@ export async function getPortfolio(owner: string): Promise<Portfolio | null> {
   );
   const row = rows[0];
   return row ? mapPortfolio(row) : null;
+}
+
+export async function getPortfoliosByOwners(
+  owners: readonly string[],
+  db: Pick<Pool, 'query'> = pool,
+): Promise<Map<string, Portfolio>> {
+  const unique = Array.from(new Set(owners));
+  const map = new Map<string, Portfolio>();
+  if (unique.length === 0) return map;
+
+  const { rows } = await db.query<PortfolioRow>(
+    'SELECT token_id, owner, template_id, ipfs_cid, ipfs_cid_raw, cid_valid, minted_at, updated_at FROM portfolios WHERE owner = ANY($1)',
+    [unique],
+  );
+  for (const row of rows) {
+    map.set(row.owner, mapPortfolio(row));
+  }
+  return map;
+}
+
+export async function getPortfoliosByTemplateIds(
+  templateIds: readonly number[],
+  db: Pick<Pool, 'query'> = pool,
+): Promise<Map<number, Portfolio[]>> {
+  const unique = Array.from(new Set(templateIds));
+  const map = new Map<number, Portfolio[]>();
+  if (unique.length === 0) return map;
+
+  const { rows } = await db.query<PortfolioRow>(
+    'SELECT token_id, owner, template_id, ipfs_cid, ipfs_cid_raw, cid_valid, minted_at, updated_at FROM portfolios WHERE template_id = ANY($1) ORDER BY minted_at ASC, token_id ASC',
+    [unique],
+  );
+  for (const row of rows) {
+    const portfolio = mapPortfolio(row);
+    const list = map.get(portfolio.templateId) ?? [];
+    list.push(portfolio);
+    map.set(portfolio.templateId, list);
+  }
+  return map;
+}
+
+export type ExpandedPortfolio = Portfolio & {
+  template?: Template | null;
+  folder?: Folder | null;
+};
+
+/**
+ * Batch-expand related resources (`template`, `folder`) for a list of
+ * portfolios using `WHERE ... = ANY($1)` queries (never N+1).
+ */
+export async function expandPortfolios(
+  portfolios: readonly Portfolio[],
+  include: readonly string[],
+  db: Pick<Pool, 'query'> = pool,
+): Promise<ExpandedPortfolio[]> {
+  if (portfolios.length === 0 || include.length === 0) {
+    return portfolios.map((p) => ({ ...p }));
+  }
+
+  const includeSet = new Set(include);
+  const [templatesById, foldersByOwner] = await Promise.all([
+    includeSet.has('template')
+      ? getTemplatesByIds(
+          portfolios.map((p) => p.templateId),
+          db,
+        )
+      : Promise.resolve(new Map<number, Template>()),
+    includeSet.has('folder')
+      ? getFoldersByOwners(
+          portfolios.map((p) => p.owner),
+          db,
+        )
+      : Promise.resolve(new Map<string, Folder>()),
+  ]);
+
+  return portfolios.map((portfolio) => {
+    const expanded: ExpandedPortfolio = { ...portfolio };
+    if (includeSet.has('template')) {
+      expanded.template = templatesById.get(portfolio.templateId) ?? null;
+    }
+    if (includeSet.has('folder')) {
+      expanded.folder = foldersByOwner.get(portfolio.owner) ?? null;
+    }
+    return expanded;
+  });
 }

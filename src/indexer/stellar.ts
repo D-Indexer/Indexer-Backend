@@ -1,8 +1,11 @@
 import type { Pool, PoolClient } from 'pg';
 import { Contract, xdr } from '@stellar/stellar-sdk';
 import { decodeEvent, decodeTopic, DecodedEvent, EventDecodeError } from './decode';
+import { CursorDiscontinuityError, ensureContinuity, eventLedger } from './continuity';
+import { LedgerDigest, recordDigest } from './digest';
 import { applyEvent, reapplyOrphans } from './handlers';
-import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent } from './rpc';
+import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent, ignoreReason } from './rpc';
+import { incrementCounter } from './metrics';
 import { logger } from '../utils/logger';
 import { runWithContext } from '../utils/context';
 
@@ -29,11 +32,17 @@ export const STATE = {
   status: 'status',
   lastError: 'last_error',
   lastGap: 'last_gap',
+  /** Id of the last event of the last non-empty page; anchors the continuity check. */
+  lastEventId: 'last_event_id',
+  /** Number of times getEvents was caught skipping events. */
+  cursorDiscontinuities: 'cursor_discontinuities',
+  /** Latest read-model digest as JSON (`LedgerDigest`). */
+  ledgerDigest: 'ledger_digest',
   /** Bumped by every state write; guards cursor writes against a concurrent reset. */
   version: 'state_version',
 } as const;
 
-export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid';
+export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid' | 'cursor_discontinuity';
 export type RetentionGapPolicy = 'halt' | 'skip';
 
 export type Db = Pick<Pool, 'connect' | 'query'>;
@@ -95,7 +104,11 @@ export type IndexedNotification = {
 export function buildIndexedNotification(lastLedger: number, keys: Iterable<string>): string {
   const unique = [...new Set(keys)];
   const encode = (list: string[], fullRefresh: boolean) =>
-    JSON.stringify({ last_ledger: lastLedger, keys: list, full_refresh: fullRefresh } satisfies IndexedNotification);
+    JSON.stringify({
+      last_ledger: lastLedger,
+      keys: list,
+      full_refresh: fullRefresh,
+    } satisfies IndexedNotification);
 
   const full = encode(unique, false);
   if (Buffer.byteLength(full, 'utf8') <= MAX_NOTIFY_PAYLOAD_BYTES) return full;
@@ -185,16 +198,6 @@ export function ledgerFromCursor(cursor: string): number {
   return Number(toid >> 32n);
 }
 
-/** Owner address carried by an event, when it has one. */
-function ownerOf(event: RawEvent): string | null {
-  try {
-    const decoded = decodeEvent(event);
-    return decoded && 'owner' in decoded ? decoded.owner : null;
-  } catch {
-    return null;
-  }
-}
-
 function scannedLedger(page: GetEventsResult): number {
   try {
     return ledgerFromCursor(page.cursor);
@@ -203,9 +206,14 @@ function scannedLedger(page: GetEventsResult): number {
   }
 }
 
-export async function readState(db: Pick<Pool, 'query'>, network?: string): Promise<Partial<Record<string, string>>> {
+export async function readState(
+  db: Pick<Pool, 'query'>,
+  network?: string
+): Promise<Partial<Record<string, string>>> {
   const { rows } = await db.query<{ key: string; value: string }>(
-    network ? 'SELECT key, value FROM indexer_state WHERE network = $1' : 'SELECT key, value FROM indexer_state',
+    network
+      ? 'SELECT key, value FROM indexer_state WHERE network = $1'
+      : 'SELECT key, value FROM indexer_state',
     network ? [network] : undefined
   );
   return Object.fromEntries(rows.map((row) => [row.key, row.value]));
@@ -236,10 +244,23 @@ export async function ensurePartitions(
     const end = start + span;
     const name = `contract_events_p${start}`;
     try {
+      const { rows } = await db.query<{ relation: string | null }>('SELECT to_regclass($1) AS relation', [
+        name,
+      ]);
+      const wasMissing = rows[0]?.relation === null || rows[0]?.relation === undefined;
       await db.query(
         `CREATE TABLE IF NOT EXISTS ${name} PARTITION OF contract_events
            FOR VALUES FROM (${start}) TO (${end}) WITH (fillfactor = 100)`
       );
+      // A new range starts with no useful planner statistics. ANALYZE it now
+      // instead of waiting for autovacuum's first analyze threshold.
+      if (wasMissing) {
+        await db.query(
+          `ALTER TABLE ${name} SET (autovacuum_analyze_threshold = 1000,
+            autovacuum_analyze_scale_factor = 0.02, autovacuum_vacuum_scale_factor = 0.05)`
+        );
+        await db.query(`ANALYZE ${name}`);
+      }
     } catch (err) {
       // 42P07 duplicate_table / 23505 unique_violation: another worker won the race.
       const code = (err as { code?: unknown })?.code;
@@ -261,12 +282,12 @@ export async function writeState(
   entries: Partial<Record<string, string | null>>,
   network?: string
 ): Promise<void> {
-  const upserts: [string, string][] = [];
-  const deletes: string[] = [];
   for (const [key, value] of Object.entries(entries)) {
     if (value === null || value === undefined) {
       await db.query(
-        network ? 'DELETE FROM indexer_state WHERE network = $1 AND key = $2' : 'DELETE FROM indexer_state WHERE key = $1',
+        network
+          ? 'DELETE FROM indexer_state WHERE network = $1 AND key = $2'
+          : 'DELETE FROM indexer_state WHERE key = $1',
         network ? [network, key] : [key]
       );
     } else {
@@ -337,7 +358,7 @@ export async function recordOperatorAction(
   ]);
 }
 
-export type GapReason = 'retention' | 'config' | 'manual';
+export type GapReason = 'retention' | 'config' | 'manual' | 'discontinuity';
 
 export type GapRecord = {
   reason: GapReason;
@@ -489,7 +510,7 @@ export async function validateStartup(deps: IndexerDependencies): Promise<void> 
     );
   }
 
-  const state = await readState(deps.db);
+  const state = await readState(deps.db, deps.config.network);
   const stored = state[STATE.networkPassphrase];
   if (stored && stored !== network.passphrase) {
     throw new StartupValidationError(
@@ -535,6 +556,8 @@ const DB_ERROR_CLASSES: Record<string, DbErrorClass> = {
   '57P01': 'transient', // admin_shutdown
   '57P02': 'transient', // crash_shutdown
   '57P03': 'transient', // cannot_connect_now
+  '57014': 'transient', // query_canceled (statement_timeout)
+  '55P03': 'transient', // lock_not_available (lock_timeout)
   '53300': 'transient', // too_many_connections
   // Fatal: retrying cannot help; an operator must intervene.
   '28P01': 'fatal', // invalid_password
@@ -681,7 +704,8 @@ export function parseEventId(id: string): {
   if (!match) return { toid: null, txOrder: null, opOrder: null, eventIndex: null };
   const toid = BigInt(match[1]);
   const eventIndex = Number(match[2]);
-  if (!Number.isSafeInteger(eventIndex)) return { toid: null, txOrder: null, opOrder: null, eventIndex: null };
+  if (!Number.isSafeInteger(eventIndex))
+    return { toid: null, txOrder: null, opOrder: null, eventIndex: null };
   return {
     toid: toid.toString(),
     txOrder: Number((toid >> 12n) & 0xfffffn),
@@ -693,18 +717,21 @@ export function parseEventId(id: string): {
 async function storeEvent(
   client: PoolClient,
   contractId: string,
-  event: RawEvent
+  event: RawEvent,
+  eventIdx = 0
 ): Promise<'applied' | 'ignored' | 'rejected' | 'orphaned' | 'duplicate'> {
   let topic = '';
   let decoded: DecodedEvent | null = null;
   let error: string | null = null;
 
+  const ignored = ignoreReason(event);
+
   try {
     topic = decodeTopic(event) ?? '';
-    decoded = decodeEvent(event);
+    if (!ignored) decoded = decodeEvent(event);
   } catch (err) {
     if (!(err instanceof EventDecodeError)) throw err;
-    error = err.message;
+    if (!ignored) error = err.message;
   }
 
   const status = error ? 'rejected' : decoded ? 'applied' : 'ignored';
@@ -733,35 +760,51 @@ async function storeEvent(
       event.value,
       decoded ? JSON.stringify(decoded) : null,
       status,
-      error,
+      error ?? ignored,
       toid,
       txOrder,
       opOrder,
       eventIndex,
     ]
   );
-  if (inserted.rowCount === 0) return 'duplicate';
+  if (inserted.rowCount === 0) return { outcome: 'duplicate', tags: [] };
+  if (ignored) {
+    incrementCounter(
+      'indexer_events_ignored_total',
+      'Events dropped before the handlers because they are not from a successful contract call.',
+      { reason: ignored }
+    );
+  }
   if (!decoded) {
     if (error) logger.warn('Rejected malformed contract event', { id: event.id, topic, error });
     return status as 'ignored' | 'rejected';
   }
 
-  await client.query('SAVEPOINT apply_event');
+  const savepoint = `event_${eventIdx}`;
+  await client.query(`SAVEPOINT ${savepoint}`);
   try {
     await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
     await enqueueOutbox(client, event, decoded);
-    await client.query('RELEASE SAVEPOINT apply_event');
-    return 'applied';
+    await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+    return { outcome: 'applied', tags: cacheTagsFor(decoded) };
   } catch (err) {
     if (!isDeterministicDbError(err)) throw err;
-    await client.query('ROLLBACK TO SAVEPOINT apply_event');
-    const message = err instanceof Error ? err.message : String(err);
+    await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+    await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+    const sqlstate = (err as { code?: string })?.code ?? 'UNKNOWN';
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = `[${sqlstate}] ${rawMessage}`;
     await client.query(
       "UPDATE contract_events SET status = 'rejected', error = $2 WHERE ledger = $3 AND id = $1",
       [event.id, message, event.ledger]
     );
-    logger.warn('Rejected contract event the database refused', { id: event.id, topic, error: message });
-    return 'rejected';
+    logger.warn('Quarantined contract event after deterministic database error', {
+      id: event.id,
+      topic,
+      sqlstate,
+      error: rawMessage,
+    });
+    return { outcome: 'rejected', tags: [] };
   }
 }
 
@@ -796,17 +839,28 @@ async function enqueueOutbox(client: PoolClient, event: RawEvent, decoded: Decod
  * Events already stored (same RPC event id) are skipped, so replaying a page
  * after a crash or a manual cursor rewind is safe.
  */
-export async function processPage(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+export async function processPage(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  options?: Pick<IndexerConfig, 'maxRejectionRate' | 'minRejectionSample'>
+): Promise<PageResult> {
   return runWithContext({ pageId: page.cursor, cursor: page.cursor }, () =>
-    processPageInContext(db, contractId, page)
+    processPageInContext(db, contractId, page, options)
   );
 }
 
-async function processPageInContext(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+async function processPageInContext(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  options?: Pick<IndexerConfig, 'maxRejectionRate' | 'minRejectionSample'>
+): Promise<PageResult> {
   const result: PageResult = { applied: 0, ignored: 0, rejected: 0, duplicates: 0 };
   const affectedKeys = new Set<string>();
   const client = await db.connect();
   const appliedCids = new Set<string>();
+  let digest: LedgerDigest | null = null;
 
   try {
     await client.query('BEGIN');
@@ -818,9 +872,10 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       [STATE.version]
     );
     const expectedVersion = Number(rows[0]?.value ?? 0) || 0;
-    for (const event of page.events) {
+    for (let idx = 0; idx < page.events.length; idx++) {
+      const event = page.events[idx];
       if (event.contractId !== contractId) continue;
-      const outcome = await storeEvent(client, contractId, event);
+      const outcome = await storeEvent(client, contractId, event, idx);
       if (outcome === 'applied') {
         try {
           const decoded = decodeEvent(event);
@@ -835,8 +890,16 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       else result[outcome]++;
       if (outcome === 'applied') {
         for (const key of affectedEntityKeys(event)) affectedKeys.add(key);
+        const decoded = decodeEvent(event);
+        if (decoded) digest = await recordDigest(client, decoded, event);
       }
     }
+    // Guard with rejection-rate circuit breaker BEFORE advancing the cursor or
+    // committing the page so systemic handler/schema bugs still halt.
+    if (options) {
+      assertRejectionRate(result, options);
+    }
+
     // The paging cursor encodes how far the RPC scanned (the chain tip for a
     // partial page), which is further than the last event's ledger.
     const lastLedger = scannedLedger(page);
@@ -847,6 +910,8 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       [STATE.cursor]: page.cursor,
       [STATE.startLedger]: null,
       [STATE.lastLedger]: String(lastLedger),
+      ...(page.events.length ? { [STATE.lastEventId]: page.events[page.events.length - 1].id } : {}),
+      ...(digest ? { [STATE.ledgerDigest]: JSON.stringify(digest) } : {}),
       // Stamped with the database clock inside this transaction (see writeState).
       [STATE.lastSuccessAt]: 'now',
       [STATE.status]: 'ok',
@@ -952,7 +1017,7 @@ async function nextRequest(
   state: Partial<Record<string, string>>
 ): Promise<NextRequest> {
   const { contractId, contractIds, startLedgers, pageLimit: limit } = deps.config;
-  const ids = contractIds?.length ? contractIds : (contractId ? [contractId] : []);
+  const ids = contractIds?.length ? contractIds : contractId ? [contractId] : [];
   const filter = ids.length > 1 ? { contractIds: ids } : { contractId: ids[0] };
   const firstStartLedger = ids.map((id) => startLedgers?.[id]).find((value) => value && value > 0);
   if (ids.length > 1) {
@@ -962,13 +1027,13 @@ async function nextRequest(
     }
   }
   if (state[STATE.cursor]) {
-    return { params: { ...filter, limit, cursor: state[STATE.cursor]! }, fromConfig: false };
+    return { params: { ...filter, limit, cursor: state[STATE.cursor] }, fromConfig: false };
   }
 
   const fromState = Number(state[STATE.startLedger]);
   if (fromState > 0) return { params: { ...filter, limit, startLedger: fromState }, fromConfig: false };
   if (deps.config.startLedger || firstStartLedger) {
-    const startLedger = firstStartLedger ?? deps.config.startLedger!;
+    const startLedger = firstStartLedger ?? deps.config.startLedger ?? 0;
     return { params: { ...filter, limit, startLedger }, fromConfig: true };
   }
 
@@ -982,7 +1047,39 @@ async function nextRequest(
 }
 
 function requestedLedger(params: GetEventsParams): number {
-  return params.cursor !== undefined ? ledgerFromCursor(params.cursor) : params.startLedger!;
+  return params.cursor !== undefined ? ledgerFromCursor(params.cursor) : (params.startLedger ?? 0);
+}
+
+async function fetchPage(deps: IndexerDependencies, request: NextRequest): Promise<GetEventsResult> {
+  try {
+    return await deps.rpc.getEvents(request.params, deps.signal);
+  } catch (err) {
+    if (!(err instanceof LedgerRangeError)) throw err;
+    const requested = requestedLedger(request.params);
+    if (requested >= err.oldestLedger) throw err;
+    const gap = new RetentionGapError(requested, err.oldestLedger);
+    if (deps.config.onRetentionGap === 'halt' && !request.fromConfig) {
+      await writeState(
+        deps.db,
+        { [STATE.status]: 'retention_gap', [STATE.lastError]: gap.message },
+        deps.config.network
+      );
+      throw gap;
+    }
+    logger.warn(
+      request.fromConfig
+        ? 'INDEXER_START_LEDGER is older than the RPC retains; starting at the oldest retained ledger'
+        : 'Retention gap: skipping to the oldest retained ledger (INDEXER_ON_RETENTION_GAP=skip)',
+      { missedFrom: requested, resumeAt: err.oldestLedger }
+    );
+    return resumeAfterGap(
+      deps,
+      request.params,
+      requested,
+      err.oldestLedger,
+      request.fromConfig ? 'config' : 'retention'
+    );
+  }
 }
 
 /**
@@ -1007,7 +1104,7 @@ async function resumeAfterGap(
   for (let attempt = 1; ; attempt++) {
     try {
       const page = await deps.rpc.getEvents({
-        contractId: params.contractId,
+        ...(params.contractIds ? { contractIds: params.contractIds } : { contractId: params.contractId }),
         limit: params.limit,
         startLedger: resumeAt,
       });
@@ -1097,6 +1194,37 @@ async function pollOnceInContext(
   }
 }
 
+/** Continuity check for a fetched page; a persistent gap is recorded in `index_gaps` before throwing. */
+async function checkContinuity(
+  deps: IndexerDependencies,
+  params: GetEventsParams,
+  page: GetEventsResult,
+  state: Partial<Record<string, string>>
+): Promise<GetEventsResult> {
+  try {
+    return await ensureContinuity(deps.rpc, params, page, state[STATE.lastEventId], () =>
+      writeState(deps.db, {
+        [STATE.cursorDiscontinuities]: String(Number(state[STATE.cursorDiscontinuities] ?? 0) + 1),
+      })
+    );
+  } catch (err) {
+    if (err instanceof CursorDiscontinuityError) {
+      const resumedAt = eventLedger(err.firstEventId);
+      await recordGap(deps.db, {
+        reason: 'discontinuity',
+        missedFrom: eventLedger(err.missingEventId),
+        missedTo: resumedAt,
+        resumedAt,
+      }).catch((gapErr) =>
+        logger.error('Could not record the cursor discontinuity', {
+          error: gapErr instanceof Error ? gapErr.message : String(gapErr),
+        })
+      );
+    }
+    throw err;
+  }
+}
+
 /**
  * Fetch and persist one page. Returns the number of events in the page so the
  * caller can keep paging while it is full.
@@ -1104,14 +1232,13 @@ async function pollOnceInContext(
 export async function pollOnce(deps: IndexerDependencies): Promise<{ events: number; result: PageResult }> {
   const state = await readState(deps.db);
   const request = await nextRequest(deps, state);
-  const page = await fetchPage(deps, request);
+  const page = await checkContinuity(deps, request.params, await fetchPage(deps, request), state);
 
   // Ensure partitions exist for the scanned range before inserting, even when
   // the page is empty (e.g. a caught-up poll at the chain tip).
   await ensurePartitions(deps.db, Math.max(scannedLedger(page), page.latestLedger));
 
-  const result = await processPage(deps.db, deps.config.contractId, page);
-  assertRejectionRate(result, deps.config);
+  const result = await processPage(deps.db, deps.config.contractId, page, deps.config);
   if (page.events.length > 0) {
     logger.info('Indexed events', {
       applied: result.applied,
@@ -1123,8 +1250,8 @@ export async function pollOnce(deps: IndexerDependencies): Promise<{ events: num
   }
   // A page discarded by a concurrent reset must not be followed by another page
   // from the stale cursor; report it as caught up so the next tick re-reads state.
-  const state = await readState(deps.db);
-  const discarded = state[STATE.cursor] !== page.cursor && state[STATE.startLedger] !== undefined;
+  const stateAfter = await readState(deps.db, deps.config.network);
+  const discarded = stateAfter[STATE.cursor] !== page.cursor && stateAfter[STATE.startLedger] !== undefined;
   return { events: discarded ? 0 : page.events.length, result };
 }
 export type RunningIndexer = {
@@ -1166,7 +1293,7 @@ export function decodeTransaction(hash: string, tx: GetTransactionResult): Enric
     feeCharged: feeBump ? envelope.fee().toString() : null,
     maxFee: inner.fee ? inner.fee.toString() : null,
     memoType: inner.memo?.type ?? null,
-    memo: inner.memo?.value != null ? String(inner.memo.value) : null,
+    memo: inner.memo?.value !== null && inner.memo?.value !== undefined ? String(inner.memo.value) : null,
     feeBump,
     muxedSource: muxed ? muxed.address() : null,
   };
@@ -1277,11 +1404,7 @@ export const DEFAULT_TICK_TIMEOUT_MS = 30000;
  * a `TickTimeoutError` and `onTimeout` runs (to release the DB client); the
  * abandoned work keeps running in the background and its result is ignored.
  */
-function withDeadline<T>(
-  work: () => Promise<T>,
-  timeoutMs: number,
-  onTimeout: () => void
-): Promise<T> {
+function withDeadline<T>(work: () => Promise<T>, timeoutMs: number, onTimeout: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -1348,6 +1471,11 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       }
       if (err instanceof RetentionGapError) {
         logger.error('Indexer halted: retention gap', { error: message });
+      } else if (err instanceof CursorDiscontinuityError) {
+        logger.error('Indexer halted: cursor discontinuity', { error: message });
+        await writeState(deps.db, { [STATE.status]: 'cursor_discontinuity', [STATE.lastError]: message }).catch(
+          () => undefined
+        );
       } else if (err instanceof CursorInvalidError) {
         logger.error('Indexer halted: invalid cursor', { error: message });
         await writeState(deps.db, { [STATE.status]: 'cursor_invalid', [STATE.lastError]: message }).catch(
@@ -1355,9 +1483,11 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
         );
       } else {
         logger.error('Indexer poll failed', { error: message, failures });
-        await writeState(deps.db, { [STATE.status]: 'error', [STATE.lastError]: message }, deps.config.network).catch(
-          () => undefined
-        );
+        await writeState(
+          deps.db,
+          { [STATE.status]: 'error', [STATE.lastError]: message },
+          deps.config.network
+        ).catch(() => undefined);
       }
     }
     // Enrichment is best-effort: a failure here never affects event indexing.

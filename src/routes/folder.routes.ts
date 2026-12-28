@@ -1,19 +1,29 @@
 import { Router } from 'express';
-import { createFolderController } from '../controllers/folder.controller';
-import type { FolderService } from '../services/folder.service';
+import { item, list, lookup, type Dependencies } from './collections';
+import { folderNameSchema, stellarAddressSchema } from '../validation/schemas';
+import { badRequest, notFound } from '../http/errors';
 
-export interface FolderRoutesDeps {
-  folderService: FolderService;
-}
-
-export function createFolderRoutes(deps: FolderRoutesDeps): Router {
+export function createFolderRoutes({ db }: Dependencies): Router {
   const router = Router();
-  const ctrl = createFolderController({ folderService: deps.folderService });
-
-// Express 5 note: named params like /:address are supported as-is.
-// Future wildcard routes must use the new path-to-regexp syntax, e.g. '/*splat'
-// (the legacy '*' / ':param*' forms are no longer valid in Express 5).
-
-attachMethodNotAllowed(router);
-
-export default router;
+  router.get('/', list(db, 'folders'));
+  router.post('/lookup', lookup(db, 'folders'));
+  router.get('/name/:name', async (req, res) => {
+    const name = folderNameSchema.safeParse(req.params.name.replace(/\.folder$/i, ''));
+    if (!name.success) throw badRequest('Invalid folder name');
+    const { rows } = await db.query(
+      "SELECT * FROM folders WHERE lower(name) IN ($1,$1 || '.folder') ORDER BY name LIMIT 1",
+      [name.data]
+    );
+    if (!rows.length) throw notFound('Folder not found');
+    res.json(item(rows[0]));
+  });
+  router.get('/:address', async (req, res) => {
+    const owner = stellarAddressSchema.safeParse(req.params.address);
+    if (!owner.success) throw badRequest('Invalid Stellar address');
+    const { rows } = await db.query('SELECT * FROM folders WHERE owner=$1', [owner.data]);
+    if (!rows.length) throw notFound('Folder not found');
+    res.json(item(rows[0]));
+  });
+  return router;
+}
+export default createFolderRoutes;
