@@ -4,7 +4,8 @@ import { decodeEvent, decodeTopic, DecodedEvent, EventDecodeError } from './deco
 import { CursorDiscontinuityError, ensureContinuity, eventLedger } from './continuity';
 import { LedgerDigest, recordDigest } from './digest';
 import { applyEvent, reapplyOrphans } from './handlers';
-import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent } from './rpc';
+import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent, ignoreReason } from './rpc';
+import { incrementCounter } from './metrics';
 import { logger } from '../utils/logger';
 import { runWithContext } from '../utils/context';
 
@@ -721,12 +722,14 @@ async function storeEvent(
   let decoded: DecodedEvent | null = null;
   let error: string | null = null;
 
+  const ignored = ignoreReason(event);
+
   try {
     topic = decodeTopic(event) ?? '';
-    decoded = decodeEvent(event);
+    if (!ignored) decoded = decodeEvent(event);
   } catch (err) {
     if (!(err instanceof EventDecodeError)) throw err;
-    error = err.message;
+    if (!ignored) error = err.message;
   }
 
   const status = error ? 'rejected' : decoded ? 'applied' : 'ignored';
@@ -751,7 +754,7 @@ async function storeEvent(
       event.value,
       decoded ? JSON.stringify(decoded) : null,
       status,
-      error,
+      error ?? ignored,
       toid,
       txOrder,
       opOrder,
@@ -759,6 +762,13 @@ async function storeEvent(
     ]
   );
   if (inserted.rowCount === 0) return { outcome: 'duplicate', tags: [] };
+  if (ignored) {
+    incrementCounter(
+      'indexer_events_ignored_total',
+      'Events dropped before the handlers because they are not from a successful contract call.',
+      { reason: ignored }
+    );
+  }
   if (!decoded) {
     if (error) logger.warn('Rejected malformed contract event', { id: event.id, topic, error });
     return { outcome: status as 'ignored' | 'rejected', tags: [] };
