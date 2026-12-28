@@ -5,21 +5,31 @@ import { getEnv } from '../config/env';
 /** Bump when a response body shape changes so cached copies are invalidated. */
 export const RESPONSE_SHAPE_VERSION = 'v1';
 
-/** Strong ETag for one resource: shape version + its last change marker. */
-export function resourceEtag(marker: string | Date | null | undefined): string {
+/**
+ * Strong ETag for one resource: shape version + its last change marker +
+ * optional representation variant (e.g. effective `fields` and `include`).
+ */
+export function resourceEtag(marker: string | Date | null | undefined, variant?: string): string {
   const value = marker instanceof Date ? marker.toISOString() : (marker ?? 'none');
-  const hash = createHash('sha256').update(`${RESPONSE_SHAPE_VERSION}:${value}`).digest('base64url');
+  const key = variant ? `${RESPONSE_SHAPE_VERSION}:${value}:${variant}` : `${RESPONSE_SHAPE_VERSION}:${value}`;
+  const hash = createHash('sha256').update(key).digest('base64url');
   return `"${hash.slice(0, 27)}"`;
 }
 
-/** Strong ETag for a collection: shape version + count + newest change marker. */
-export function collectionEtag(items: Array<{ marker: string | Date | null | undefined }>): string {
+/**
+ * Strong ETag for a collection: shape version + count + newest change marker +
+ * optional representation variant (e.g. effective `fields` and `include`).
+ */
+export function collectionEtag(
+  items: Array<{ marker: string | Date | null | undefined }>,
+  variant?: string,
+): string {
   let newest: string | null = null;
   for (const item of items) {
     const value = item.marker instanceof Date ? item.marker.toISOString() : (item.marker ?? null);
     if (value !== null && (newest === null || value > newest)) newest = value;
   }
-  return resourceEtag(`count=${items.length};newest=${newest ?? 'none'}`);
+  return resourceEtag(`count=${items.length};newest=${newest ?? 'none'}`, variant);
 }
 
 function etagMatches(header: string, etag: string): boolean {

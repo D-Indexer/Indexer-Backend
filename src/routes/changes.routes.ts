@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { getChanges, InvalidCursorError } from '../services/changes';
+import { ROUTE_TIMEOUT_BUDGETS, routeTimeout } from '../middleware/routeTimeout';
 
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 1000;
@@ -20,7 +21,7 @@ function parseLimit(raw: unknown): number | null {
   return Math.min(value, MAX_LIMIT);
 }
 
-router.get('/changes', async (req: Request, res: Response) => {
+router.get('/changes', routeTimeout(ROUTE_TIMEOUT_BUDGETS['GET /changes'], 'GET /changes'), async (req: Request, res: Response) => {
   const limit = parseLimit(req.query.limit);
   if (limit === null) {
     res.status(400).json({

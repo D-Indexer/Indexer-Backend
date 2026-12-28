@@ -1,3 +1,4 @@
+import { createIpfsRoutes } from './routes/ipfs.routes';
 import express, { RequestHandler } from 'express';
 import cors from 'cors';
 import { createFolderRoutes } from './routes/folder.routes';
@@ -5,12 +6,14 @@ import { createTemplateRoutes } from './routes/template.routes';
 import { createUploadRoutes } from './routes/upload.routes';
 import { createPortfolioRoutes } from './routes/portfolio.routes';
 import { createHealthRoutes } from './routes/health.routes';
+import { createExportRoutes } from './routes/export.routes';
 import { errorHandler } from './middleware/errorHandler';
 import { multerErrorHandler } from './middleware/multerErrorHandler';
 import { notFoundHandler } from './middleware/notFound';
 import { requestId } from './middleware/requestId';
 import { readConsistency } from './middleware/readConsistency';
 import { securityHeaders } from './middleware/securityHeaders';
+import { jsonBodyGuard, queryPollutionGuard, safeJsonReviver } from './middleware/bodyGuard';
 import { noStore } from './middleware/conditionalGet';
 import { AppEnv } from './config/env';
 import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
@@ -22,7 +25,7 @@ import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
  */
 export interface AppDependencies {
   env: AppEnv;
-  db: unknown;
+  db: import('pg').Pool;
   services: Record<string, unknown>;
   featureFlags: FeatureFlagService;
 }
@@ -103,7 +106,9 @@ export function createApp(deps: AppDependencies) {
   });
   app.use(securityHeaders);
   app.use(cors({ origin: corsOrigin(env) }));
-  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT }));
+  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT, reviver: safeJsonReviver }));
+  app.use(jsonBodyGuard());
+  app.use(queryPollutionGuard());
   const defaultNetworkPassphrase = env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE;
   app.use(networkMiddleware(defaultNetworkPassphrase));
 
@@ -111,7 +116,7 @@ export function createApp(deps: AppDependencies) {
   app.use(overloadMiddleware);
 
   // #187 – Shed load when the DB pool is saturated.
-  app.use(dbLoadShedding(pool, env));
+  app.use(dbLoadShedding(deps.db, env));
 
   app.get('/', (_req, res) => {
     res.json({
@@ -121,9 +126,11 @@ export function createApp(deps: AppDependencies) {
     });
   });
 
+  app.use('/ipfs', createIpfsRoutes(deps));
   app.use('/folders', createFolderRoutes(deps));
   app.use('/templates', createTemplateRoutes(deps));
   app.use('/portfolios', createPortfolioRoutes(deps));
+  app.use('/exports', createExportRoutes(deps as { db?: import('pg').Pool }));
   app.use('/upload', requireFeature(featureFlags, ROUTE_FLAGS.uploads), createUploadRoutes(deps));
   app.use('/health', createHealthRoutes(deps));
 
