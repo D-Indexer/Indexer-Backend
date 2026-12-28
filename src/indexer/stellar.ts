@@ -54,6 +54,8 @@ export type IndexerConfig = {
   startLedgers?: Record<string, number>;
   pollIntervalMs: number;
   pageLimit: number;
+  /** Approximate byte budget for one page. Defaults to DEFAULT_MAX_PAGE_BYTES. */
+  maxPageBytes?: number;
   /** First ledger to index when there is no saved cursor. Defaults to the RPC's oldest ledger. */
   startLedger?: number;
   onRetentionGap: RetentionGapPolicy;
@@ -882,8 +884,6 @@ async function processPageInContext(
           if (decoded && (decoded.topic === 'port_mint' || decoded.topic === 'port_upd')) {
             appliedCids.add(decoded.ipfsCid);
           }
-        } catch {
-          // The event is already handled by storeEvent; malformed events are recorded as rejected.
         }
       }
       if (outcome === 'duplicate') result.duplicates++;
@@ -1436,7 +1436,9 @@ function withDeadline<T>(work: () => Promise<T>, timeoutMs: number, onTimeout: (
   });
 }
 
-export function createIndexer(deps: IndexerDependencies): RunningIndexer {
+export function createIndexer(baseDeps: IndexerDependencies): RunningIndexer {
+  const maxPageBytes = baseDeps.config.maxPageBytes ?? DEFAULT_MAX_PAGE_BYTES;
+  const deps = { ...baseDeps, rpc: withAdaptivePageLimit(baseDeps.rpc, baseDeps.db, maxPageBytes) };
   const maxPages = deps.config.maxPagesPerTick ?? 50;
   const tickTimeoutMs = deps.config.tickTimeoutMs ?? DEFAULT_TICK_TIMEOUT_MS;
   const shutdownTimeoutMs = deps.config.shutdownTimeoutMs ?? tickTimeoutMs;
@@ -1454,7 +1456,7 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       for (let page = 0; page < maxPages && !stopped; page++) {
         const polled = await pollOnce(deps);
         lag = polled.lag;
-        if (polled.events < deps.config.pageLimit) break; // caught up
+        if (polled.events < (getEffectivePageLimit() ?? deps.config.pageLimit)) break; // caught up
       }
       failures = 0;
     } catch (err) {

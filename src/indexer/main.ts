@@ -7,9 +7,15 @@ import { logger } from '../utils/logger';
 import { redactUrl } from './rpc';
 import { createIndexer } from './stellar';
 import { createHealthServer } from './httpHealth';
+import { EXIT_CONFIG, runDecoderSelfTest, SelfTestError } from './selfTest';
+import { registerTtlProbeJob } from './ttl';
+import { startRunner, stopRunner } from '../jobs/runner';
 
 /** Indexer process entrypoint: `npm run start:indexer` (or `dev:indexer`). */
 async function main(): Promise<void> {
+  // Before anything touches the database, so a broken build can't move the cursor.
+  runDecoderSelfTest();
+
   const container = createContainer();
   const { db, env } = container;
 
@@ -24,7 +30,10 @@ async function main(): Promise<void> {
 
   logger.info('Connecting indexer', { rpc: redactUrl(env.STELLAR_RPC_URL) });
 
-  const indexer = createIndexer(container.deps);
+  const indexer = createIndexer({
+    ...container.deps,
+    config: { ...container.deps.config, maxPageBytes: env.INDEXER_MAX_PAGE_BYTES },
+  });
 
   // Start the cache LISTEN connection so this process receives NOTIFY messages
   // and invalidates its in-process cache. The indexer publishes NOTIFY messages
@@ -46,12 +55,16 @@ async function main(): Promise<void> {
     throw new Error('Another indexer process holds the indexer lock');
   }
 
+  registerTtlProbeJob({ db, rpc: container.deps.rpc, contractId: env.FOLDER_CONTRACT_ID });
+  await startRunner({ pool: db });
+
   const shutdown = async (signal: string) => {
     logger.info('Shutdown requested', { signal });
     const timeout = setTimeout(() => process.exit(1), env.SHUTDOWN_TIMEOUT_MS);
     timeout.unref();
     await health.stop();
     await indexer.stop();
+    await stopRunner();
     await db.end();
     await lockClient.end().catch(() => undefined);
     process.exit(0);
@@ -69,5 +82,5 @@ main().catch((err) => {
     error: err instanceof Error ? err.message : err,
     stack: err instanceof Error ? err.stack : undefined,
   });
-  process.exit(1);
+  process.exit(err instanceof SelfTestError ? EXIT_CONFIG : 1);
 });
