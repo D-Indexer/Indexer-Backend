@@ -32,6 +32,10 @@ export interface RequestContext {
   pageId?: string;
   /** Cursor for indexer page processing. */
   cursor?: string;
+  /** Per-route database statement timeout budget in milliseconds. */
+  dbTimeoutMs?: number;
+  /** Route label for metrics (e.g. `GET /folders/:address`). */
+  routeLabel?: string;
   /** Accumulated dependency timings. */
   timings: Timings;
 }
@@ -52,6 +56,8 @@ export function runWithContext<T>(
     requestId: seed.requestId,
     pageId: seed.pageId,
     cursor: seed.cursor,
+    dbTimeoutMs: seed.dbTimeoutMs,
+    routeLabel: seed.routeLabel,
     timings: { ...(seed.timings ?? {}) },
   };
   return storage.run(context, fn);
@@ -70,6 +76,29 @@ export function getContext(): RequestContext | undefined {
  */
 export function getTimings(): Timings | undefined {
   return storage.getStore()?.timings;
+}
+
+/**
+ * Set the per-route database statement timeout budget on the active request context.
+ * No-op when called outside a `runWithContext` scope.
+ */
+export function setDbTimeout(dbTimeoutMs: number, routeLabel?: string): void {
+  const context = storage.getStore();
+  if (!context) {
+    return;
+  }
+  context.dbTimeoutMs = dbTimeoutMs;
+  if (routeLabel !== undefined) {
+    context.routeLabel = routeLabel;
+  }
+}
+
+/**
+ * Returns the active per-route database statement timeout budget in milliseconds,
+ * or `undefined` when none is set.
+ */
+export function getDbTimeout(): number | undefined {
+  return storage.getStore()?.dbTimeoutMs;
 }
 
 /**

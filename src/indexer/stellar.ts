@@ -1,7 +1,9 @@
 import type { Pool, PoolClient } from 'pg';
 import { Contract, xdr } from '@stellar/stellar-sdk';
 import { decodeEvent, decodeTopic, DecodedEvent, EventDecodeError } from './decode';
-import { applyEvent } from './handlers';
+import { CursorDiscontinuityError, ensureContinuity, eventLedger } from './continuity';
+import { LedgerDigest, recordDigest } from './digest';
+import { applyEvent, reapplyOrphans } from './handlers';
 import { EventSource, GetEventsParams, GetEventsResult, LedgerRangeError, RawEvent } from './rpc';
 import { logger } from '../utils/logger';
 import { runWithContext } from '../utils/context';
@@ -29,11 +31,17 @@ export const STATE = {
   status: 'status',
   lastError: 'last_error',
   lastGap: 'last_gap',
+  /** Id of the last event of the last non-empty page; anchors the continuity check. */
+  lastEventId: 'last_event_id',
+  /** Number of times getEvents was caught skipping events. */
+  cursorDiscontinuities: 'cursor_discontinuities',
+  /** Latest read-model digest as JSON (`LedgerDigest`). */
+  ledgerDigest: 'ledger_digest',
   /** Bumped by every state write; guards cursor writes against a concurrent reset. */
   version: 'state_version',
 } as const;
 
-export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid';
+export type IndexerStatus = 'ok' | 'error' | 'retention_gap' | 'cursor_invalid' | 'cursor_discontinuity';
 export type RetentionGapPolicy = 'halt' | 'skip';
 
 export type Db = Pick<Pool, 'connect' | 'query'>;
@@ -347,7 +355,7 @@ export async function recordOperatorAction(
   ]);
 }
 
-export type GapReason = 'retention' | 'config' | 'manual';
+export type GapReason = 'retention' | 'config' | 'manual' | 'discontinuity';
 
 export type GapRecord = {
   reason: GapReason;
@@ -545,6 +553,8 @@ const DB_ERROR_CLASSES: Record<string, DbErrorClass> = {
   '57P01': 'transient', // admin_shutdown
   '57P02': 'transient', // crash_shutdown
   '57P03': 'transient', // cannot_connect_now
+  '57014': 'transient', // query_canceled (statement_timeout)
+  '55P03': 'transient', // lock_not_available (lock_timeout)
   '53300': 'transient', // too_many_connections
   // Fatal: retrying cannot help; an operator must intervene.
   '28P01': 'fatal', // invalid_password
@@ -704,7 +714,8 @@ export function parseEventId(id: string): {
 async function storeEvent(
   client: PoolClient,
   contractId: string,
-  event: RawEvent
+  event: RawEvent,
+  eventIdx = 0
 ): Promise<'applied' | 'ignored' | 'rejected' | 'orphaned' | 'duplicate'> {
   let topic = '';
   let decoded: DecodedEvent | null = null;
@@ -753,21 +764,32 @@ async function storeEvent(
     return { outcome: status as 'ignored' | 'rejected', tags: [] };
   }
 
-  await client.query('SAVEPOINT apply_event');
+  const savepoint = `event_${eventIdx}`;
+  await client.query(`SAVEPOINT ${savepoint}`);
   try {
     await applyEvent(client, decoded, new Date(event.ledgerClosedAt));
     await enqueueOutbox(client, event, decoded);
-    await client.query('RELEASE SAVEPOINT apply_event');
+    await client.query(`RELEASE SAVEPOINT ${savepoint}`);
     return { outcome: 'applied', tags: cacheTagsFor(decoded) };
   } catch (err) {
     if (!isDeterministicDbError(err)) throw err;
-    await client.query('ROLLBACK TO SAVEPOINT apply_event');
-    const message = err instanceof Error ? err.message : String(err);
-    await client.query("UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1", [
-      event.id,
-      message,
-    ]);
-    logger.warn('Rejected contract event the database refused', { id: event.id, topic, error: message });
+    await client.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+    await client.query(`RELEASE SAVEPOINT ${savepoint}`);
+    const sqlstate = (err as { code?: string })?.code ?? 'UNKNOWN';
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = `[${sqlstate}] ${rawMessage}`;
+    await client.query(
+      network
+        ? "UPDATE contract_events SET status = 'rejected', error = $3 WHERE network = $1 AND id = $2"
+        : "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
+      network ? [network, event.id, message] : [event.id, message]
+    );
+    logger.warn('Quarantined contract event after deterministic database error', {
+      id: event.id,
+      topic,
+      sqlstate,
+      error: rawMessage,
+    });
     return { outcome: 'rejected', tags: [] };
   }
 }
@@ -803,32 +825,43 @@ async function enqueueOutbox(client: PoolClient, event: RawEvent, decoded: Decod
  * Events already stored (same RPC event id) are skipped, so replaying a page
  * after a crash or a manual cursor rewind is safe.
  */
-export async function processPage(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+export async function processPage(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  options?: Pick<IndexerConfig, 'maxRejectionRate' | 'minRejectionSample'>
+): Promise<PageResult> {
   return runWithContext({ pageId: page.cursor, cursor: page.cursor }, () =>
-    processPageInContext(db, contractId, page)
+    processPageInContext(db, contractId, page, options)
   );
 }
 
-async function processPageInContext(db: Db, contractId: string, page: GetEventsResult): Promise<PageResult> {
+async function processPageInContext(
+  db: Db,
+  contractId: string,
+  page: GetEventsResult,
+  options?: Pick<IndexerConfig, 'maxRejectionRate' | 'minRejectionSample'>
+): Promise<PageResult> {
   const result: PageResult = { applied: 0, ignored: 0, rejected: 0, duplicates: 0 };
   const affectedKeys = new Set<string>();
   const client = await db.connect();
   const appliedCids = new Set<string>();
+  let digest: LedgerDigest | null = null;
 
   try {
     await client.query('BEGIN');
-    // Acquire transaction advisory locks for all known entity keys in one
-    // canonical order before any handler takes row locks. This gives concurrent
-    // pages the same lock order even when their events arrive in a different order.
-    const lockKeys = [
-      ...new Set(page.events.filter((event) => event.contractId === contractId).flatMap(affectedEntityKeys)),
-    ].sort();
-    for (const key of lockKeys) {
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`entity:${key}`]);
-    }
-    for (const event of page.events) {
+    // Read the state version inside the transaction: if an operator resets the
+    // cursor while this page is in flight, the guard below fails and the page
+    // is discarded instead of overwriting the reset.
+    const { rows } = await client.query<{ value: string }>(
+      'SELECT value FROM indexer_state WHERE key = $1',
+      [STATE.version]
+    );
+    const expectedVersion = Number(rows[0]?.value ?? 0) || 0;
+    for (let idx = 0; idx < page.events.length; idx++) {
+      const event = page.events[idx];
       if (event.contractId !== contractId) continue;
-      const outcome = await storeEvent(client, contractId, event);
+      const outcome = await storeEvent(client, contractId, event, idx);
       if (outcome === 'applied') {
         try {
           const decoded = decodeEvent(event);
@@ -843,8 +876,16 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       else result[outcome]++;
       if (outcome === 'applied') {
         for (const key of affectedEntityKeys(event)) affectedKeys.add(key);
+        const decoded = decodeEvent(event);
+        if (decoded) digest = await recordDigest(client, decoded, event);
       }
     }
+    // Guard with rejection-rate circuit breaker BEFORE advancing the cursor or
+    // committing the page so systemic handler/schema bugs still halt.
+    if (options) {
+      assertRejectionRate(result, options);
+    }
+
     // The paging cursor encodes how far the RPC scanned (the chain tip for a
     // partial page), which is further than the last event's ledger.
     const lastLedger = scannedLedger(page);
@@ -855,6 +896,8 @@ async function processPageInContext(db: Db, contractId: string, page: GetEventsR
       [STATE.cursor]: page.cursor,
       [STATE.startLedger]: null,
       [STATE.lastLedger]: String(lastLedger),
+      ...(page.events.length ? { [STATE.lastEventId]: page.events[page.events.length - 1].id } : {}),
+      ...(digest ? { [STATE.ledgerDigest]: JSON.stringify(digest) } : {}),
       // Stamped with the database clock inside this transaction (see writeState).
       [STATE.lastSuccessAt]: 'now',
       [STATE.status]: 'ok',
@@ -1076,19 +1119,112 @@ async function resumeAfterGap(
 
 /**
  * Fetch and persist one page. Returns the number of events in the page so the
+ * caller can keep paging while it is full, plus how far behind the chain tip
+ * the page left the indexer.
+ */
+export async function pollOnce(deps: IndexerDependencies): Promise<{ events: number; result: PageResult }> {
+  const state = await readState(deps.db, deps.config.network);
+  const { params, fromConfig } = await nextRequest(deps, state);
+  const pageId = params.cursor ?? `start:${params.startLedger}`;
+  return runWithContext({ pageId, cursor: params.cursor }, () => pollOnceInContext(deps, params, fromConfig));
+}
+
+async function pollOnceInContext(
+  deps: IndexerDependencies,
+  params: GetEventsParams,
+  fromConfig: boolean
+): Promise<{ events: number; result: PageResult }> {
+
+  let page: GetEventsResult;
+  try {
+    page = await deps.rpc.getEvents(params, deps.signal);
+  } catch (err) {
+    if (!(err instanceof LedgerRangeError)) throw err;
+    const requested = requestedLedger(params);
+    if (requested >= err.oldestLedger) throw err; // ahead of the RPC, not a gap
+    const gap = new RetentionGapError(requested, err.oldestLedger);
+
+    // On an empty database nothing indexed is being lost, so INDEXER_START_LEDGER
+    // being older than the window just means "as far back as possible".
+    if (deps.config.onRetentionGap === 'halt' && !fromConfig) {
+      await writeState(deps.db, { [STATE.status]: 'retention_gap', [STATE.lastError]: gap.message }, deps.config.network);
+      throw gap;
+    }
+
+    // Resume from the oldest retained ledger (inclusive) and record what was missed.
+    logger.warn(
+      fromConfig
+        ? 'INDEXER_START_LEDGER is older than the RPC retains; starting at the oldest retained ledger'
+        : 'Retention gap: skipping to the oldest retained ledger (INDEXER_ON_RETENTION_GAP=skip)',
+      { missedFrom: requested, resumeAt: err.oldestLedger }
+    );
+    page = await resumeAfterGap(
+      deps,
+      params,
+      requested,
+      err.oldestLedger,
+      fromConfig ? 'config' : 'retention'
+    );
+    await writeState(deps.db, {
+      [STATE.lastGap]: JSON.stringify({
+        missedFrom: requested,
+        resumedAt: resumeAt,
+        at: new Date().toISOString(),
+      }),
+    }, deps.config.network);
+    page = await deps.rpc.getEvents({
+      ...(params.contractIds ? { contractIds: params.contractIds } : { contractId: params.contractId }),
+      limit: params.limit,
+      startLedger: resumeAt,
+    });
+  }
+}
+
+/** Continuity check for a fetched page; a persistent gap is recorded in `index_gaps` before throwing. */
+async function checkContinuity(
+  deps: IndexerDependencies,
+  params: GetEventsParams,
+  page: GetEventsResult,
+  state: Partial<Record<string, string>>
+): Promise<GetEventsResult> {
+  try {
+    return await ensureContinuity(deps.rpc, params, page, state[STATE.lastEventId], () =>
+      writeState(deps.db, {
+        [STATE.cursorDiscontinuities]: String(Number(state[STATE.cursorDiscontinuities] ?? 0) + 1),
+      })
+    );
+  } catch (err) {
+    if (err instanceof CursorDiscontinuityError) {
+      const resumedAt = eventLedger(err.firstEventId);
+      await recordGap(deps.db, {
+        reason: 'discontinuity',
+        missedFrom: eventLedger(err.missingEventId),
+        missedTo: resumedAt,
+        resumedAt,
+      }).catch((gapErr) =>
+        logger.error('Could not record the cursor discontinuity', {
+          error: gapErr instanceof Error ? gapErr.message : String(gapErr),
+        })
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Fetch and persist one page. Returns the number of events in the page so the
  * caller can keep paging while it is full.
  */
 export async function pollOnce(deps: IndexerDependencies): Promise<{ events: number; result: PageResult }> {
   const state = await readState(deps.db);
   const request = await nextRequest(deps, state);
-  const page = await fetchPage(deps, request);
+  const page = await checkContinuity(deps, request.params, await fetchPage(deps, request), state);
 
   // Ensure partitions exist for the scanned range before inserting, even when
   // the page is empty (e.g. a caught-up poll at the chain tip).
   await ensurePartitions(deps.db, Math.max(scannedLedger(page), page.latestLedger));
 
-  const result = await processPage(deps.db, deps.config.contractId, page);
-  assertRejectionRate(result, deps.config);
+  const result = await processPage(deps.db, deps.config.contractId, page, deps.config);
   if (page.events.length > 0) {
     logger.info('Indexed events', {
       applied: result.applied,
@@ -1321,6 +1457,11 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       }
       if (err instanceof RetentionGapError) {
         logger.error('Indexer halted: retention gap', { error: message });
+      } else if (err instanceof CursorDiscontinuityError) {
+        logger.error('Indexer halted: cursor discontinuity', { error: message });
+        await writeState(deps.db, { [STATE.status]: 'cursor_discontinuity', [STATE.lastError]: message }).catch(
+          () => undefined
+        );
       } else if (err instanceof CursorInvalidError) {
         logger.error('Indexer halted: invalid cursor', { error: message });
         await writeState(deps.db, { [STATE.status]: 'cursor_invalid', [STATE.lastError]: message }).catch(
