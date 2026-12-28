@@ -14,7 +14,6 @@ const baseDatabaseUrl =
   'postgresql://user:password@localhost:5432/folder_test';
 
 process.env['DATABASE_URL'] = baseDatabaseUrl;
-process.env['TEST_DATABASE_URL'] = baseDatabaseUrl;
 
 // Optional direct (non-pooled) URL used for DDL and LISTEN when the suite runs
 // through PgBouncer in transaction mode (see the `pgbouncer` CI job).
