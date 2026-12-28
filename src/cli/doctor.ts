@@ -16,6 +16,7 @@
  */
 
 import { createRequire } from 'node:module';
+import { assessReplicationSlots } from './replicationSlots';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -71,6 +72,8 @@ export interface DbProbe {
   connect(): Promise<void>;
   schemaVersion(): Promise<string>;
   rolePrivileges(): Promise<{ role: string; canRead: boolean; canWrite: boolean }>;
+  maintenanceStats?(): Promise<Array<{ table: string; deadRatio: number; lastAutovacuum: string | null }>>;
+  replicationSlots?(): Promise<Array<{ name: string; active: boolean; inactiveSince: string | null; retainedBytes: number }>>;
 }
 
 export interface RpcProbe {
@@ -122,10 +125,7 @@ export function redactUrl(raw: string | undefined): string {
     return '<invalid-url>';
   }
   const host = url.hostname;
-  const maskedHost =
-    host.length <= 4
-      ? '***'
-      : `${host.slice(0, 2)}***${host.slice(-2)}`;
+  const maskedHost = host.length <= 4 ? '***' : `${host.slice(0, 2)}***${host.slice(-2)}`;
   const port = url.port ? `:${url.port}` : '';
   return `${url.protocol}//${maskedHost}${port}${url.pathname}`;
 }
@@ -173,13 +173,7 @@ export function createDefaultDeps(env: NodeJS.ProcessEnv): DoctorDeps {
   };
 }
 
-const REQUIRED_ENV = [
-  'DATABASE_URL',
-  'RPC_URL',
-  'NETWORK_PASSPHRASE',
-  'CONTRACT_ID',
-  'KUBO_URL',
-] as const;
+const REQUIRED_ENV = ['DATABASE_URL', 'RPC_URL', 'NETWORK_PASSPHRASE', 'CONTRACT_ID', 'KUBO_URL'] as const;
 
 export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult {
   const problems: string[] = [];
@@ -233,9 +227,7 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
     async schemaVersion() {
       const client = await getClient();
       try {
-        const res = await client.query(
-          'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1',
-        );
+        const res = await client.query('SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1');
         return res.rows?.[0]?.version ?? 'unknown';
       } finally {
         await client.end();
@@ -247,7 +239,7 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
         const res = await client.query(
           `SELECT current_user AS role,
                   has_table_privilege(current_user, 'events', 'SELECT') AS can_read,
-                  has_table_privilege(current_user, 'events', 'INSERT') AS can_write`,
+                  has_table_privilege(current_user, 'events', 'INSERT') AS can_write`
         );
         const row = res.rows?.[0] ?? {};
         return {
@@ -255,6 +247,53 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
           canRead: Boolean(row.can_read),
           canWrite: Boolean(row.can_write),
         };
+      } finally {
+        await client.end();
+      }
+    },
+    async maintenanceStats() {
+      const client = await getClient();
+      try {
+        const res = await client.query(
+          `SELECT relname AS table,
+                  CASE WHEN n_live_tup + n_dead_tup = 0 THEN 0
+                       ELSE n_dead_tup::float / (n_live_tup + n_dead_tup) END AS dead_ratio,
+                  last_autovacuum
+             FROM pg_stat_user_tables
+            WHERE relname IN ('indexer_state', 'folders', 'portfolios')
+            ORDER BY relname`
+        );
+        const rows = (res.rows ?? []) as Array<{
+          table: string;
+          dead_ratio: number | string;
+          last_autovacuum: Date | string | null;
+        }>;
+        return rows.map((row) => ({
+          table: String(row.table),
+          deadRatio: Number(row.dead_ratio),
+          lastAutovacuum: row.last_autovacuum ? String(row.last_autovacuum) : null,
+        }));
+      } finally {
+        await client.end();
+      }
+    },
+    async replicationSlots() {
+      const client = await getClient();
+      try {
+        const res = await client.query(
+          `SELECT slot_name AS name, active,
+                  to_jsonb(s)->>'inactive_since' AS inactive_since,
+                  COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint AS retained_bytes
+             FROM pg_replication_slots s
+            WHERE slot_type = 'logical'
+            ORDER BY slot_name`
+        );
+        return (res.rows ?? []).map((row: { name: string; active: boolean; inactive_since: string | null; retained_bytes: number | string }) => ({
+          name: String(row.name),
+          active: Boolean(row.active),
+          inactiveSince: row.inactive_since ? String(row.inactive_since) : null,
+          retainedBytes: Number(row.retained_bytes),
+        }));
       } finally {
         await client.end();
       }
@@ -350,10 +389,7 @@ export interface Check {
   run: (ctx: CheckContext) => Promise<Omit<CheckResult, 'id' | 'name' | 'durationMs'>>;
 }
 
-async function timed(
-  check: Check,
-  ctx: CheckContext,
-): Promise<CheckResult> {
+async function timed(check: Check, ctx: CheckContext): Promise<CheckResult> {
   const start = ctx.deps.now();
   try {
     const partial = await check.run(ctx);
@@ -443,6 +479,47 @@ export const checks: Check[] = [
         };
       }
       return { status: 'pass', message: `role ${priv.role} has read/write`, details: priv };
+    },
+  },
+  {
+    id: 'db.bloat',
+    name: 'Database dead-tuple ratio',
+    async run({ deps }) {
+      if (!deps.db.maintenanceStats) return { status: 'skip', message: 'maintenance statistics unavailable' };
+      const stats = await deps.db.maintenanceStats();
+      const over = stats.filter((row) => row.deadRatio > 0.2);
+      return over.length
+        ? {
+            status: 'warn',
+            message: `${over.length} table(s) exceed 20% dead tuples: ${over.map((row) => row.table).join(', ')}`,
+            hint: 'Review autovacuum activity and consider VACUUM (ANALYZE) during a safe maintenance window.',
+            details: { tables: stats },
+          }
+        : {
+            status: 'pass',
+            message: `dead-tuple ratio is below 20% for ${stats.length} table(s)`,
+            details: { tables: stats },
+          };
+    },
+  },
+  {
+    id: 'db.replication-slots',
+    name: 'Logical replication slots',
+    async run({ deps, env }) {
+      if (!deps.db.replicationSlots) return { status: 'skip', message: 'replication slot statistics unavailable' };
+      const slots = await deps.db.replicationSlots();
+      const requestedThresholdMs = Number(env['DOCTOR_REPLICATION_SLOT_INACTIVE_AFTER_MS'] ?? 60 * 60 * 1000);
+      const assessment = assessReplicationSlots(slots, requestedThresholdMs);
+      if (assessment.stale.length > 0 || assessment.ageUnavailable.length > 0) {
+        const names = [...assessment.stale, ...assessment.ageUnavailable].map((slot) => slot.name);
+        return {
+          status: 'warn',
+          message: `${names.length} logical replication slot(s) need attention: ${names.join(', ')}`,
+          hint: `Reconnect subscribers or drop abandoned slots. The inactivity threshold is ${assessment.thresholdMs} ms; this PostgreSQL version may not expose inactive age.`,
+          details: { ...assessment, slots },
+        };
+      }
+      return { status: 'pass', message: `no inactive logical replication slots exceed ${assessment.thresholdMs} ms`, details: { ...assessment, slots } };
     },
   },
   {
@@ -621,17 +698,13 @@ const STATUS_LABEL: Record<CheckStatus, string> = {
 
 export function renderTable(results: CheckResult[]): string {
   const headers = ['STATUS', 'CHECK', 'TIME', 'MESSAGE'];
-  const rows = results.map((r) => [
-    STATUS_LABEL[r.status],
-    r.name,
-    `${r.durationMs}ms`,
-    r.message,
-  ]);
-  const widths = headers.map((h, i) =>
-    Math.max(h.length, ...rows.map((row) => row[i].length)),
-  );
+  const rows = results.map((r) => [STATUS_LABEL[r.status], r.name, `${r.durationMs}ms`, r.message]);
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
   const fmt = (row: string[]) =>
-    row.map((cell, i) => cell.padEnd(widths[i])).join('  ').trimEnd();
+    row
+      .map((cell, i) => cell.padEnd(widths[i]))
+      .join('  ')
+      .trimEnd();
 
   const lines: string[] = [];
   lines.push(fmt(headers));
@@ -648,9 +721,7 @@ export function renderTable(results: CheckResult[]): string {
   const failed = results.filter((r) => r.status === 'fail').length;
   const warned = results.filter((r) => r.status === 'warn').length;
   lines.push('');
-  lines.push(
-    `${results.length} checks, ${failed} failed, ${warned} warnings`,
-  );
+  lines.push(`${results.length} checks, ${failed} failed, ${warned} warnings`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -671,9 +742,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 }
 
 const isDirectRun =
-  typeof process !== 'undefined' &&
-  process.argv[1] &&
-  /doctor\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
+  typeof process !== 'undefined' && process.argv[1] && /doctor\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
 
 if (isDirectRun) {
   main().then((code) => {

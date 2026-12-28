@@ -6,6 +6,7 @@
   "modulePathIgnorePatterns": ["<rootDir>/dist/"],
   "moduleFileExtensions": ["ts", "js"],
   "setupFiles": ["<rootDir>/src/__tests__/jest.env.ts"],
-  "globalSetup": "<rootDir>/src/__tests__/globalSetup.ts",
-  "globalTeardown": "<rootDir>/src/__tests__/globalTeardown.ts"
+  "transform": {
+    "^.+\\.ts$": ["ts-jest", { "isolatedModules": true }]
+  }
 }
