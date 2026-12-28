@@ -3,26 +3,13 @@ export class HttpError extends Error {
   readonly expose: boolean;
   /** Extra response headers (e.g. `Retry-After`). */
   readonly headers: Record<string, string>;
-  /** Optional machine-readable error code (e.g. `invalid_cursor`). */
-  readonly code?: string;
-  /** Optional structured error details (e.g. allowed fields). */
-  readonly details?: unknown;
 
-  constructor(
-    statusCode: number,
-    message: string,
-    expose = statusCode < 500,
-    headers: Record<string, string> = {},
-    code?: string,
-    details?: unknown,
-  ) {
+  constructor(statusCode: number, message: string, expose = statusCode < 500, headers: Record<string, string> = {}) {
     super(message);
     this.name = 'HttpError';
     this.statusCode = statusCode;
     this.expose = expose;
     this.headers = headers;
-    this.code = code;
-    this.details = details;
   }
 }
 

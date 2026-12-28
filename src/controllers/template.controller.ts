@@ -2,32 +2,20 @@ import { Request, Response } from 'express';
 import * as templateService from '../services/template';
 import { badRequest, notFound } from '../http/errors';
 import { templateIdSchema } from '../validation/schemas';
-import { collectionEtag, conditionalGet, resourceEtag } from '../middleware/conditionalGet';
-import { parseSparseFields, projectCollection, projectFields } from '../http/sparseFields';
 
-export const list = async (req: Request, res: Response): Promise<void> => {
-  const sparse = parseSparseFields('template', req.query as Record<string, unknown>);
+export const list = async (_req: Request, res: Response): Promise<void> => {
   const templates = await templateService.listTemplates();
   const newest = templates.reduce<Date | null>(
     (acc, template) => (acc === null || template.registeredAt > acc ? template.registeredAt : acc),
     null
   );
   conditionalGet(
-    collectionEtag(
-      templates.map((template) => ({ marker: template.registeredAt })),
-      sparse.cacheKey,
-    ),
+    collectionEtag(templates.map((template) => ({ marker: template.registeredAt }))),
     newest,
     req,
     res
   );
-  if (res.writableEnded) return;
-
-  const expanded =
-    sparse.include.length > 0
-      ? await templateService.expandTemplates(templates, sparse.include)
-      : templates;
-  res.json(projectCollection(expanded as unknown as Record<string, unknown>[], sparse.fields, sparse.include));
+  res.json(templates);
 };
 
 export const getOne = async (req: Request, res: Response): Promise<void> => {
@@ -40,7 +28,6 @@ export const getOne = async (req: Request, res: Response): Promise<void> => {
     throw badRequest(firstIssue ? firstIssue.message : 'Invalid template id');
   }
 
-  const sparse = parseSparseFields('template', req.query as Record<string, unknown>);
   const atLedger = parseAtLedger(req.query.atLedger);
 
   let template;
@@ -58,13 +45,6 @@ export const getOne = async (req: Request, res: Response): Promise<void> => {
   }
 
   if (!template) throw notFound('Template not found');
-
-  const [expanded] =
-    sparse.include.length > 0
-      ? await templateService.expandTemplates([template], sparse.include)
-      : [template];
-
-  conditionalGet(resourceEtag(template.registeredAt, sparse.cacheKey), template.registeredAt, req, res);
-  if (res.writableEnded) return;
-  res.json(projectFields(expanded as unknown as Record<string, unknown>, sparse.fields, sparse.include));
+  conditionalGet(resourceEtag(template.registeredAt), template.registeredAt, req, res);
+  res.json(template);
 };
