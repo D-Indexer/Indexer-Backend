@@ -9,6 +9,7 @@
 import { Address, xdr } from '@stellar/stellar-sdk';
 import { z } from 'zod';
 import { logger } from '../utils/logger';
+import { limiterFor, parseRetryAfter, RateLimiter } from './rateLimiter';
 
 /** Event exactly as returned by the RPC `getEvents` method. */
 export type RawEvent = {
@@ -20,7 +21,21 @@ export type RawEvent = {
   txHash: string;
   topic: string[];
   value: string;
+  /** Only returned by older RPC versions. */
+  inSuccessfulContractCall?: boolean;
 };
+
+/**
+ * Why an event must not reach the handlers, or null when it may. Diagnostic and
+ * system events, and events of failed calls, describe state the chain rolled back.
+ */
+export function ignoreReason(
+  event: Pick<RawEvent, 'type' | 'inSuccessfulContractCall'>
+): 'non_contract_event' | 'failed_contract_call' | null {
+  if (event.type !== 'contract') return 'non_contract_event';
+  if (event.inSuccessfulContractCall === false) return 'failed_contract_call';
+  return null;
+}
 
 export type GetEventsResult = {
   events: RawEvent[];
@@ -71,6 +86,8 @@ export type GetLedgerEntriesParams = {
 
 export interface EventSource {
   getEvents(params: GetEventsParams): Promise<GetEventsResult>;
+  /** Same query against another endpoint; null when only one is configured. */
+  getEventsFromAlternate?(params: GetEventsParams): Promise<GetEventsResult | null>;
   getHealth(): Promise<HealthResult>;
   getLedgerEntries(params: GetLedgerEntriesParams): Promise<GetLedgerEntriesResult>;
 }
@@ -98,30 +115,23 @@ export class LedgerRangeError extends RpcError {
   }
 }
 
-/** The response body exceeded `maxBytes`; request a smaller page. */
-export class ResponseTooLargeError extends RpcError {
-  constructor(readonly maxBytes: number) {
-    super(`RPC response exceeded ${maxBytes} bytes`, undefined, false);
-    this.name = 'ResponseTooLargeError';
+/** The caller's signal aborted the request. */
+export class RpcAbortError extends RpcError {
+  constructor() {
+    super('RPC request aborted', undefined, false);
+    this.name = 'RpcAbortError';
   }
 }
 
-/** Read a body as text, cancelling the download as soon as it exceeds `maxBytes`. */
-async function readBody(response: Response, maxBytes?: number): Promise<string> {
-  if (maxBytes === undefined || !response.body) return response.text();
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return Buffer.concat(chunks, size).toString('utf8');
-    size += value.byteLength;
-    if (size > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw new ResponseTooLargeError(maxBytes);
-    }
-    chunks.push(value);
-  }
+/** Settle with `promise`, or reject with RpcAbortError as soon as `signal` aborts. */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new RpcAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new RpcAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
 }
 
 const RANGE_RE = /ledger range:\s*(\d+)\s*-\s*(\d+)/;
@@ -204,7 +214,12 @@ export type RpcClientOptions = {
   sleep?: (ms: number) => Promise<void>;
   /** Extra HTTP headers sent with every request (e.g. paid provider API keys). Never logged. */
   headers?: Record<string, string>;
+  /** Defaults to the limiter shared by every client of the same URL. */
+  limiter?: RateLimiter;
 };
+
+/** Methods that yield to indexing when the rate limit is contended. */
+const LOW_PRIORITY_METHODS = new Set(['getLedgerEntries', 'getTransaction']);
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -224,6 +239,7 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
   const maxAttempts = options.maxAttempts ?? 3;
   const baseDelayMs = options.baseDelayMs ?? 500;
   const safeUrl = redactUrl(options.url);
+  const limiter = options.limiter ?? limiterFor(options.url);
   const headers: Record<string, string> = { 'content-type': 'application/json', ...options.headers };
   let nextId = 1;
 
@@ -236,6 +252,7 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
     if (signal?.aborted) throw new RpcAbortError();
     let response: Response;
     try {
+      await limiter.acquire(LOW_PRIORITY_METHODS.has(method) ? 'low' : 'high', signal);
       response = await fetchImpl(options.url, {
         method: 'POST',
         headers,
@@ -251,6 +268,10 @@ export function createRpcClient(options: RpcClientOptions): EventSource {
     }
 
     if (!response.ok) {
+      if (response.status === 429) {
+        const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+        if (retryAfterMs !== null) limiter.pause(retryAfterMs);
+      }
       const retryable = response.status === 429 || response.status >= 500;
       throw new RpcError(`${method} to ${safeUrl} returned HTTP ${response.status}`, undefined, retryable);
     }
@@ -468,8 +489,9 @@ export function createFailoverEventSource(options: FailoverOptions): EventSource
     getEvents(params) {
       return attempt('getEvents', (client) => client.getEvents(params));
     },
-    getLedgerEntries(params) {
-      return attempt('getLedgerEntries', (client) => client.getLedgerEntries(params));
+    async getEventsFromAlternate(params) {
+      const alternate = candidates().find((endpoint) => endpoint !== endpoints[active]);
+      return alternate ? alternate.client.getEvents(params) : null;
     },
     async getHealth() {
       const health = await attempt('getHealth', (client) => client.getHealth());
