@@ -80,7 +80,7 @@ export function redactConnectionString(value: string): string {
 
 /** Keep only allow-listed headers, lower-cased. */
 export function scrubHeaders(
-  headers: Record<string, string | string[] | undefined> | undefined,
+  headers: Record<string, string | string[] | undefined> | undefined
 ): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers) return out;
@@ -103,7 +103,7 @@ export function scrubValue(value: unknown, depth = 0): unknown {
     // Redact anything that looks like a connection string / URL with credentials.
     result = result.replace(
       /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?):\/\/[^\s"']+/gi,
-      (match) => redactConnectionString(match),
+      (match) => redactConnectionString(match)
     );
     result = maskIpAddresses(result);
     return result;
@@ -138,8 +138,7 @@ export function scrubValue(value: unknown, depth = 0): unknown {
 /** Extract a grouping key from an error: class + SQLSTATE / RPC code. */
 export function groupingKey(err: unknown): string {
   const parts: string[] = [];
-  const name =
-    err instanceof Error ? err.name || err.constructor?.name || 'Error' : typeof err;
+  const name = err instanceof Error ? err.name || err.constructor?.name || 'Error' : typeof err;
   parts.push(name);
 
   if (err && typeof err === 'object') {

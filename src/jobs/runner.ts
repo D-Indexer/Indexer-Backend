@@ -181,7 +181,7 @@ async function enqueueDueCronRuns(pool: Pool): Promise<void> {
       `INSERT INTO job_runs (job_name, scheduled_for, status, attempt, run_at)
        VALUES ($1, $2, 'pending', 0, $2)
        ON CONFLICT (job_name, scheduled_for) DO NOTHING`,
-      [def.name, scheduledFor],
+      [def.name, scheduledFor]
     );
   }
 }
@@ -232,7 +232,7 @@ async function claimOne(pool: Pool): Promise<ClaimedRun | null> {
           ) < j.concurrency
         ORDER BY r.run_at ASC
         FOR UPDATE OF r SKIP LOCKED
-        LIMIT 1`,
+        LIMIT 1`
     );
 
     if (rows.length === 0) {
@@ -252,7 +252,7 @@ async function claimOne(pool: Pool): Promise<ClaimedRun | null> {
               locked_at = now(),
               lease_expires_at = now() + ($3 || ' milliseconds')::interval
         WHERE id = $1`,
-      [run.id, workerId, leaseMs],
+      [run.id, workerId, leaseMs]
     );
 
     await client.query('COMMIT');
@@ -289,7 +289,7 @@ async function executeRun(pool: Pool, run: ClaimedRun): Promise<void> {
               lease_expires_at = NULL,
               last_error = NULL
         WHERE id = $1`,
-      [run.id],
+      [run.id]
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -309,7 +309,7 @@ async function executeRun(pool: Pool, run: ClaimedRun): Promise<void> {
               locked_by = NULL,
               last_error = $3
         WHERE id = $1`,
-      [run.id, delay, message],
+      [run.id, delay, message]
     );
   }
 }
@@ -322,7 +322,7 @@ async function markFailed(pool: Pool, runId: string, message: string): Promise<v
             lease_expires_at = NULL,
             last_error = $2
       WHERE id = $1`,
-    [runId, message],
+    [runId, message]
   );
 }
 
@@ -355,7 +355,7 @@ export async function getJobStatus(pool: Pool, name?: string): Promise<JobStatus
        ${where}
       GROUP BY j.name, j.cron, j.max_attempts, j.concurrency
       ORDER BY j.name`,
-    params,
+    params
   );
   return rows.map((r) => ({
     name: r.name,
@@ -424,7 +424,7 @@ async function syncJobDefinitions(pool: Pool): Promise<void> {
              max_attempts = EXCLUDED.max_attempts,
              concurrency = EXCLUDED.concurrency,
              updated_at = now()`,
-      [def.name, def.cron ?? null, def.maxAttempts ?? 5, def.concurrency ?? 1],
+      [def.name, def.cron ?? null, def.maxAttempts ?? 5, def.concurrency ?? 1]
     );
   }
 }

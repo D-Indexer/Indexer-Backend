@@ -205,12 +205,16 @@ change the status code; the indexer process has its own healthcheck
 
 - `indexer.status`: `ok`, `error` (last poll failed, retrying with backoff),
   `retention_gap` (halted, [needs an operator](operations.md#retention-gap)),
-  `cursor_invalid` (halted, [needs an operator](operations.md#invalid-cursor)) or `not_started`.
+  `cursor_invalid` (halted, [needs an operator](operations.md#invalid-cursor)),
+  `cursor_discontinuity` (halted, [needs an operator](operations.md#cursor-discontinuity)) or `not_started`.
 - `indexer.stale`: no successful poll within `INDEXER_STALE_AFTER_MS`.
 - `indexer.lagSeconds`: seconds since the last successful poll, computed by the
   database (`NOW() - updated_at`), so a skewed API host clock cannot change it.
   `null` when the indexer has never succeeded.
 - `indexer.lastLedger`: the ledger the indexer has scanned up to.
+- `indexer.digest`: `null`, or `{ ledger, digest, events }`, the latest
+  [read-model digest](architecture.md#read-model-digest). Compare it between deployments.
+- `indexer.cursorDiscontinuities`: how many times the RPC was caught skipping events.
 - `indexer.cursorRecovered`: `null`, or `{ invalidCursor, resumedAt, at }` when the indexer
   replaced a corrupt saved cursor with a replay from `last_ledger`.
 
@@ -270,6 +274,24 @@ curl localhost:3000/folders/name/smoke-1794262900.folder
 Errors: `400` invalid name, `404` `Folder not found`. Hidden entries are still returned,
 with `moderation: { hidden: true }`.
 
+**Case and Unicode normalization.** The lookup is insensitive to case and to
+Unicode normalization form: `Alice.folder`, `ALICE.FOLDER` and a
+NFD-normalized encoding of the same characters all resolve to the same
+folder. The match is against `folders.name_canonical`, a generated column
+computed as `lower(normalize(name, NFKC))`; the lookup path canonicalizes
+the requested name the same way before comparing.
+
+The on-chain contract is the source of truth for whether a name can be
+claimed, and its own rules on valid and duplicate names are enforced there,
+not by this read model. The indexer never rejects a claim the contract
+accepted: two different owners can each hold a name that collapses to the
+same canonical form (e.g. `Alice.folder` and `alice.folder`). When that
+happens, the lookup above returns whichever claim is currently stored for
+that canonical name, and every colliding claim is recorded in
+`folder_name_collisions` (`name_canonical`, `owner`, `name`,
+`first_seen_at`) so operators can see and resolve the ambiguity; no row is
+ever dropped to enforce uniqueness.
+
 ## `GET /folders`
 
 Keyset-paginated list of folders ordered by `claimed_at` (ascending, ties broken by owner).
@@ -296,9 +318,15 @@ curl 'localhost:3000/folders?limit=2'
       "updatedAt": "2026-11-09T22:23:07.000Z"
     }
   ],
-  "nextCursor": "djE6Y2xhaW1lZF9hdDoyMDI2LTExLTA5VDIyOjIyOjI3LjAwMFo6R0FQQU1UVFZIQjdSWjVEUUhFSU5aTjNHUVlSQ1hYV05DUU5RU1k1WUFVNktSUVVZWDJRSlQyQ00"
+  "nextCursor": "djE6Y2xhaW1lZF9hdDoyMDI2LTExLTA5VDIyOjIyOjI3LjAwMFo6R0FQQU1UVFZIQjdSWjVEUUhFSU5aTjNHUVlSQ1hYV05DUU5RU1k1WUFVNktSUVVZWDJRSlQyQ00",
+  "total": { "value": 1284, "exact": true }
 }
 ```
+
+`total` is `{ "value": number, "exact": boolean }` and counts all pages, excluding hidden
+folders. Unfiltered totals are exact (`exact: true`), read from a counter maintained in the
+same transaction as the data. Filtered totals are Postgres planner estimates
+(`exact: false`): use them for display, not to compute the last page.
 
 Pass `nextCursor` back as `cursor` to get the next page; `nextCursor` is `null` on the last
 page. Cursors are opaque and versioned: a tampered, malformed, or wrong-`order` cursor
@@ -475,6 +503,10 @@ Errors: `400` malformed JSON, `422` schema violations.
   versions stay published and validated so existing on-chain manifests keep rendering.
 - The API validates against the version declared in the manifest; an unknown
   `schemaVersion` is a `422` with `path: "/schemaVersion"`.
+
+## `GET /ipfs/:cid`
+
+Fetch the root object for a CID referenced by a visible portfolio. The same access checks apply to subpaths.
 
 ## `GET /ipfs/:cid/*`
 
@@ -670,3 +702,59 @@ uses a separate cursor. To stay within provider quotas:
 - Recently active entities are checked first; entities whose TTL is far from expiry are
   refreshed less often.
 - If the RPC returns a rate-limit error the poll backs off and retries on the next interval.
+
+
+---
+
+## Sparse Fieldsets & Related-Resource Expansion
+
+Read endpoints for `folders`, `portfolios`, and `templates` support optional `fields=` and `include=` query parameters.
+
+### `fields=`
+Comma-separated list of top-level fields to return. Unknown fields return `400 Bad Request` with the resource's allowed field list in the error message and `details.allowedFields`.
+
+Allowed fields per resource:
+- **folder**: `owner`, `name`, `templateId`, `claimedAt`, `updatedAt`, `moderation`
+- **portfolio**: `tokenId`, `owner`, `templateId`, `ipfsCid`, `ipfsCidRaw`, `cidValid`, `mintedAt`, `updatedAt`
+- **template**: `id`, `metadataUri`, `creator`, `registeredAt`
+
+### `include=`
+Comma-separated list of directly related resources to expand inline (maximum depth 1; nested paths like `template.folders` are rejected with `400 Bad Request`). Related rows are resolved in batches using `WHERE ... = ANY($1)` (never N+1).
+
+Allowed includes per resource:
+- **folder**: `template`, `portfolio`
+- **portfolio**: `template`, `folder`
+- **template**: `folders`, `portfolios`
+
+### Caching & ETags
+The effective `fields` and `include` parameters are folded into the `ETag` hash (`resourceEtag` / `collectionEtag`), so conditional `GET` requests with different fieldsets or expansions never collide in cache.
+
+---
+
+## Streaming Exports (`GET /exports/:resource`)
+
+Stream large datasets without buffering the entire result set in memory.
+
+- **Supported resources**: `folders`, `portfolios`, `templates`
+- **Content negotiation (`Accept`)**:
+  - `application/x-ndjson` (default when `Accept` is omitted or `*/*`) — newline-delimited JSON objects
+  - `text/csv` — RFC 4180 CSV with header row
+  - Any other `Accept` type returns `406 Not Acceptable`
+- **Snapshot consistency**: Reads execute inside a `REPEATABLE READ READ ONLY` PostgreSQL transaction using a server-side `NO SCROLL` cursor (`DECLARE ... CURSOR` / `FETCH`), and emit `X-Indexed-Ledger` (header and trailer) reflecting the exact snapshot ledger.
+- **Backpressure & abort**: Rows are streamed through `stream.pipeline` with backpressure. Disconnecting mid-stream aborts the cursor, rolls back the transaction, and releases the DB connection.
+- **Concurrency limit**: Each client is limited to **1** concurrent export; additional simultaneous requests return `429 Too Many Requests` with `Retry-After`.
+
+---
+
+## Pagination Cursor Opacity
+
+Keyset pagination cursors are **opaque** tokens formatted as:
+
+```text
+v1.<base64url-payload>.<truncated-hmac-sha256>
+```
+
+- Clients must treat cursors as opaque strings and never construct, parse, or modify them.
+- Each cursor is cryptographically signed with HMAC-SHA256 using `CURSOR_SECRET` (with seamless key rotation via `CURSOR_SECRET_PREVIOUS`).
+- Each cursor is bound to its listing scope `(resource, sort, filters)` and cannot be replayed across different endpoints, sort orders, or filter combinations.
+- Any version mismatch, MAC failure, malformed payload, or scope mismatch returns `400 Bad Request` with `code: "invalid_cursor"`.

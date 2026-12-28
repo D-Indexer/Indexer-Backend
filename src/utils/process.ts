@@ -22,15 +22,12 @@ function formatError(err: unknown): { message: string; stack?: string } {
 async function runShutdown(
   shutdown: (reason: string) => Promise<void> | void,
   reason: string,
-  logger: Logger,
+  logger: Logger
 ): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<void>((resolve) => {
     timer = setTimeout(() => {
-      logger.error(
-        { reason, timeoutMs: SHUTDOWN_TIMEOUT_MS },
-        'Graceful shutdown timed out; forcing exit',
-      );
+      logger.error({ reason, timeoutMs: SHUTDOWN_TIMEOUT_MS }, 'Graceful shutdown timed out; forcing exit');
       resolve();
     }, SHUTDOWN_TIMEOUT_MS);
     if (typeof timer.unref === 'function') {

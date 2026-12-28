@@ -10,7 +10,7 @@ const LEVELS: Record<LogLevel | 'silent', number> = { debug: 10, info: 20, warn:
 /**
  * LOG_LEVEL is now part of the env schema (see src/config/env.ts), but logging must
  * remain usable before config validation runs (e.g. during startup or when config is
- * invalid). We therefore read `process.env.LOG_LEVEL` directly as a fallback and
+ * invalid). We therefore read `process.env['LOG_LEVEL']` directly as a fallback and
  * default to `info` when it is unset or unrecognized.
  */
 function threshold(): number {

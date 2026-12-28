@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { folderService } from '../services/folder.service';
+import pool from '../db/client';
+import { isConfusableFlagged } from '../services/confusables';
 import { logger } from '../utils/logger';
 import { getEnv } from '../config/env';
 
@@ -22,10 +24,14 @@ import { getEnv } from '../config/env';
  * Responses follow SEP-2:
  *  - Success: `{ stellar_address, account_id }`
  *  - Not found: HTTP 404 with `{ detail: "..." }`
+ *  - Name flagged as confusable and not yet reviewed by an operator: HTTP 404
+ *    with CONFUSABLE_DETAIL (forward and reverse), so payments aren't misdirected
  *  - Bad input: HTTP 400 with `{ detail: "..." }`
  */
 
 const FEDERATION_DOMAIN = getEnv().FEDERATION_DOMAIN.toLowerCase();
+
+const CONFUSABLE_DETAIL = 'Name is visually confusable with another folder and is pending review';
 
 const querySchema = z.object({
   type: z.enum(['name', 'id']),
@@ -54,16 +60,17 @@ function sendError(res: Response, status: number, detail: string): void {
  * Normalise a federation name (`<name>*<domain>`) into its components.
  * Returns null if the format is invalid.
  */
-function parseFederationName(
-  q: string,
-): { name: string; domain: string } | null {
+function parseFederationName(q: string): { name: string; domain: string } | null {
   const trimmed = q.trim();
   const starIndex = trimmed.indexOf('*');
   if (starIndex <= 0 || starIndex === trimmed.length - 1) {
     return null;
   }
   const name = trimmed.slice(0, starIndex).trim().toLowerCase();
-  const domain = trimmed.slice(starIndex + 1).trim().toLowerCase();
+  const domain = trimmed
+    .slice(starIndex + 1)
+    .trim()
+    .toLowerCase();
   if (!name || !domain) {
     return null;
   }
@@ -79,10 +86,7 @@ function normaliseFolderName(name: string): string {
   return lower.endsWith('.folder') ? lower.slice(0, -'.folder'.length) : lower;
 }
 
-async function handleForwardLookup(
-  res: Response,
-  q: string,
-): Promise<void> {
+async function handleForwardLookup(res: Response, q: string): Promise<void> {
   const parsed = parseFederationName(q);
   if (!parsed) {
     sendError(res, 400, 'Invalid federation address format; expected <name>*<domain>');
@@ -101,6 +105,11 @@ async function handleForwardLookup(
     const folder = await folderService.getByName(folderName);
     if (!folder || !folder.stellarAddress) {
       sendError(res, 404, 'Federation address not found');
+      return;
+    }
+
+    if (await isConfusableFlagged(pool, folderName)) {
+      sendError(res, 404, CONFUSABLE_DETAIL);
       return;
     }
 
@@ -127,6 +136,11 @@ async function handleReverseLookup(res: Response, q: string): Promise<void> {
     const folder = await folderService.getByStellarAddress(accountId);
     if (!folder) {
       sendError(res, 404, 'Account not found');
+      return;
+    }
+
+    if (await isConfusableFlagged(pool, folder.name)) {
+      sendError(res, 404, CONFUSABLE_DETAIL);
       return;
     }
 
