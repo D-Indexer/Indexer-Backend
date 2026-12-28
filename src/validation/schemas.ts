@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { StrKey, MuxedAccount } from '@stellar/stellar-sdk';
+import { StrKey, MuxedAccount } from '@stellar/stellar-base';
 
 /**
  * Validates a Stellar address using the SDK's checksum-verified strkey decoder.
@@ -213,7 +213,7 @@ function bytesToHex(bytes: Uint8Array): string {
 const CIDV0_REGEX = /^Qm[1-9A-HJ-NP-Za-km-z]{44}$/;
 const CIDV1_REGEX = /^b[a-z2-7]+$/;
 
-interface ParsedCid {
+interface DecodedCid {
   version: 0 | 1;
   /** Multihash bytes (code + length + digest). */
   multihash: Uint8Array;
@@ -223,7 +223,7 @@ interface ParsedCid {
   digestHex: string;
 }
 
-function parseCid(input: string): ParsedCid | null {
+function parseCid(input: string): DecodedCid | null {
   const cid = input.trim();
   if (cid.length === 0) return null;
 

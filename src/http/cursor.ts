@@ -43,9 +43,11 @@ export function decodeCursor(raw: string, order: CursorOrder): ListCursor {
   }
 
   const parts = decoded.split(':');
-  if (parts.length !== 4) throw invalid();
+  if (parts.length < 4 || encodeBase64Url(decoded) !== raw) throw invalid();
 
-  const [version, cursorOrder, at, owner] = parts;
+  const [version, cursorOrder] = parts;
+  const owner = parts[parts.length - 1]!;
+  const at = parts.slice(2, -1).join(':');
   if (version !== CURSOR_VERSION) throw invalid();
   if (cursorOrder !== order) throw invalid();
   if (!OWNER_PATTERN.test(owner)) throw invalid();
