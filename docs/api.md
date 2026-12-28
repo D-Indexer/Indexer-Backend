@@ -205,12 +205,16 @@ change the status code; the indexer process has its own healthcheck
 
 - `indexer.status`: `ok`, `error` (last poll failed, retrying with backoff),
   `retention_gap` (halted, [needs an operator](operations.md#retention-gap)),
-  `cursor_invalid` (halted, [needs an operator](operations.md#invalid-cursor)) or `not_started`.
+  `cursor_invalid` (halted, [needs an operator](operations.md#invalid-cursor)),
+  `cursor_discontinuity` (halted, [needs an operator](operations.md#cursor-discontinuity)) or `not_started`.
 - `indexer.stale`: no successful poll within `INDEXER_STALE_AFTER_MS`.
 - `indexer.lagSeconds`: seconds since the last successful poll, computed by the
   database (`NOW() - updated_at`), so a skewed API host clock cannot change it.
   `null` when the indexer has never succeeded.
 - `indexer.lastLedger`: the ledger the indexer has scanned up to.
+- `indexer.digest`: `null`, or `{ ledger, digest, events }`, the latest
+  [read-model digest](architecture.md#read-model-digest). Compare it between deployments.
+- `indexer.cursorDiscontinuities`: how many times the RPC was caught skipping events.
 - `indexer.cursorRecovered`: `null`, or `{ invalidCursor, resumedAt, at }` when the indexer
   replaced a corrupt saved cursor with a replay from `last_ledger`.
 
@@ -296,9 +300,15 @@ curl 'localhost:3000/folders?limit=2'
       "updatedAt": "2026-11-09T22:23:07.000Z"
     }
   ],
-  "nextCursor": "djE6Y2xhaW1lZF9hdDoyMDI2LTExLTA5VDIyOjIyOjI3LjAwMFo6R0FQQU1UVFZIQjdSWjVEUUhFSU5aTjNHUVlSQ1hYV05DUU5RU1k1WUFVNktSUVVZWDJRSlQyQ00"
+  "nextCursor": "djE6Y2xhaW1lZF9hdDoyMDI2LTExLTA5VDIyOjIyOjI3LjAwMFo6R0FQQU1UVFZIQjdSWjVEUUhFSU5aTjNHUVlSQ1hYV05DUU5RU1k1WUFVNktSUVVZWDJRSlQyQ00",
+  "total": { "value": 1284, "exact": true }
 }
 ```
+
+`total` is `{ "value": number, "exact": boolean }` and counts all pages, excluding hidden
+folders. Unfiltered totals are exact (`exact: true`), read from a counter maintained in the
+same transaction as the data. Filtered totals are Postgres planner estimates
+(`exact: false`): use them for display, not to compute the last page.
 
 Pass `nextCursor` back as `cursor` to get the next page; `nextCursor` is `null` on the last
 page. Cursors are opaque and versioned: a tampered, malformed, or wrong-`order` cursor

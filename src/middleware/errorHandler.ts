@@ -45,6 +45,9 @@ export function isDbStatementTimeoutError(err: unknown): boolean {
   return false;
 }
 
+/** SQLSTATEs raised by statement_timeout (query_canceled) and lock_timeout (lock_not_available). */
+const QUERY_TIMEOUT_CODES = ['57014', '55P03'];
+
 export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
   // #187 – Map pg pool acquisition timeouts to 503 instead of 500.
   const isPoolTimeout = err instanceof Error && err.message.toLowerCase().includes(POOL_TIMEOUT_MSG);

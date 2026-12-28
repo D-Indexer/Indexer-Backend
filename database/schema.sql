@@ -266,3 +266,53 @@ DROP TRIGGER IF EXISTS trg_feature_flags_changed ON feature_flags;
 CREATE TRIGGER trg_feature_flags_changed
   AFTER INSERT OR UPDATE OR DELETE ON feature_flags
   FOR EACH ROW EXECUTE FUNCTION notify_feature_flags_changed();
+
+-- Rolling read-model digest, one row per ledger that changed the read model.
+-- See docs/architecture.md#read-model-digest.
+CREATE TABLE IF NOT EXISTS ledger_digests (
+  ledger  INTEGER PRIMARY KEY,
+  digest  TEXT NOT NULL,
+  events  INTEGER NOT NULL
+);
+
+-- Exact row counts for the listing endpoints, maintained by the triggers below
+-- in the same transaction as the read model.
+CREATE TABLE IF NOT EXISTS read_model_counts (
+  table_name  TEXT PRIMARY KEY,
+  value       BIGINT NOT NULL
+);
+
+CREATE OR REPLACE FUNCTION maintain_read_model_count() RETURNS TRIGGER AS $$
+DECLARE
+  delta BIGINT;
+BEGIN
+  IF TG_OP = 'TRUNCATE' THEN
+    UPDATE read_model_counts SET value = 0 WHERE table_name = TG_TABLE_NAME;
+    RETURN NULL;
+  END IF;
+  SELECT count(*) INTO delta FROM changed_rows;
+  IF delta > 0 THEN
+    UPDATE read_model_counts
+       SET value = value + CASE TG_OP WHEN 'INSERT' THEN delta ELSE -delta END
+     WHERE table_name = TG_TABLE_NAME;
+  END IF;
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+DECLARE
+  t TEXT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['folders', 'portfolios'] LOOP
+    -- Seed once. The lock keeps rows from slipping in between count and triggers.
+    IF NOT EXISTS (SELECT 1 FROM read_model_counts WHERE table_name = t) THEN
+      EXECUTE format('LOCK TABLE %I IN SHARE ROW EXCLUSIVE MODE', t);
+      EXECUTE format('INSERT INTO read_model_counts SELECT %L, count(*) FROM %I', t, t);
+      EXECUTE format('CREATE OR REPLACE TRIGGER trg_count_insert AFTER INSERT ON %I REFERENCING NEW TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION maintain_read_model_count()', t);
+      EXECUTE format('CREATE OR REPLACE TRIGGER trg_count_delete AFTER DELETE ON %I REFERENCING OLD TABLE AS changed_rows FOR EACH STATEMENT EXECUTE FUNCTION maintain_read_model_count()', t);
+      EXECUTE format('CREATE OR REPLACE TRIGGER trg_count_truncate AFTER TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION maintain_read_model_count()', t);
+    END IF;
+  END LOOP;
+END
+$$;
