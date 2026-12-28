@@ -80,7 +80,7 @@ function computeBackoff(attempts: number, baseMs: number, maxMs: number): number
 export function startDispatcher(
   pool: Pool,
   sinks: Sink[],
-  options: DispatcherOptions = {},
+  options: DispatcherOptions = {}
 ): DispatcherHandle {
   const batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
   const leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
@@ -110,7 +110,7 @@ export function startDispatcher(
         ORDER BY next_attempt_at ASC, created_at ASC
         LIMIT $1
         FOR UPDATE SKIP LOCKED`,
-      [batchSize],
+      [batchSize]
     );
     return result.rows;
   }
@@ -122,7 +122,7 @@ export function startDispatcher(
           SET locked_until = now() + ($2::int * interval '1 millisecond'),
               locked_by = $3
         WHERE id = ANY($1::uuid[])`,
-      [ids, leaseMs, `${process.pid}`],
+      [ids, leaseMs, `${process.pid}`]
     );
   }
 
@@ -135,15 +135,11 @@ export function startDispatcher(
               locked_by = NULL,
               last_error = NULL
         WHERE id = $1`,
-      [id],
+      [id]
     );
   }
 
-  async function markFailed(
-    client: PoolClient,
-    row: OutboxRow,
-    error: unknown,
-  ): Promise<void> {
+  async function markFailed(client: PoolClient, row: OutboxRow, error: unknown): Promise<void> {
     const attempts = row.attempts + 1;
     const maxAttempts = row.max_attempts ?? defaultMaxAttempts;
     const message = error instanceof Error ? error.message : String(error);
@@ -158,10 +154,10 @@ export function startDispatcher(
                 locked_by = NULL,
                 dead_at = now()
           WHERE id = $1`,
-        [row.id, attempts, message],
+        [row.id, attempts, message]
       );
       logger.warn(
-        `[outbox] row ${row.id} (${row.subscriber}) moved to dead after ${attempts} attempts: ${message}`,
+        `[outbox] row ${row.id} (${row.subscriber}) moved to dead after ${attempts} attempts: ${message}`
       );
       return;
     }
@@ -175,10 +171,10 @@ export function startDispatcher(
               locked_until = NULL,
               locked_by = NULL
         WHERE id = $1`,
-      [row.id, attempts, message, delay],
+      [row.id, attempts, message, delay]
     );
     logger.warn(
-      `[outbox] row ${row.id} (${row.subscriber}) failed attempt ${attempts}/${maxAttempts}, retrying in ${delay}ms: ${message}`,
+      `[outbox] row ${row.id} (${row.subscriber}) failed attempt ${attempts}/${maxAttempts}, retrying in ${delay}ms: ${message}`
     );
   }
 
@@ -213,7 +209,7 @@ export function startDispatcher(
       }
       await markLeased(
         client,
-        rows.map((r) => r.id),
+        rows.map((r) => r.id)
       );
       await client.query('COMMIT');
     } catch (err) {
@@ -314,156 +310,16 @@ export const noopSink: Sink = {
  * A sink that logs each delivered row. Useful as a starting point and for
  * debugging.
  */
-export function createLogSink(
-  logger: Pick<Console, 'info'> = console,
-): Sink {
+export function createLogSink(logger: Pick<Console, 'info'> = console): Sink {
   return {
     name: 'log',
     async deliver(row: OutboxRow): Promise<void> {
       logger.info(
         `[outbox] deliver ${row.id} subscriber=${row.subscriber} key=${row.idempotency_key}`,
-        row.payload,
+        row.payload
       );
     },
   };
 }
 
 export const logSink: Sink = createLogSink();
-```
-
----
-
-### `src/outbox/index.ts` (new)
-
-```typescript
-export {
-  startDispatcher,
-  noopSink,
-  logSink,
-  createLogSink,
-} from './dispatcher.js';
-export type {
-  Sink,
-  OutboxRow,
-  DispatcherOptions,
-  DispatcherHandle,
-} from './dispatcher.js';
-```
-
----
-
-### `database/schema.sql` (additions)
-
-Append the following to `database/schema.sql`:
-
-```sql
--- Transactional outbox for downstream event delivery.
--- One row per (applied event, subscriber type). Written inside the page
--- transaction so rolled-back pages produce no rows.
-CREATE TABLE IF NOT EXISTS outbox (
-  id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  event_id        text NOT NULL,
-  subscriber      text NOT NULL,
-  payload         jsonb NOT NULL,
-  -- Stable idempotency key: unique per (event, subscriber). Sinks must treat
-  -- redelivery of the same key as a no-op (at-least-once delivery).
-  idempotency_key text NOT NULL,
-  state           text NOT NULL DEFAULT 'pending'
-                    CHECK (state IN ('pending', 'delivered', 'dead')),
-  attempts        integer NOT NULL DEFAULT 0,
-  max_attempts    integer NOT NULL DEFAULT 5,
-  next_attempt_at timestamptz NOT NULL DEFAULT now(),
-  locked_until    timestamptz,
-  locked_by       text,
-  last_error      text,
-  created_at      timestamptz NOT NULL DEFAULT now(),
-  delivered_at    timestamptz,
-  dead_at         timestamptz,
-  UNIQUE (idempotency_key)
-);
-
-CREATE INDEX IF NOT EXISTS outbox_pending_idx
-  ON outbox (next_attempt_at)
-  WHERE state = 'pending';
-
-CREATE INDEX IF NOT EXISTS outbox_event_idx ON outbox (event_id);
-```
-
----
-
-### `src/indexer/stellar.ts` (wiring)
-
-Add the following near the top of `src/indexer/stellar.ts` (imports) and at the end of the indexer startup function. Adjust the surrounding code to match the existing structure.
-
-```typescript
-import { startDispatcher, logSink, noopSink } from '../outbox/index.js';
-import type { DispatcherHandle } from '../outbox/index.js';
-```
-
-Inside the indexer startup (after the pool is created and before/while the indexer loop runs):
-
-```typescript
-// Start the transactional outbox dispatcher alongside the indexer.
-// It delivers rows written by the page transaction to registered sinks.
-const outboxDispatcher: DispatcherHandle = startDispatcher(
-  pool,
-  [noopSink, logSink],
-  { logger: console },
-);
-
-// Ensure the dispatcher is stopped on shutdown.
-const shutdown = async (): Promise<void> => {
-  await outboxDispatcher.stop();
-};
-process.once('SIGINT', () => void shutdown());
-process.once('SIGTERM', () => void shutdown());
-```
-
----
-
-### `docs/architecture.md` (additions)
-
-Append a section:
-
-```markdown
-## Transactional outbox
-
-Downstream side effects (webhooks, cache purges, message-bus publishing) are not
-performed directly by the indexer. Instead, the indexer writes one row per
-(applied event, subscriber type) into the `outbox` table **inside the same page
-transaction** that applies the events. This guarantees:
-
-- **Rolled-back pages produce no outbox rows** — the rows are rolled back with
-  the page.
-- **Crash after commit but before delivery results in delivery on restart** —
-  the committed rows remain `pending` and are picked up by the dispatcher.
-
-A dispatcher (`src/outbox/dispatcher.ts`) leases pending rows using
-`SELECT ... FOR UPDATE SKIP LOCKED` together with a `locked_until` lease. This
-ensures **multiple dispatchers never deliver the same row concurrently**: a row
-is only visible to one dispatcher at a time, and a crashed dispatcher's lease
-expires so the row becomes reclaimable.
-
-### Delivery semantics
-
-Delivery is **at-least-once**. Each outbox row carries a stable
-`idempotency_key` that is unique per (event, subscriber type). Sinks **must**
-treat redelivery of the same key as a no-op. This is the contract that makes
-retries and crash recovery safe.
-
-### Retries and dead-lettering
-
-On failure, a row's `attempts` is incremented and `next_attempt_at` is set using
-exponential backoff (base `backoffBaseMs`, capped at `backoffMaxMs`). After
-`max_attempts` failures the row transitions to the `dead` state (dead-letter)
-and is no longer retried. Operators can inspect `dead` rows and requeue them by
-resetting `state = 'pending'`, `attempts = 0`, and `next_attempt_at = now()`.
-
-### Sinks
-
-Sinks implement `{ name, deliver(row): Promise<void> }`. Two sinks ship by
-default:
-
-- `noop` — does nothing (useful for disabling a subscriber type).
-- `log` — logs each delivered row (useful for debugging and as a starting
-  point).

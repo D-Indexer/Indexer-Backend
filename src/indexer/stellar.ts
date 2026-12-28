@@ -250,7 +250,7 @@ export async function ensurePartitions(
       const wasMissing = rows[0]?.relation === null || rows[0]?.relation === undefined;
       await db.query(
         `CREATE TABLE IF NOT EXISTS ${name} PARTITION OF contract_events
-           FOR VALUES FROM (${start}) TO (${end})`
+           FOR VALUES FROM (${start}) TO (${end}) WITH (fillfactor = 100)`
       );
       // A new range starts with no useful planner statistics. ANALYZE it now
       // instead of waiting for autovacuum's first analyze threshold.
@@ -268,7 +268,9 @@ export async function ensurePartitions(
     }
   }
   try {
-    await db.query('CREATE TABLE IF NOT EXISTS contract_events_default PARTITION OF contract_events DEFAULT');
+    await db.query(
+      'CREATE TABLE IF NOT EXISTS contract_events_default PARTITION OF contract_events DEFAULT WITH (fillfactor = 100)'
+    );
   } catch (err) {
     const code = (err as { code?: unknown })?.code;
     if (code !== '42P07' && code !== '23505') throw err;
@@ -733,15 +735,19 @@ async function storeEvent(
   }
 
   const status = error ? 'rejected' : decoded ? 'applied' : 'ignored';
-  // contract_events is range-partitioned on ledger; the primary key is
-  // (ledger, id) and a separate unique index on id preserves idempotent
-  // inserts. ON CONFLICT (id) targets that unique index.
+  const { toid, txOrder, opOrder, eventIndex } = parseEventId(event.id);
+  const registered = await client.query(
+    'INSERT INTO contract_event_keys (id, ledger) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id',
+    [event.id, event.ledger]
+  );
+  if (registered.rowCount === 0) return 'duplicate';
+
   const inserted = await client.query(
     `INSERT INTO contract_events
        (id, ledger, ledger_closed_at, tx_hash, contract_id, topic, topic_xdr, value_xdr, data, status, error,
         toid, tx_order, op_order, event_index)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-     ON CONFLICT (id) DO NOTHING
+     ON CONFLICT (ledger, id) DO NOTHING
      RETURNING id`,
     [
       event.id,
@@ -771,7 +777,7 @@ async function storeEvent(
   }
   if (!decoded) {
     if (error) logger.warn('Rejected malformed contract event', { id: event.id, topic, error });
-    return { outcome: status as 'ignored' | 'rejected', tags: [] };
+    return status as 'ignored' | 'rejected';
   }
 
   const savepoint = `event_${eventIdx}`;
@@ -789,10 +795,8 @@ async function storeEvent(
     const rawMessage = err instanceof Error ? err.message : String(err);
     const message = `[${sqlstate}] ${rawMessage}`;
     await client.query(
-      network
-        ? "UPDATE contract_events SET status = 'rejected', error = $3 WHERE network = $1 AND id = $2"
-        : "UPDATE contract_events SET status = 'rejected', error = $2 WHERE id = $1",
-      network ? [network, event.id, message] : [event.id, message]
+      "UPDATE contract_events SET status = 'rejected', error = $2 WHERE ledger = $3 AND id = $1",
+      [event.id, message, event.ledger]
     );
     logger.warn('Quarantined contract event after deterministic database error', {
       id: event.id,

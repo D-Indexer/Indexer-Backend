@@ -50,7 +50,7 @@ const storage = new AsyncLocalStorage<RequestContext>();
  */
 export function runWithContext<T>(
   seed: Omit<RequestContext, 'timings'> & { timings?: Timings },
-  fn: () => T,
+  fn: () => T
 ): T {
   const context: RequestContext = {
     requestId: seed.requestId,
@@ -129,10 +129,7 @@ export function recordTiming(name: string, durationMs: number): void {
  *
  * The result (or error) of `fn` is propagated unchanged.
  */
-export async function withTiming<T>(
-  name: string,
-  fn: () => Promise<T>,
-): Promise<T> {
+export async function withTiming<T>(name: string, fn: () => Promise<T>): Promise<T> {
   const start = performance.now();
   try {
     return await fn();

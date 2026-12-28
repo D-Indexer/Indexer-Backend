@@ -168,7 +168,7 @@ export function decodeCursor(
   const at = parts.slice(2, -1).join(':');
   if (version !== CURSOR_VERSION) throw invalid();
   if (cursorOrder !== order) throw invalid();
-  if (!OWNER_PATTERN.test(owner)) throw invalid();
+  if (at === undefined || owner === undefined || !OWNER_PATTERN.test(owner)) throw invalid();
 
   const effectiveScope: CursorScope = scope ?? { resource: 'folders', sort: order };
   const expectedScope = canonicalizeScope(effectiveScope);

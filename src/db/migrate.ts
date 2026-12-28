@@ -15,7 +15,7 @@ import { logger } from '../utils/logger';
  *    a single file at the project root (e.g. `dist/indexer.js`).
  */
 function resolveSchemaPath(): string {
-  const override = process.env.SCHEMA_PATH;
+  const override = process.env['SCHEMA_PATH'];
   if (override) {
     return path.resolve(override);
   }
@@ -23,7 +23,9 @@ function resolveSchemaPath(): string {
     path.resolve(__dirname, '../../database/schema.sql'),
     path.resolve(__dirname, '../database/schema.sql'),
   ];
-  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
+  const found = candidates.find((candidate) => existsSync(candidate));
+  if (!found) throw new Error(`Could not locate database/schema.sql. Tried: ${candidates.join(', ')}`);
+  return found;
 }
 
 export const SCHEMA_PATH = resolveSchemaPath();
@@ -75,7 +77,7 @@ if (require.main === module) {
   })
     .then(() => migrate(pool))
     .then(() => logger.info('Migrations applied'))
-    .catch((err) => {
+    .catch((err: unknown) => {
       logger.error('Migration failed', { error: err instanceof Error ? err.message : err });
       process.exitCode = 1;
     })
