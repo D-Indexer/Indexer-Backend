@@ -3,6 +3,8 @@ import * as portfolioService from '../services/portfolio';
 import { stellarAddressSchema } from '../validation/schemas';
 import { badRequest, notFound } from '../http/errors';
 import { validateManifest } from '../validation/manifest';
+import { conditionalGet, resourceEtag } from '../middleware/conditionalGet';
+import { parseSparseFields, projectFields } from '../http/sparseFields';
 
 export const getByAddress = async (req: Request, res: Response): Promise<void> => {
   const address = req.params.address;
@@ -17,6 +19,7 @@ export const getByAddress = async (req: Request, res: Response): Promise<void> =
   const ledgerParsed = atLedgerSchema.safeParse(req.query.atLedger);
   if (!ledgerParsed.success) throw badRequest(ledgerParsed.error.errors[0].message);
 
+  const sparse = parseSparseFields('portfolio', req.query as Record<string, unknown>);
   const atLedger = ledgerParsed.data;
 
   if (atLedger !== undefined) {
@@ -27,7 +30,11 @@ export const getByAddress = async (req: Request, res: Response): Promise<void> =
         `atLedger ${atLedger} is outside the indexed ledger range`,
       );
     }
-    res.json(result);
+    const [expanded] =
+      sparse.include.length > 0
+        ? await portfolioService.expandPortfolios([result], sparse.include)
+        : [result];
+    res.json(projectFields(expanded as unknown as Record<string, unknown>, sparse.fields, sparse.include));
     return;
   }
 
@@ -35,6 +42,13 @@ export const getByAddress = async (req: Request, res: Response): Promise<void> =
     ? await portfolioService.getPortfolio(parsed.data, res.locals.network)
     : await portfolioService.getPortfolio(parsed.data);
   if (!portfolio) throw notFound('Portfolio not found');
-  conditionalGet(resourceEtag(portfolio.updatedAt), portfolio.updatedAt, req, res);
-  res.json(portfolio);
+
+  const [expanded] =
+    sparse.include.length > 0
+      ? await portfolioService.expandPortfolios([portfolio], sparse.include)
+      : [portfolio];
+
+  conditionalGet(resourceEtag(portfolio.updatedAt, sparse.cacheKey), portfolio.updatedAt, req, res);
+  if (res.writableEnded) return;
+  res.json(projectFields(expanded as unknown as Record<string, unknown>, sparse.fields, sparse.include));
 };

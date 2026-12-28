@@ -21,13 +21,15 @@
     "test": "jest --runInBand",
     "test:integration": "TESTNET_INTEGRATION=1 jest --runInBand src/__tests__/testnet.integration.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint . && prettier --check .",
+    "lint": "tsx scripts/check-api-docs.ts && eslint . && prettier --check .",
     "format": "prettier --write . && eslint --fix .",
     "check": "npm run typecheck && npm run lint && npm test",
     "db:migrate": "tsx src/db/migrate.ts"
   },
   "dependencies": {
     "@stellar/stellar-base": "12.1.1",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
     "cors": "2.8.5",
     "dotenv": "16.4.5",
     "express": "5.1.0",

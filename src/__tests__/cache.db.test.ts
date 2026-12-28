@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { Pool } from 'pg';
-import { Cache } from '../cache/index.js';
-import { ListenManager } from '../db/listen.js';
+import { Cache } from '../cache/index';
+import { ListenManager } from '../db/listen';
 
 const DATABASE_URL = process.env.DATABASE_URL;
 
@@ -52,9 +52,7 @@ describeIfDb('cache Postgres-backed invalidation', () => {
     expect(cache.get('template:list')).toEqual([{ id: 'a' }]);
     expect(cache.get('stats')).toEqual({ total: 5 });
 
-    await pool.query(`NOTIFY cache_invalidation_test, $1`, [
-      JSON.stringify({ tag: 'indexer_state' }),
-    ]);
+    await pool.query(`NOTIFY cache_invalidation_test, $1`, [JSON.stringify({ tag: 'indexer_state' })]);
 
     await waitFor(() => cache.get('indexer_state:1') === undefined, 2000);
 
@@ -68,18 +66,14 @@ describeIfDb('cache Postgres-backed invalidation', () => {
     cache.set('template:detail:a', { id: 'a' }, { ttlMs: 60_000, tags: ['template'] });
     cache.set('stats', { total: 5 }, { ttlMs: 60_000, tags: ['stats'] });
 
-    await pool.query(`NOTIFY cache_invalidation_test, $1`, [
-      JSON.stringify({ tag: 'template' }),
-    ]);
+    await pool.query(`NOTIFY cache_invalidation_test, $1`, [JSON.stringify({ tag: 'template' })]);
     await waitFor(() => cache.get('template:list') === undefined, 2000);
 
     expect(cache.get('template:list')).toBeUndefined();
     expect(cache.get('template:detail:a')).toBeUndefined();
     expect(cache.get('stats')).toEqual({ total: 5 });
 
-    await pool.query(`NOTIFY cache_invalidation_test, $1`, [
-      JSON.stringify({ tag: 'stats' }),
-    ]);
+    await pool.query(`NOTIFY cache_invalidation_test, $1`, [JSON.stringify({ tag: 'stats' })]);
     await waitFor(() => cache.get('stats') === undefined, 2000);
 
     expect(cache.get('stats')).toBeUndefined();
@@ -91,9 +85,7 @@ describeIfDb('cache Postgres-backed invalidation', () => {
 
     await listenManager.stop();
 
-    await pool.query(`NOTIFY cache_invalidation_test, $1`, [
-      JSON.stringify({ tag: 'indexer_state' }),
-    ]);
+    await pool.query(`NOTIFY cache_invalidation_test, $1`, [JSON.stringify({ tag: 'indexer_state' })]);
 
     // Give the NOTIFY time to be delivered (it won't be, since LISTEN is down).
     await sleep(300);

@@ -1,13 +1,15 @@
 {
   "preset": "ts-jest",
   "testEnvironment": "node",
+  "transform": {
+    "^.+\\.ts$": ["ts-jest", { "isolatedModules": true }]
+  },
   "testMatch": ["**/__tests__/**/*.test.ts"],
   "testPathIgnorePatterns": ["/node_modules/", "/dist/"],
   "modulePathIgnorePatterns": ["<rootDir>/dist/"],
   "moduleFileExtensions": ["ts", "js"],
   "setupFiles": ["<rootDir>/src/__tests__/jest.env.ts"],
-  "moduleNameMapper": {
-    "^multiformats/cid$": "<rootDir>/src/__tests__/mocks/multiformats-cid.ts",
-    "^multiformats/bases/base32$": "<rootDir>/src/__tests__/mocks/multiformats-base32.ts"
+  "transform": {
+    "^.+\\.ts$": ["ts-jest", { "isolatedModules": true }]
   }
 }

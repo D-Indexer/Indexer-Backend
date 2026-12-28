@@ -2,6 +2,8 @@ import type { PoolClient } from 'pg';
 import { CID } from 'multiformats/cid';
 import { base32 } from 'multiformats/bases/base32';
 import type { DecodedEvent } from './decode';
+import { normaliseCid } from '../services/cid';
+import { indexFolderSkeleton } from '../services/confusables';
 
 export type Queryable = Pick<PoolClient, 'query'>;
 
@@ -150,7 +152,8 @@ export async function applyEvent(
                updated_at = EXCLUDED.updated_at, last_event_id = EXCLUDED.last_event_id`,
         [event.owner, event.folderName, at, metadata.eventId]
       );
-      await openRange(db, 'folder_versions', 'owner', event.owner, metadata.ledger, ['name'], [
+      await indexFolderSkeleton(db, event.owner, event.folderName);
+      await openRange(db, 'folder_versions', 'owner', event.owner, event.ledger, ['name'], [
         event.folderName,
       ]);
       return;
@@ -306,9 +309,6 @@ export async function applyEvent(
       );
       return;
     }
-
-    case 'port_transfer':
-      return;
 
     default: {
       // Exhaustiveness check: if a new topic is added to DecodedEvent without a
