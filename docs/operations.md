@@ -622,3 +622,46 @@ asserts the exit code and duration.
   grace period.
 - Healthcheck commands run as children of the container process; `tini` reaps them, so
   repeated probes don't accumulate zombies.
+
+
+## Background Read-Model Rebuild & Atomic Schema Swap
+
+When event handlers or projection logic change, you can rebuild the read model in a
+separate PostgreSQL schema without stopping the live indexer or making RPC calls.
+
+### Running a rebuild
+
+```bash
+npm run indexer -- rebuild --into read_model_v2
+```
+
+Options:
+- `--into <schema>` — Target schema to create and populate from stored raw XDR in `public.contract_events`.
+- `--batch-size <n>` — Number of events replayed per transaction batch (default `500`).
+- `--catch-up-ledgers <k>` — Ledger lag threshold before acquiring a brief lock on `indexer_state` to drain the tail and swap (default `10`).
+- `--rollback-ttl-hours <h>` — Retention TTL recorded for the previous schema (default `24`).
+- `--no-swap` — Populate and catch up the target schema without performing the atomic `ALTER SCHEMA ... RENAME` swap.
+
+How it works:
+1. Creates `<schema>` and applies `database/schema.sql` into it.
+2. Replays `contract_events` in `(ledger, id)` order from stored `topic_xdr` and `value_xdr` (no RPC calls).
+3. Loops until the target schema is within `K` ledgers of `public.contract_events`.
+4. In a single transaction, locks `public.indexer_state`, drains any remaining tail events, copies `indexer_state`, and executes:
+   ```sql
+   ALTER SCHEMA public RENAME TO public_prev_<timestamp>;
+   ALTER SCHEMA <schema> RENAME TO public;
+   ```
+
+### Rolling back a swap
+
+The previous schema is retained as `public_prev_<timestamp>` (recorded in `indexer_state.rollback_schema` along with `rollback_expires_at`). To roll back atomically:
+
+```bash
+npm run indexer -- rebuild --rollback public_prev_<timestamp>
+```
+
+Once the rollback TTL has elapsed and the new read model is verified, drop the old schema:
+
+```sql
+DROP SCHEMA public_prev_<timestamp> CASCADE;
+```

@@ -26,8 +26,8 @@ export class HttpError extends Error {
   }
 }
 
-export function badRequest(message: string, details?: unknown, code?: string): HttpError {
-  return new HttpError(400, message, true, {}, code, details);
+export function badRequest(message: string, details?: unknown): HttpError {
+  return Object.assign(new HttpError(400, message), { details });
 }
 
 export function notFound(message: string): HttpError {

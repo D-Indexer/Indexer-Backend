@@ -160,17 +160,15 @@ export function decodeCursor(
     invalidCursor();
   }
 
-  if (typeof parsed !== 'object' || parsed === null) invalidCursor();
-  const payload = parsed as Partial<CursorPayloadV1>;
+  const parts = decoded.split(':');
+  if (parts.length < 4 || encodeBase64Url(decoded) !== raw) throw invalid();
 
-  if (payload.o !== order) invalidCursor();
-  if (typeof payload.w !== 'string' || !OWNER_PATTERN.test(payload.w)) invalidCursor();
-  if (typeof payload.a !== 'string') invalidCursor();
-
-  const timestamp = new Date(payload.a);
-  if (Number.isNaN(timestamp.getTime()) || timestamp.toISOString() !== payload.a) {
-    invalidCursor();
-  }
+  const [version, cursorOrder] = parts;
+  const owner = parts[parts.length - 1]!;
+  const at = parts.slice(2, -1).join(':');
+  if (version !== CURSOR_VERSION) throw invalid();
+  if (cursorOrder !== order) throw invalid();
+  if (!OWNER_PATTERN.test(owner)) throw invalid();
 
   const effectiveScope: CursorScope = scope ?? { resource: 'folders', sort: order };
   const expectedScope = canonicalizeScope(effectiveScope);
