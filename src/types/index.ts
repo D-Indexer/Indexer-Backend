@@ -6,6 +6,8 @@ export interface Folder {
   templateId: number | null;
   claimedAt: Date;
   updatedAt: Date;
+  /** Other live folder names that look like this one (UTS #39 skeleton match). */
+  confusableWith?: string[];
 }
 
 /** A registered template (contract event `tmpl_reg`). */

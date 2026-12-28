@@ -22,6 +22,29 @@ function getRouteTemplate(req: Request): string | undefined {
 
 /** pg pool exhaustion surfaces as an Error with this message prefix. */
 const POOL_TIMEOUT_MSG = 'timeout exceeded when trying to connect';
+/** PostgreSQL SQLSTATE for statement_timeout / query_canceled. */
+const PG_QUERY_CANCELED = '57014';
+/** node-postgres client-side query_timeout error message. */
+const PG_QUERY_READ_TIMEOUT_MSG = 'query read timeout';
+/** Default Retry-After header value (seconds) for DB statement timeouts. */
+const DB_TIMEOUT_RETRY_AFTER_SECONDS = '5';
+
+export function isDbStatementTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const code = (err as { code?: unknown }).code;
+  if (code === PG_QUERY_CANCELED) {
+    return true;
+  }
+  if (err instanceof Error && err.message.toLowerCase().includes(PG_QUERY_READ_TIMEOUT_MSG)) {
+    return true;
+  }
+  return false;
+}
+
+/** SQLSTATEs raised by statement_timeout (query_canceled) and lock_timeout (lock_not_available). */
+const QUERY_TIMEOUT_CODES = ['57014', '55P03'];
 
 /** Final error middleware. Unexpected errors go to `reporter`. */
 export function createErrorHandler(reporter: ErrorReporter = noopErrorReporter): ErrorRequestHandler {

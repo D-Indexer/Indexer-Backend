@@ -20,6 +20,21 @@ export default tseslint.config(
       '@typescript-eslint/no-non-null-assertion': 'error',
       eqeqeq: ['error', 'always'],
       'no-console': 'error',
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'ImportDeclaration[source.value=/\\.js$/]',
+          message: 'Use extensionless relative TypeScript imports with CommonJS resolution.',
+        },
+        {
+          selector: 'ExportNamedDeclaration[source.value=/\\.js$/]',
+          message: 'Use extensionless relative TypeScript exports with CommonJS resolution.',
+        },
+        {
+          selector: 'ExportAllDeclaration[source.value=/\\.js$/]',
+          message: 'Use extensionless relative TypeScript exports with CommonJS resolution.',
+        },
+      ],
     },
   },
   {

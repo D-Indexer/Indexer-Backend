@@ -21,6 +21,8 @@ import { logger } from '../utils/logger';
  * Responses follow SEP-2:
  *  - Success: `{ stellar_address, account_id }`
  *  - Not found: HTTP 404 with `{ detail: "..." }`
+ *  - Name flagged as confusable and not yet reviewed by an operator: HTTP 404
+ *    with CONFUSABLE_DETAIL (forward and reverse), so payments aren't misdirected
  *  - Bad input: HTTP 400 with `{ detail: "..." }`
  */
 

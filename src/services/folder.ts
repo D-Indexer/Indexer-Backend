@@ -26,6 +26,20 @@ function mapFolder(row: FolderRow): Folder {
 const COLUMNS = 'owner, name, template_id, claimed_at, updated_at';
 
 /**
+ * Mirrors the `name_canonical` generated column in `database/schema.sql`
+ * (`lower(normalize(name, NFKC))`) so a lookup can bind a parameter against
+ * that indexed column instead of applying a function to it, which would
+ * prevent the planner from using `idx_folders_name_canonical`.
+ *
+ * This must stay byte-for-byte equivalent to the SQL expression: if either
+ * side changes, `Alice`, `alice` and Unicode-normalization variants of the
+ * same name would stop resolving to the same folder.
+ */
+export function canonicalizeFolderName(name: string): string {
+  return name.normalize('NFKC').toLowerCase();
+}
+
+/**
  * Hot SQL queries exported as named constants so query-plan regression tests
  * can run EXPLAIN against exactly the production SQL.
  */
@@ -54,6 +68,8 @@ export type FolderPage = {
   items: Folder[];
   /** Cursor for the next page, or null when this is the last page. */
   nextCursor: string | null;
+  /** Folders across all pages. */
+  total: ListingTotal;
 };
 
 export type NameAvailability = {

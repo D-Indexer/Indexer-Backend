@@ -3,7 +3,7 @@ import type { Pool } from 'pg';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { logger } from '../utils/logger';
-import { isCidReferenced } from '../services/ipfs';
+import type { Dependencies } from './collections';
 
 export interface IpfsRoutesDeps {
   db: Pick<Pool, 'query'>;

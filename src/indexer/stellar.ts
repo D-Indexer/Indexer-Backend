@@ -68,6 +68,8 @@ export type IndexerConfig = {
   catchUpIntervalMs?: number;
   ledgerCloseTimeMs?: number;
   pageLimit: number;
+  /** Approximate byte budget for one page. Defaults to DEFAULT_MAX_PAGE_BYTES. */
+  maxPageBytes?: number;
   /** First ledger to index when there is no saved cursor. Defaults to the RPC's oldest ledger. */
   startLedger?: number;
   onRetentionGap: RetentionGapPolicy;
@@ -360,7 +362,7 @@ export async function writeState(
   }
 }
 
-export type GapReason = 'retention' | 'config' | 'manual';
+export type GapReason = 'retention' | 'config' | 'manual' | 'discontinuity';
 
 export type GapRecord = {
   reason: GapReason;
@@ -489,7 +491,7 @@ export async function validateStartup(deps: IndexerDependencies): Promise<void> 
     );
   }
 
-  const state = await readState(deps.db);
+  const state = await readState(deps.db, deps.config.network);
   const stored = state[STATE.networkPassphrase];
   if (stored && stored !== network.passphrase) {
     throw new StartupValidationError(
@@ -535,6 +537,8 @@ const DB_ERROR_CLASSES: Record<string, DbErrorClass> = {
   '57P01': 'transient', // admin_shutdown
   '57P02': 'transient', // crash_shutdown
   '57P03': 'transient', // cannot_connect_now
+  '57014': 'transient', // query_canceled (statement_timeout)
+  '55P03': 'transient', // lock_not_available (lock_timeout)
   '53300': 'transient', // too_many_connections
   // Fatal: retrying cannot help; an operator must intervene.
   '28P01': 'fatal', // invalid_password
@@ -815,12 +819,14 @@ async function storeEvent(client: PoolClient, network: string, event: RawEvent):
   let decoded: DecodedEvent | null = null;
   let error: string | null = null;
 
+  const ignored = ignoreReason(event);
+
   try {
     topic = decodeTopic(event) ?? '';
-    decoded = decodeEvent(event);
+    if (!ignored) decoded = decodeEvent(event);
   } catch (err) {
     if (!(err instanceof EventDecodeError)) throw err;
-    error = err.message;
+    if (!ignored) error = err.message;
   }
 
   const status = error ? 'rejected' : decoded ? 'applied' : 'ignored';
@@ -845,7 +851,7 @@ async function storeEvent(client: PoolClient, network: string, event: RawEvent):
       event.value,
       decoded ? JSON.stringify(decoded) : null,
       status,
-      error,
+      error ?? ignored,
       toid,
       txOrder,
       opOrder,
@@ -958,6 +964,8 @@ async function processPageInContext(
       [STATE.cursor]: page.cursor,
       [STATE.startLedger]: null,
       [STATE.lastLedger]: String(lastLedger),
+      ...(page.events.length ? { [STATE.lastEventId]: page.events[page.events.length - 1].id } : {}),
+      ...(digest ? { [STATE.ledgerDigest]: JSON.stringify(digest) } : {}),
       // Stamped with the database clock inside this transaction (see writeState).
       [STATE.lastSuccessAt]: 'now',
       [STATE.status]: 'ok',
@@ -1342,7 +1350,7 @@ export async function pollOnce(
 ): Promise<{ events: number; result: PageResult; lag: ChainLag }> {
   const state = await readState(deps.db);
   const request = await nextRequest(deps, state);
-  const page = await fetchPage(deps, request);
+  const page = await checkContinuity(deps, request.params, await fetchPage(deps, request), state);
 
   const { network, maxRejectionRate, minRejectionSample } = deps.config;
   const result = await withDbRetry(() =>
@@ -1568,7 +1576,9 @@ function withDeadline<T>(work: () => Promise<T>, timeoutMs: number, onTimeout: (
   });
 }
 
-export function createIndexer(deps: IndexerDependencies): RunningIndexer {
+export function createIndexer(baseDeps: IndexerDependencies): RunningIndexer {
+  const maxPageBytes = baseDeps.config.maxPageBytes ?? DEFAULT_MAX_PAGE_BYTES;
+  const deps = { ...baseDeps, rpc: withAdaptivePageLimit(baseDeps.rpc, baseDeps.db, maxPageBytes) };
   const maxPages = deps.config.maxPagesPerTick ?? 50;
   const tickTimeoutMs = deps.config.tickTimeoutMs ?? DEFAULT_TICK_TIMEOUT_MS;
   const shutdownTimeoutMs = deps.config.shutdownTimeoutMs ?? tickTimeoutMs;
@@ -1586,7 +1596,7 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       for (let page = 0; page < maxPages && !stopped; page++) {
         const polled = await pollOnce(deps);
         lag = polled.lag;
-        if (polled.events < deps.config.pageLimit) break; // caught up
+        if (polled.events < (getEffectivePageLimit() ?? deps.config.pageLimit)) break; // caught up
       }
       failures = 0;
     } catch (err) {
@@ -1604,6 +1614,11 @@ export function createIndexer(deps: IndexerDependencies): RunningIndexer {
       }
       if (err instanceof RetentionGapError) {
         logger.error('Indexer halted: retention gap', { error: message });
+      } else if (err instanceof CursorDiscontinuityError) {
+        logger.error('Indexer halted: cursor discontinuity', { error: message });
+        await writeState(deps.db, { [STATE.status]: 'cursor_discontinuity', [STATE.lastError]: message }).catch(
+          () => undefined
+        );
       } else if (err instanceof CursorInvalidError) {
         logger.error('Indexer halted: invalid cursor', { error: message });
       } else if (err instanceof WasmUpgradeError) {

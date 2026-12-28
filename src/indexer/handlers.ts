@@ -1,6 +1,7 @@
 import type { PoolClient } from 'pg';
 import type { DecodedEvent, KnownTopic } from './decode';
 import { normaliseCid } from '../services/cid';
+import { indexFolderSkeleton } from '../services/confusables';
 
 export type Queryable = Pick<PoolClient, 'query'>;
 

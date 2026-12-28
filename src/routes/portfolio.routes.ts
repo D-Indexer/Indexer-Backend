@@ -10,7 +10,7 @@ export interface PortfolioRoutesDeps {
   cachePolicy: CachePolicy;
 }
 
-export function createPortfolioRoutes(deps: PortfolioRoutesDeps): Router {
+export function createPortfolioRoutes({ db }: Dependencies): Router {
   const router = Router();
   const ctrl = createPortfolioController(deps.portfolios, deps.ipfs, deps.cachePolicy);
 

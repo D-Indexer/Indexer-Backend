@@ -18,13 +18,6 @@ const API_ROLE = 'folder_api';
 const API_ROLE_PASSWORD = 'folder_api_test_password';
 const ROLES_SQL = readFileSync(join(__dirname, '..', '..', 'database', 'roles.sql'), 'utf8');
 
-function apiRoleUrl(base: string): string {
-  const parsed = new URL(base);
-  parsed.username = API_ROLE;
-  parsed.password = API_ROLE_PASSWORD;
-  return parsed.toString();
-}
-
 function page(events = testnetEvents, cursor = 'cursor-1'): GetEventsResult {
   return { events, cursor, latestLedger: 5654239, oldestLedger: 5533280 };
 }
@@ -62,6 +55,10 @@ describeDb('indexer against Postgres', () => {
   async function count(table: string): Promise<number> {
     const { rows } = await pool.query(`SELECT COUNT(*)::int AS n FROM ${table}`);
     return rows[0].n;
+  }
+
+  async function expectRejected(sql: string, params: unknown[], pattern: RegExp): Promise<void> {
+    await expect(pool.query(sql, params)).rejects.toThrow(pattern);
   }
 
   it('builds the read model from the real testnet events', async () => {

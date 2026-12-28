@@ -18,20 +18,41 @@ export interface HealthRoutesDeps {
   >;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timeout: NodeJS.Timeout | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timeout = setTimeout(() => reject(new Error('Healthcheck timed out')), timeoutMs);
-  });
+export function createHealthRoutes({ db: pool, env }: HealthRoutesDeps): Router {
+  const router = Router();
+  const STATE = {
+    lastSuccessAt: 'last_success_at',
+    status: 'status',
+    lastLedger: 'last_ledger',
+    lastError: 'last_error',
+  };
+  async function readState(db: Pool): Promise<Record<string, string>> {
+    const { rows } = await db.query("SELECT key,value FROM indexer_state WHERE network='' ");
+    return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  }
+  async function checkKuboReachable(timeout = 2000) {
+    const response = await fetch(new URL('/api/v0/version', env.IPFS_API_URL), {
+      method: 'POST',
+      signal: AbortSignal.timeout(timeout),
+      headers: env.IPFS_API_AUTH ? { Authorization: env.IPFS_API_AUTH } : {},
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new Error('Kubo unavailable');
+  }
+  async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    let timeout: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timeout = setTimeout(() => reject(new Error('Healthcheck timed out')), timeoutMs);
+    });
 
-  try {
-    return await Promise.race([promise, timeoutPromise]);
-  } finally {
-    if (timeout !== undefined) {
-      clearTimeout(timeout);
+    try {
+      return await Promise.race([promise, timeoutPromise]);
+    } finally {
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+      }
     }
   }
-}
 
 type DependencyStatus = 'ok' | 'unreachable' | 'skipped';
 

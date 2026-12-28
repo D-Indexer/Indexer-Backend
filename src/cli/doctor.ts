@@ -72,6 +72,8 @@ export interface DbProbe {
   connect(): Promise<void>;
   schemaVersion(): Promise<string>;
   rolePrivileges(): Promise<{ role: string; canRead: boolean; canWrite: boolean }>;
+  maintenanceStats?(): Promise<Array<{ table: string; deadRatio: number; lastAutovacuum: string | null }>>;
+  replicationSlots?(): Promise<Array<{ name: string; active: boolean; inactiveSince: string | null; retainedBytes: number }>>;
 }
 
 export interface RpcProbe {
@@ -233,6 +235,53 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
           canRead: Boolean(row.can_read),
           canWrite: Boolean(row.can_write),
         };
+      } finally {
+        await client.end();
+      }
+    },
+    async maintenanceStats() {
+      const client = await getClient();
+      try {
+        const res = await client.query(
+          `SELECT relname AS table,
+                  CASE WHEN n_live_tup + n_dead_tup = 0 THEN 0
+                       ELSE n_dead_tup::float / (n_live_tup + n_dead_tup) END AS dead_ratio,
+                  last_autovacuum
+             FROM pg_stat_user_tables
+            WHERE relname IN ('indexer_state', 'folders', 'portfolios')
+            ORDER BY relname`
+        );
+        const rows = (res.rows ?? []) as Array<{
+          table: string;
+          dead_ratio: number | string;
+          last_autovacuum: Date | string | null;
+        }>;
+        return rows.map((row) => ({
+          table: String(row.table),
+          deadRatio: Number(row.dead_ratio),
+          lastAutovacuum: row.last_autovacuum ? String(row.last_autovacuum) : null,
+        }));
+      } finally {
+        await client.end();
+      }
+    },
+    async replicationSlots() {
+      const client = await getClient();
+      try {
+        const res = await client.query(
+          `SELECT slot_name AS name, active,
+                  to_jsonb(s)->>'inactive_since' AS inactive_since,
+                  COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint AS retained_bytes
+             FROM pg_replication_slots s
+            WHERE slot_type = 'logical'
+            ORDER BY slot_name`
+        );
+        return (res.rows ?? []).map((row: { name: string; active: boolean; inactive_since: string | null; retained_bytes: number | string }) => ({
+          name: String(row.name),
+          active: Boolean(row.active),
+          inactiveSince: row.inactive_since ? String(row.inactive_since) : null,
+          retainedBytes: Number(row.retained_bytes),
+        }));
       } finally {
         await client.end();
       }
@@ -418,6 +467,47 @@ export const checks: Check[] = [
         };
       }
       return { status: 'pass', message: `role ${priv.role} has read/write`, details: priv };
+    },
+  },
+  {
+    id: 'db.bloat',
+    name: 'Database dead-tuple ratio',
+    async run({ deps }) {
+      if (!deps.db.maintenanceStats) return { status: 'skip', message: 'maintenance statistics unavailable' };
+      const stats = await deps.db.maintenanceStats();
+      const over = stats.filter((row) => row.deadRatio > 0.2);
+      return over.length
+        ? {
+            status: 'warn',
+            message: `${over.length} table(s) exceed 20% dead tuples: ${over.map((row) => row.table).join(', ')}`,
+            hint: 'Review autovacuum activity and consider VACUUM (ANALYZE) during a safe maintenance window.',
+            details: { tables: stats },
+          }
+        : {
+            status: 'pass',
+            message: `dead-tuple ratio is below 20% for ${stats.length} table(s)`,
+            details: { tables: stats },
+          };
+    },
+  },
+  {
+    id: 'db.replication-slots',
+    name: 'Logical replication slots',
+    async run({ deps, env }) {
+      if (!deps.db.replicationSlots) return { status: 'skip', message: 'replication slot statistics unavailable' };
+      const slots = await deps.db.replicationSlots();
+      const requestedThresholdMs = Number(env['DOCTOR_REPLICATION_SLOT_INACTIVE_AFTER_MS'] ?? 60 * 60 * 1000);
+      const assessment = assessReplicationSlots(slots, requestedThresholdMs);
+      if (assessment.stale.length > 0 || assessment.ageUnavailable.length > 0) {
+        const names = [...assessment.stale, ...assessment.ageUnavailable].map((slot) => slot.name);
+        return {
+          status: 'warn',
+          message: `${names.length} logical replication slot(s) need attention: ${names.join(', ')}`,
+          hint: `Reconnect subscribers or drop abandoned slots. The inactivity threshold is ${assessment.thresholdMs} ms; this PostgreSQL version may not expose inactive age.`,
+          details: { ...assessment, slots },
+        };
+      }
+      return { status: 'pass', message: `no inactive logical replication slots exceed ${assessment.thresholdMs} ms`, details: { ...assessment, slots } };
     },
   },
   {

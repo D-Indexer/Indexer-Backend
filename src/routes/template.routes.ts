@@ -12,8 +12,8 @@ export function createTemplateRoutes(deps: TemplateRoutesDeps): Router {
   const router = Router();
   const ctrl = createTemplateController(deps.templates, deps.cachePolicy);
 
-  router.get('/', ctrl.list);
-  router.get('/:id', ctrl.getOne);
+  router.get('/', routeTimeout(ROUTE_TIMEOUT_BUDGETS['GET /templates'], 'GET /templates'), ctrl.list);
+  router.get('/:id', routeTimeout(ROUTE_TIMEOUT_BUDGETS['GET /templates/:id'], 'GET /templates/:id'), ctrl.getOne);
 
   return router;
 }

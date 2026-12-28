@@ -152,6 +152,16 @@ export const envVarMeta = {
     default: '1mb',
     example: '1mb',
   },
+  STELLAR_RPC_RPS: {
+    description: 'Maximum sustained requests per second sent to each Stellar RPC endpoint.',
+    default: '10',
+    example: '10',
+  },
+  STELLAR_RPC_BURST: {
+    description: 'Requests that may be sent back-to-back to an RPC endpoint after an idle period.',
+    default: '1',
+    example: '1',
+  },
   INDEXER_POLL_INTERVAL_MS: {
     description: 'Interval in milliseconds between indexer polls for new ledgers.',
     default: '5000',
@@ -161,6 +171,11 @@ export const envVarMeta = {
     description: 'Maximum number of contract events fetched per indexer page (1-10000).',
     default: '200',
     example: '200',
+  },
+  INDEXER_MAX_PAGE_BYTES: {
+    description: 'Approximate byte budget per indexer page; larger RPC responses halve the page limit.',
+    default: '16777216',
+    example: '16777216',
   },
   INDEXER_START_LEDGER: {
     description: 'Ledger to start indexing from when no checkpoint exists. Defaults to the latest ledger.',
@@ -210,6 +225,16 @@ export const envVarMeta = {
     description: 'Minimum log level emitted by the logger.',
     default: 'info',
     example: 'info',
+  },
+  CURSOR_SECRET: {
+    description: 'Primary HMAC secret used to sign and verify pagination cursors.',
+    example: 'change-me-to-a-32-byte-random-secret',
+    secret: true,
+  },
+  CURSOR_SECRET_PREVIOUS: {
+    description: 'Previous HMAC secret accepted during cursor key rotation.',
+    example: 'previous-32-byte-random-secret',
+    secret: true,
   },
 };
 
@@ -448,8 +473,11 @@ export const envSchema = z
       .optional()
       .transform((value) => value),
     REQUEST_BODY_LIMIT: z.string().default('1mb'),
+    STELLAR_RPC_RPS: z.coerce.number().positive().default(10),
+    STELLAR_RPC_BURST: z.coerce.number().int().positive().default(1),
     INDEXER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5000),
     INDEXER_PAGE_LIMIT: z.coerce.number().int().min(1).max(10000).default(200),
+    INDEXER_MAX_PAGE_BYTES: z.coerce.number().int().positive().default(16 * 1024 * 1024),
     INDEXER_MAX_PAGES_PER_TICK: z.coerce.number().int().min(1).max(1000).default(50),
     INDEXER_START_LEDGER: optionalPositiveInt,
     INDEXER_ON_RETENTION_GAP: z.enum(['halt', 'skip']).default('halt'),
@@ -479,6 +507,12 @@ export const envSchema = z
       .enum(['true', 'false', '1', '0'])
       .default('false')
       .transform((value) => value === 'true' || value === '1'),
+    CURSOR_SECRET: z
+      .union([z.literal('').transform(() => undefined), z.string().min(16)])
+      .optional(),
+    CURSOR_SECRET_PREVIOUS: z
+      .union([z.literal('').transform(() => undefined), z.string().min(16)])
+      .optional(),
   })
   .superRefine((env, ctx) => {
     if (!env.FOLDER_CONTRACT_ID && env.FOLDER_CONTRACT_IDS.length === 0) {
