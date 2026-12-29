@@ -1,5 +1,6 @@
-import { Address, xdr } from '@stellar/stellar-sdk';
+import { Address, xdr } from '@stellar/stellar-base';
 import type { RawEvent } from './rpc';
+import { getEnv, type AppEnv } from '../config/env';
 
 /**
  * Decoders for the Folder contract events documented in Indexer-Contract
@@ -24,9 +25,28 @@ export type DecodedEvent =
   | { topic: 'tmpl_reg'; templateId: number; metadataUri: string; creator: string | null }
   | { topic: 'tmpl_set'; owner: string; templateId: number }
   | { topic: 'port_mint'; owner: string; templateId: number; ipfsCid: string }
-  | { topic: 'port_upd'; owner: string; ipfsCid: string };
+  | { topic: 'port_upd'; owner: string; ipfsCid: string }
+  | { topic: 'port_xfer'; portfolioId: number; from: string; to: string };
 
 export type KnownTopic = DecodedEvent['topic'];
+
+/**
+ * Feature flag for portfolio ownership transfers (issue #265).
+ *
+ * The transfer event shape is still being agreed with Indexer-Contract; until
+ * it is finalised the decoder is gated so the event is stored as `ignored`
+ * rather than risking a mis-decoded ownership change. Set
+ * `PORTFOLIO_TRANSFERS_ENABLED=true` (or `1`) to enable it.
+ */
+export function portfolioTransfersEnabled(
+  env: Pick<AppEnv, 'PORTFOLIO_TRANSFERS_ENABLED'> = getEnv()
+): boolean {
+  return env.PORTFOLIO_TRANSFERS_ENABLED;
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 function parseScVal(base64: string, what: string): xdr.ScVal {
   try {
@@ -38,8 +58,9 @@ function parseScVal(base64: string, what: string): xdr.ScVal {
 
 /** Returns topics[0] as a string, or null when it isn't a Symbol. */
 export function decodeTopic(event: Pick<RawEvent, 'topic'>): string | null {
-  if (event.topic.length === 0) return null;
-  const first = parseScVal(event.topic[0], 'topic[0]');
+  const firstTopic = event.topic[0];
+  if (firstTopic === undefined) return null;
+  const first = parseScVal(firstTopic, 'topic[0]');
   return first.switch().name === 'scvSymbol' ? first.sym().toString() : null;
 }
 
@@ -51,7 +72,7 @@ class Fields {
 
   private at(index: number, name: string): xdr.ScVal {
     const value = this.values[index];
-    if (!value) {
+    if (value === undefined) {
       throw new EventDecodeError(`${this.topic}: missing field ${index} (${name})`);
     }
     return value;
@@ -72,15 +93,36 @@ class Fields {
   }
 
   address(index: number, name: string): string {
-    return Address.fromScVal(this.expect(index, name, 'scvAddress')).toString();
+    const value = this.expect(index, name, 'scvAddress');
+    try {
+      return Address.fromScVal(value).toString();
+    } catch (err) {
+      throw new EventDecodeError(
+        `${this.topic}: field ${index} (${name}) is not a valid address (${describe(err)})`
+      );
+    }
   }
 
   u32(index: number, name: string): number {
-    return this.expect(index, name, 'scvU32').u32();
+    const value = this.expect(index, name, 'scvU32');
+    try {
+      return value.u32();
+    } catch (err) {
+      throw new EventDecodeError(
+        `${this.topic}: field ${index} (${name}) is not a valid u32 (${describe(err)})`
+      );
+    }
   }
 
   string(index: number, name: string): string {
-    return this.expect(index, name, 'scvString').str().toString();
+    const value = this.expect(index, name, 'scvString');
+    try {
+      return value.str().toString();
+    } catch (err) {
+      throw new EventDecodeError(
+        `${this.topic}: field ${index} (${name}) is not a valid string (${describe(err)})`
+      );
+    }
   }
 }
 
@@ -89,14 +131,40 @@ function dataFields(topic: string, valueXdr: string): Fields {
   if (value.switch().name !== 'scvVec') {
     throw new EventDecodeError(`${topic}: data is ${value.switch().name}, expected scvVec`);
   }
-  return new Fields(topic, value.vec() ?? []);
+  let vec: xdr.ScVal[] | null;
+  try {
+    vec = value.vec();
+  } catch (err) {
+    throw new EventDecodeError(`${topic}: malformed data vector (${describe(err)})`);
+  }
+  return new Fields(topic, vec ?? []);
 }
 
 /**
  * Decode a raw RPC event. Returns null for topics this indexer doesn't handle
  * (stored as `ignored`); throws EventDecodeError for malformed known topics.
  */
-export function decodeEvent(event: Pick<RawEvent, 'topic' | 'value'>): DecodedEvent | null {
+export function decodeEvent(
+  event: Pick<RawEvent, 'topic' | 'value'> & Partial<Pick<RawEvent, 'ledgerClosedAt'>>
+): DecodedEvent | null {
+  // Validate the ledger close time before decoding so a malformed timestamp is
+  // rejected outright rather than silently coerced (e.g. a timezone-less string
+  // parsed as local time). Throws ClockAnomalyError, which callers must not
+  // treat as a per-event decode failure.
+  if (event.ledgerClosedAt !== undefined) {
+    parseLedgerClosedAt(event.ledgerClosedAt);
+  }
+  try {
+    return decodeKnownEvent(event);
+  } catch (err) {
+    // Defensive: any unexpected SDK exception must not escape and poison the
+    // indexer. Surface it as a decode error so the event is stored as rejected.
+    if (err instanceof EventDecodeError) throw err;
+    throw new EventDecodeError(`unexpected decode failure: ${describe(err)}`);
+  }
+}
+
+function decodeKnownEvent(event: Pick<RawEvent, 'topic' | 'value'>): DecodedEvent | null {
   const topic = decodeTopic(event);
   switch (topic) {
     case 'init': {
@@ -141,6 +209,16 @@ export function decodeEvent(event: Pick<RawEvent, 'topic' | 'value'>): DecodedEv
     case 'port_upd': {
       const f = dataFields(topic, event.value);
       return { topic, owner: f.address(0, 'owner'), ipfsCid: f.string(1, 'ipfs_cid') };
+    }
+    case 'port_xfer': {
+      if (!portfolioTransfersEnabled()) return null;
+      const f = dataFields(topic, event.value);
+      return {
+        topic,
+        portfolioId: f.u32(0, 'portfolio_id'),
+        from: f.address(1, 'from'),
+        to: f.address(2, 'to'),
+      };
     }
     default:
       return null;

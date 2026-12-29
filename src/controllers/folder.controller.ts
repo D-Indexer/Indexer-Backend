@@ -1,23 +1,45 @@
-import { Request, Response } from 'express';
+import type { RequestHandler } from 'express';
 import * as folderService from '../services/folder';
-import { asyncHandler } from '../middleware/asyncHandler';
-import { folderNameSchema, stellarAddressSchema } from '../validation/schemas';
-import { badRequest, notFound } from '../http/errors';
+import type { FolderService } from '../services/folder';
+import { atLedgerQuerySchema, folderNameSchema, stellarAddressSchema } from '../validation/schemas';
+import { notFound } from '../http/errors';
+import { parseOrBadRequest } from '../http/parse';
+import { conditionalGet, NO_CACHE, resourceEtag, type CachePolicy } from '../middleware/conditionalGet';
 
-export const getByAddress = asyncHandler(async (req: Request, res: Response) => {
-  const parsed = stellarAddressSchema.safeParse(req.params.address);
-  if (!parsed.success) throw badRequest(parsed.error.errors[0].message);
+export interface FolderController {
+  getByAddress: RequestHandler;
+  getByName: RequestHandler;
+}
 
-  const folder = await folderService.getFolderByAddress(parsed.data);
-  if (!folder) throw notFound('Folder not found');
-  res.json(folder);
-});
+export function createFolderController(
+  service: Pick<FolderService, 'getFolderByAddress' | 'getFolderByName'>,
+  cachePolicy: CachePolicy = NO_CACHE
+): FolderController {
+  return {
+    async getByAddress(req, res) {
+      const address = parseOrBadRequest(stellarAddressSchema, req.params['address']);
+      const { atLedger } = parseOrBadRequest(atLedgerQuerySchema, req.query ?? {});
 
-export const getByName = asyncHandler(async (req: Request, res: Response) => {
-  const parsed = folderNameSchema.safeParse(req.params.name);
-  if (!parsed.success) throw badRequest(parsed.error.errors[0].message);
+      const folder = await (atLedger === undefined
+        ? service.getFolderByAddress(address)
+        : service.getFolderByAddress(address, atLedger));
+      if (!folder) throw notFound('Folder not found');
+      if (conditionalGet(resourceEtag(folder.updatedAt), folder.updatedAt, req, res, cachePolicy)) return;
+      res.json(folder);
+    },
 
-  const folder = await folderService.getFolderByName(parsed.data);
-  if (!folder) throw notFound('Folder not found');
-  res.json(folder);
-});
+    async getByName(req, res) {
+      const name = parseOrBadRequest(folderNameSchema, req.params['name']);
+      const { atLedger } = parseOrBadRequest(atLedgerQuerySchema, req.query ?? {});
+
+      const folder = await (atLedger === undefined
+        ? service.getFolderByName(name)
+        : service.getFolderByName(name, atLedger));
+      if (!folder) throw notFound('Folder not found');
+      if (conditionalGet(resourceEtag(folder.updatedAt), folder.updatedAt, req, res, cachePolicy)) return;
+      res.json(folder);
+    },
+  };
+}
+
+export const { getByAddress, getByName } = createFolderController(folderService);

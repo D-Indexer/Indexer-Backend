@@ -1,0 +1,19 @@
+{
+  "name": "retention-gap",
+  "entries": [
+    {
+      "key": "5ab34ef858c7c1b0",
+      "request": {
+        "contractId": "CDDQK74SMH4RB4HYLHM6BYZPTAMDMRISHW5Q274KADVZVFD57K43O6KV",
+        "cursor": "0021474836480000000-0000000000",
+        "limit": 100
+      },
+      "response": {
+        "ledgerRange": {
+          "latest": 5654239,
+          "oldest": 5533280
+        }
+      }
+    }
+  ]
+}

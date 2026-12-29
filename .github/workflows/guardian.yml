@@ -1,0 +1,49 @@
+name: Guardian
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '19 3 * * *'
+permissions: {}
+jobs:
+  scan:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Inspect PR blobs without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --bare --single-branch --branch main "https://github.com/$GITHUB_REPOSITORY.git" audit.git
+          cd audit.git
+          git cat-file blob 99b6d429194568b7a1c55a569ab3ca4f7a26c94e > "$RUNNER_TEMP/guardian.py"
+          python3 -I "$RUNNER_TEMP/guardian.py"
+  rollback:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      statuses: write
+    steps:
+      - name: Inspect main and reverse confirmed malware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --bare --single-branch --branch main "https://github.com/$GITHUB_REPOSITORY.git" audit.git
+          cd audit.git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config credential.helper '!gh auth git-credential'
+          git cat-file blob 99b6d429194568b7a1c55a569ab3ca4f7a26c94e > "$RUNNER_TEMP/guardian.py"
+          python3 -I "$RUNNER_TEMP/guardian.py"

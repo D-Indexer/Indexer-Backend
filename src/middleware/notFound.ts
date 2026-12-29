@@ -1,9 +1,15 @@
 import { RequestHandler } from 'express';
+import { sendProblem } from '../http/errors';
 
 export const notFoundHandler: RequestHandler = (req, res) => {
-  res.status(404).json({
-    error: 'Route not found',
-    path: req.originalUrl,
-    requestId: req.id,
-  });
+  sendProblem(
+    res,
+    {
+      code: 'not_found',
+      status: 404,
+      detail: 'Route not found',
+      extensions: { path: req.originalUrl },
+    },
+    req.id ?? ''
+  );
 };

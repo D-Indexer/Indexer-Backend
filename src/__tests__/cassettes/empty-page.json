@@ -1,0 +1,19 @@
+{
+  "name": "empty-page",
+  "entries": [
+    {
+      "key": "dd44bea761577514",
+      "request": {
+        "contractId": "CDDQK74SMH4RB4HYLHM6BYZPTAMDMRISHW5Q274KADVZVFD57K43O6KV",
+        "cursor": "0024284788768636927-4294967295",
+        "limit": 100
+      },
+      "response": {
+        "cursor": "0024284788768636927-4294967295",
+        "events": [],
+        "latestLedger": 5654242,
+        "oldestLedger": 5533280
+      }
+    }
+  ]
+}
