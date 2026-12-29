@@ -1,49 +1,64 @@
-import { applyEvent, handlers, type HandlerRegistry } from '../indexer/handlers';
+import { applyEvent } from '../indexer/handlers';
+import type { Queryable } from '../indexer/handlers';
 
-describe('handler registry', () => {
-  it('has exactly one handler per contract topic', () => {
-    expect(Object.keys(handlers).sort()).toEqual(
-      [
-        'adm_add',
-        'adm_rm',
-        'folder_cl',
-        'init',
-        'port_mint',
-        'port_upd',
-        'port_xfer',
-        'tmpl_reg',
-        'tmpl_set',
-      ].sort()
-    );
-  });
+function queryRecorder() {
+  const calls: Array<{ sql: string; params?: unknown[] }> = [];
+  const db = {
+    query: async (sql: string, params?: unknown[]) => {
+      calls.push(params === undefined ? { sql } : { sql, params });
+      return { rows: [], rowCount: 1 };
+    },
+  } as unknown as Queryable;
+  return { db, calls };
+}
 
-  it('does not compile when a topic has no handler', () => {
-    const { port_xfer: removed, ...rest } = handlers;
-
-    // `tsc` (and ts-jest) fail on this line if the omission ever stops being an error.
-    // @ts-expect-error -- 'port_xfer' is missing
-    const incomplete = rest satisfies HandlerRegistry;
-
-    expect(incomplete).not.toHaveProperty('port_xfer');
-    expect(removed).toBe(handlers.port_xfer);
-  });
-
-  it('passes the context through to the handler', async () => {
-    const query = jest.fn().mockResolvedValue({ rows: [], rowCount: 0 });
-    const ctx = {
-      db: { query },
-      network: 'testnet',
-      contractId: 'C1',
-      eventId: 'e1',
-      ledger: 7,
-      at: new Date('2026-01-01T00:00:00Z'),
-    };
-
-    await expect(applyEvent(ctx, { topic: 'port_upd', owner: 'G1', ipfsCid: 'not-a-cid' })).resolves.toBe(
-      'orphaned'
+describe('portfolio CID persistence', () => {
+  it('binds the canonical CID, raw CID and validity separately on mint', async () => {
+    const { db, calls } = queryRecorder();
+    await applyEvent(
+      db,
+      { topic: 'port_mint', owner: 'GOWNER', templateId: 7, ipfsCid: 'QmPChd2hVbrJ6bfo3WBcTW4iZnpHm8TEzWkLHmLpXhF68A' },
+      new Date('2026-12-22T00:00:00Z'),
+      { eventId: '100-1', ledger: 100 }
     );
 
-    expect(query).toHaveBeenCalledTimes(1);
-    expect(query.mock.calls[0]?.[1]).toEqual(['G1', null, 'not-a-cid', false, ctx.at, 'e1']);
+    const portfolioInsert = calls.find((call) => call.sql.includes('INSERT INTO portfolios'));
+    expect(portfolioInsert?.params).toEqual([
+      'GOWNER', 7, expect.any(String), 'QmPChd2hVbrJ6bfo3WBcTW4iZnpHm8TEzWkLHmLpXhF68A', true,
+      new Date('2026-12-22T00:00:00Z'), '100-1',
+    ]);
+    const versionInsert = calls.find((call) => call.sql.includes('INSERT INTO portfolio_versions'));
+    expect(versionInsert?.sql).toContain('ipfs_cid_raw');
+    expect(versionInsert?.params?.[2]).toBe('QmPChd2hVbrJ6bfo3WBcTW4iZnpHm8TEzWkLHmLpXhF68A');
+    expect(versionInsert?.params?.[3]).toBe(true);
+  });
+
+  it('accepts a CIDv1 input, storing it valid with its own canonical form', async () => {
+    const v1Cid = 'bafkreiawx7sm3kdp2wkmb6nocl5nvhjzxcrqpzkkxfvqaxtjgrx3x4nowa';
+    const { db, calls } = queryRecorder();
+    await applyEvent(
+      db,
+      { topic: 'port_mint', owner: 'GOWNER', templateId: 7, ipfsCid: v1Cid },
+      new Date('2026-12-22T00:00:00Z'),
+      { eventId: '100-3', ledger: 100 }
+    );
+    const portfolioInsert = calls.find((call) => call.sql.includes('INSERT INTO portfolios'));
+    // A CIDv1 string is already in canonical form, so the raw and normalised
+    // values coincide, and the event is still recorded as valid.
+    expect(portfolioInsert?.params?.[2]).toBe(v1Cid);
+    expect(portfolioInsert?.params?.[3]).toBe(v1Cid);
+    expect(portfolioInsert?.params?.[4]).toBe(true);
+  });
+
+  it('retains invalid on-chain strings while marking them invalid', async () => {
+    const { db, calls } = queryRecorder();
+    await applyEvent(
+      db,
+      { topic: 'port_mint', owner: 'GOWNER', templateId: 7, ipfsCid: 'not-a-cid' },
+      new Date('2026-12-22T00:00:00Z'),
+      { eventId: '100-2', ledger: 100 }
+    );
+    const portfolioInsert = calls.find((call) => call.sql.includes('INSERT INTO portfolios'));
+    expect(portfolioInsert?.params?.slice(2, 5)).toEqual([null, 'not-a-cid', false]);
   });
 });
