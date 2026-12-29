@@ -37,6 +37,16 @@ export function collectionEtag(
   return resourceEtag(`count=${items.length};newest=${newest ?? 'none'}`, variant);
 }
 
+/**
+ * Tie an ETag to the selected network. The same entity can have the same change
+ * marker on two networks, and a cache revalidating with the wrong network's ETag
+ * must not get a 304.
+ */
+function networkEtag(etag: string, res: Response): string {
+  const network: unknown = res.locals['network'];
+  return typeof network === 'string' ? etag.replace(/"$/, `-${network.slice(0, 16)}"`) : etag;
+}
+
 function etagMatches(header: string, etag: string): boolean {
   if (header.trim() === '*') return true;
   return header
@@ -59,12 +69,15 @@ function notModifiedSince(header: string, lastModified: Date): boolean {
  * answered, in which case the caller must not send a body.
  */
 export function conditionalGet(
-  etag: string,
+  entityEtag: string,
   lastModified: Date | null,
   req: Request,
-  res: Response,
-  env: CachePolicy
+  res: Response
 ): boolean {
+  const env = getEnv();
+  const etag = networkEtag(entityEtag, res);
+  // Append: the network middleware and CORS have already added their own fields.
+  res.vary('Origin');
   res.setHeader(
     'Cache-Control',
     env.API_CACHE_MAX_AGE_S > 0
