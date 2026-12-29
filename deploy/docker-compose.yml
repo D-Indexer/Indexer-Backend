@@ -191,6 +191,34 @@ services:
       timeout: 5s
       retries: 10
 
+  # One-shot synthetic dataset seeder. Only started with
+  # `docker compose --profile seeded up`: generates a realistic event history
+  # through the real handlers so all derived tables stay consistent, and marks
+  # the database as `synthetic` in indexer_state. Refuses non-local DSNs.
+  seed:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: folder-indexer-backend:local
+    profiles: ['seeded']
+    command:
+      [
+        'node',
+        'dist/cli/dev.js',
+        'seed',
+        '--folders',
+        '${SEED_FOLDERS:-50000}',
+        '--seed',
+        '${SEED_SEED:-42}',
+      ]
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      indexer:
+        condition: service_healthy
+    restart: 'no'
+
   # PgBouncer in transaction mode in front of Postgres, mirroring managed
   # deployments. Only started with `docker compose --profile pgbouncer up`.
   # Point DATABASE_URL at pgbouncer:6432 and DATABASE_DIRECT_URL at
