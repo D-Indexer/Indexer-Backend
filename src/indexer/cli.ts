@@ -1,25 +1,62 @@
 import 'dotenv/config';
 import { getEnv } from '../config/env';
-import pool from '../db/client';
-import { listGaps, markGapFilled, readState, retryRejected, STATE, writeState } from './stellar';
+import pool, { closeDefaultPool } from '../db/client';
+import {
+  listGaps,
+  markGapFilled,
+  readStaleness,
+  readState,
+  retryRejected,
+  STATE,
+  writeState,
+} from './stellar';
 
 const USAGE = `Usage:
   npm run indexer -- status                 Print indexer state as JSON
   npm run indexer -- reset-cursor <ledger>  Re-index from <ledger> (already-stored events are skipped)
   npm run indexer -- healthcheck            Exit 1 if the indexer has not succeeded recently
                                             (manual use only; containers probe the embedded
-                                            /healthz and /readyz HTTP endpoints instead)`;
+                                            /healthz and /readyz HTTP endpoints instead)
+  npm run indexer -- retry-rejected [--topic <t>] [--since-ledger <n>] [--dry-run]
+                                            Re-decode stored rejected events and apply the ones that now decode
+  npm run indexer -- orphans                Print events whose parent row was never indexed
+  npm run indexer -- gaps [--open]          Print skipped ledger ranges
+  npm run indexer -- fill-gap <id>          Mark a skipped range as backfilled`;
+
+type RetryArgs = { topic?: string; sinceLedger?: number; dryRun: boolean };
+
+function parseRetryArgs(args: string[]): RetryArgs | null {
+  const parsed: RetryArgs = { dryRun: false };
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === '--dry-run') {
+      parsed.dryRun = true;
+    } else if (flag === '--topic' || flag === '--since-ledger') {
+      const value = args[++i];
+      if (value === undefined) return null;
+      if (flag === '--topic') {
+        parsed.topic = value;
+      } else {
+        const ledger = Number(value);
+        if (!Number.isInteger(ledger) || ledger <= 0) return null;
+        parsed.sinceLedger = ledger;
+      }
+    } else {
+      return null;
+    }
+  }
+  return parsed;
+}
 
 export async function run(args: string[]): Promise<number> {
   const [command, arg] = args;
   switch (command) {
     case 'status': {
       const state = await readState(pool);
-      const ipfs = await pool.query(
+      const { rows } = await pool.query<{ status: string; count: number }>(
         `SELECT status, COUNT(*)::int AS count FROM ipfs_cid_status GROUP BY status`
       );
-      const counts: Record<string, number> = {};
-      for (const row of ipfs.rows as Array<{ status: string; count: number }>) counts[row.status] = row.count;
+      const ipfs = Object.fromEntries(rows.map((row) => [row.status, row.count]));
       console.log(JSON.stringify({ ...state, ipfs }, null, 2));
       return 0;
     }
@@ -89,6 +126,10 @@ export async function run(args: string[]): Promise<number> {
       console.log(JSON.stringify(rows, null, 2));
       return 0;
     }
+    case 'help':
+    case '--help':
+      console.log(USAGE);
+      return 0;
     default:
       console.error(USAGE);
       return 2;
@@ -104,5 +145,5 @@ if (require.main === module) {
       console.error(err instanceof Error ? err.message : err);
       process.exitCode = 1;
     })
-    .finally(() => pool.end());
+    .finally(closeDefaultPool);
 }

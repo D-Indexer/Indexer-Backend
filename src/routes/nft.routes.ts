@@ -1,8 +1,12 @@
 import { Router } from 'express';
-import * as ctrl from '../controllers/portfolio.controller';
+import { createPortfolioController } from '../controllers/portfolio.controller';
+import type { PortfolioRoutesDeps } from './portfolio.routes';
 
-const router = Router();
+export function createNftRoutes(deps: PortfolioRoutesDeps): Router {
+  const router = Router();
+  const ctrl = createPortfolioController(deps.portfolios, deps.ipfs, deps.cachePolicy);
 
-router.get('/:tokenId/metadata', ctrl.getMetadata);
+  router.get('/:tokenId/metadata', ctrl.getMetadata);
 
-export default router;
+  return router;
+}

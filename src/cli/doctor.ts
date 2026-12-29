@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { getProcessEnv } from '../config/env';
 /**
  * `doctor` command: diagnoses configuration and dependencies end to end.
  *
@@ -15,7 +16,7 @@
  * partially masked) before being included in output.
  */
 
-import { createRequire } from 'node:module';
+import { Client } from 'pg';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -73,6 +74,8 @@ export interface DbProbe {
   connect(): Promise<void>;
   schemaVersion(): Promise<string>;
   rolePrivileges(): Promise<{ role: string; canRead: boolean; canWrite: boolean }>;
+  maintenanceStats?(): Promise<Array<{ table: string; deadRatio: number; lastAutovacuum: string | null }>>;
+  replicationSlots?(): Promise<Array<{ name: string; active: boolean; inactiveSince: string | null; retainedBytes: number }>>;
 }
 
 export interface RpcProbe {
@@ -159,10 +162,7 @@ export function redactUrl(raw: string | undefined): string {
     return '<invalid-url>';
   }
   const host = url.hostname;
-  const maskedHost =
-    host.length <= 4
-      ? '***'
-      : `${host.slice(0, 2)}***${host.slice(-2)}`;
+  const maskedHost = host.length <= 4 ? '***' : `${host.slice(0, 2)}***${host.slice(-2)}`;
   const port = url.port ? `:${url.port}` : '';
   return `${url.protocol}//${maskedHost}${port}${url.pathname}`;
 }
@@ -189,16 +189,6 @@ export function redactMessage(message: string, env: NodeJS.ProcessEnv): string {
 /* Default dependency implementations                                         */
 /* -------------------------------------------------------------------------- */
 
-const require = createRequire(import.meta.url);
-
-function loadOptional<T>(moduleName: string): T | undefined {
-  try {
-    return require(moduleName) as T;
-  } catch {
-    return undefined;
-  }
-}
-
 export function createDefaultDeps(env: NodeJS.ProcessEnv): DoctorDeps {
   return {
     now: () => Date.now(),
@@ -211,22 +201,7 @@ export function createDefaultDeps(env: NodeJS.ProcessEnv): DoctorDeps {
   };
 }
 
-/** Parse IPFS_REPLICATION, defaulting to 1 (primary only). */
-export function parseReplicationTarget(env: NodeJS.ProcessEnv): number {
-  const raw = env.IPFS_REPLICATION;
-  if (!raw || raw.trim() === '') return 1;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 1) return 1;
-  return parsed;
-}
-
-const REQUIRED_ENV = [
-  'DATABASE_URL',
-  'RPC_URL',
-  'NETWORK_PASSPHRASE',
-  'CONTRACT_ID',
-  'KUBO_URL',
-] as const;
+const REQUIRED_ENV = ['DATABASE_URL', 'RPC_URL', 'NETWORK_PASSPHRASE', 'CONTRACT_ID', 'KUBO_URL'] as const;
 
 export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult {
   const problems: string[] = [];
@@ -239,19 +214,19 @@ export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult 
       present.push(name);
     }
   }
-  if (env.DATABASE_URL && !/^postgres(ql)?:\/\//.test(env.DATABASE_URL)) {
+  if (env['DATABASE_URL'] && !/^postgres(ql)?:\/\//.test(env['DATABASE_URL'])) {
     problems.push('DATABASE_URL must be a postgres:// or postgresql:// URL');
   }
-  if (env.RPC_URL) {
+  if (env['RPC_URL']) {
     try {
-      new URL(env.RPC_URL);
+      new URL(env['RPC_URL']);
     } catch {
       problems.push('RPC_URL is not a valid URL');
     }
   }
-  if (env.KUBO_URL) {
+  if (env['KUBO_URL']) {
     try {
-      new URL(env.KUBO_URL);
+      new URL(env['KUBO_URL']);
     } catch {
       problems.push('KUBO_URL is not a valid URL');
     }
@@ -260,11 +235,9 @@ export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult 
 }
 
 function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
-  const pg = loadOptional<{ Client: new (cfg: { connectionString: string }) => any }>('pg');
-  const connectionString = env.DATABASE_URL ?? '';
+  const connectionString = env['DATABASE_URL'] ?? '';
   const getClient = async () => {
-    if (!pg) throw new Error('pg module not installed');
-    const client = new pg.Client({ connectionString });
+    const client = new Client({ connectionString });
     await client.connect();
     return client;
   };
@@ -280,9 +253,7 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
     async schemaVersion() {
       const client = await getClient();
       try {
-        const res = await client.query(
-          'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1',
-        );
+        const res = await client.query('SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1');
         return res.rows?.[0]?.version ?? 'unknown';
       } finally {
         await client.end();
@@ -294,7 +265,7 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
         const res = await client.query(
           `SELECT current_user AS role,
                   has_table_privilege(current_user, 'events', 'SELECT') AS can_read,
-                  has_table_privilege(current_user, 'events', 'INSERT') AS can_write`,
+                  has_table_privilege(current_user, 'events', 'INSERT') AS can_write`
         );
         const row = res.rows?.[0] ?? {};
         return {
@@ -306,20 +277,67 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
         await client.end();
       }
     },
+    async maintenanceStats() {
+      const client = await getClient();
+      try {
+        const res = await client.query(
+          `SELECT relname AS table,
+                  CASE WHEN n_live_tup + n_dead_tup = 0 THEN 0
+                       ELSE n_dead_tup::float / (n_live_tup + n_dead_tup) END AS dead_ratio,
+                  last_autovacuum
+             FROM pg_stat_user_tables
+            WHERE relname IN ('indexer_state', 'folders', 'portfolios')
+            ORDER BY relname`
+        );
+        const rows = (res.rows ?? []) as Array<{
+          table: string;
+          dead_ratio: number | string;
+          last_autovacuum: Date | string | null;
+        }>;
+        return rows.map((row) => ({
+          table: String(row.table),
+          deadRatio: Number(row.dead_ratio),
+          lastAutovacuum: row.last_autovacuum ? String(row.last_autovacuum) : null,
+        }));
+      } finally {
+        await client.end();
+      }
+    },
+    async replicationSlots() {
+      const client = await getClient();
+      try {
+        const res = await client.query(
+          `SELECT slot_name AS name, active,
+                  to_jsonb(s)->>'inactive_since' AS inactive_since,
+                  COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn), 0)::bigint AS retained_bytes
+             FROM pg_replication_slots s
+            WHERE slot_type = 'logical'
+            ORDER BY slot_name`
+        );
+        return (res.rows ?? []).map((row: { name: string; active: boolean; inactive_since: string | null; retained_bytes: number | string }) => ({
+          name: String(row.name),
+          active: Boolean(row.active),
+          inactiveSince: row.inactive_since ? String(row.inactive_since) : null,
+          retainedBytes: Number(row.retained_bytes),
+        }));
+      } finally {
+        await client.end();
+      }
+    },
   };
 }
 
 function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
-  const rpcUrl = env.RPC_URL ?? '';
-  const contractId = env.CONTRACT_ID ?? '';
-  const call = async (method: string, params: unknown): Promise<any> => {
+  const rpcUrl = env['RPC_URL'] ?? '';
+  const contractId = env['CONTRACT_ID'] ?? '';
+  const call = async (method: string, params: unknown): Promise<Record<string, unknown> | undefined> => {
     const res = await fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     });
     if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as { error?: { message?: string }; result?: Record<string, unknown> };
     if (body.error) throw new Error(`RPC error: ${body.error.message ?? 'unknown'}`);
     return body.result;
   };
@@ -327,8 +345,8 @@ function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
     async reachable() {
       const info = await call('getNetwork', {});
       return {
-        version: String(info?.protocolVersion ?? info?.version ?? 'unknown'),
-        networkPassphrase: String(info?.passphrase ?? info?.networkPassphrase ?? ''),
+        version: String(info?.['protocolVersion'] ?? info?.['version'] ?? 'unknown'),
+        networkPassphrase: String(info?.['passphrase'] ?? info?.['networkPassphrase'] ?? ''),
       };
     },
     async contractExists(id: string) {
@@ -336,7 +354,7 @@ function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
         const res = await call('getLedgerEntries', {
           keys: [{ contract: id || contractId }],
         });
-        return Array.isArray(res?.entries) && res.entries.length > 0;
+        return Array.isArray(res?.['entries']) && res['entries'].length > 0;
       } catch {
         return false;
       }
@@ -344,23 +362,23 @@ function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
     async retentionWindow() {
       const info = await call('getHealth', {});
       return {
-        oldestLedger: Number(info?.oldestLedger ?? 0),
-        latestLedger: Number(info?.latestLedger ?? 0),
+        oldestLedger: Number(info?.['oldestLedger'] ?? 0),
+        latestLedger: Number(info?.['latestLedger'] ?? 0),
       };
     },
   };
 }
 
 function createDefaultKuboProbe(env: NodeJS.ProcessEnv): KuboProbe {
-  const base = (env.KUBO_URL ?? '').replace(/\/$/, '');
+  const base = (env['KUBO_URL'] ?? '').replace(/\/$/, '');
   const headers: Record<string, string> = {};
-  if (env.KUBO_AUTH) headers.authorization = `Bearer ${env.KUBO_AUTH}`;
+  if (env['KUBO_AUTH']) headers['authorization'] = `Bearer ${env['KUBO_AUTH']}`;
   return {
     async reachable() {
       const res = await fetch(`${base}/api/v0/version`, { method: 'POST', headers });
       if (!res.ok) throw new Error(`Kubo HTTP ${res.status}`);
-      const body = (await res.json()) as any;
-      return { version: String(body?.Version ?? 'unknown') };
+      const body = (await res.json()) as Record<string, unknown>;
+      return { version: String(body?.['Version'] ?? 'unknown') };
     },
     async authOk() {
       const res = await fetch(`${base}/api/v0/id`, { method: 'POST', headers });
@@ -421,18 +439,18 @@ function createDefaultReplicationProbe(env: NodeJS.ProcessEnv): ReplicationProbe
 }
 
 function createDefaultIndexerProbe(env: NodeJS.ProcessEnv): IndexerProbe {
-  const base = (env.INDEXER_URL ?? '').replace(/\/$/, '');
+  const base = (env['INDEXER_URL'] ?? '').replace(/\/$/, '');
   return {
     async state() {
       const res = await fetch(`${base}/status`);
       if (!res.ok) throw new Error(`Indexer HTTP ${res.status}`);
-      const body = (await res.json()) as any;
+      const body = (await res.json()) as Record<string, unknown>;
       return {
-        status: String(body?.status ?? 'unknown'),
-        lastIndexedLedger: Number(body?.lastIndexedLedger ?? 0),
-        latestLedger: Number(body?.latestLedger ?? 0),
-        openGaps: Number(body?.openGaps ?? 0),
-        rejectedEvents: Number(body?.rejectedEvents ?? 0),
+        status: String(body?.['status'] ?? 'unknown'),
+        lastIndexedLedger: Number(body?.['lastIndexedLedger'] ?? 0),
+        latestLedger: Number(body?.['latestLedger'] ?? 0),
+        openGaps: Number(body?.['openGaps'] ?? 0),
+        rejectedEvents: Number(body?.['rejectedEvents'] ?? 0),
       };
     },
   };
@@ -448,10 +466,7 @@ export interface Check {
   run: (ctx: CheckContext) => Promise<Omit<CheckResult, 'id' | 'name' | 'durationMs'>>;
 }
 
-async function timed(
-  check: Check,
-  ctx: CheckContext,
-): Promise<CheckResult> {
+async function timed(check: Check, ctx: CheckContext): Promise<CheckResult> {
   const start = ctx.deps.now();
   try {
     const partial = await check.run(ctx);
@@ -462,7 +477,7 @@ async function timed(
       durationMs,
       ...partial,
       message: redactMessage(partial.message, ctx.env),
-      hint: partial.hint ? redactMessage(partial.hint, ctx.env) : undefined,
+      ...(partial.hint ? { hint: redactMessage(partial.hint, ctx.env) } : {}),
     };
   } catch (err) {
     const durationMs = ctx.deps.now() - start;
@@ -506,7 +521,7 @@ export const checks: Check[] = [
       await deps.db.connect();
       return {
         status: 'pass',
-        message: `connected to ${redactUrl(env.DATABASE_URL)}`,
+        message: `connected to ${redactUrl(env['DATABASE_URL'])}`,
       };
     },
   },
@@ -544,13 +559,54 @@ export const checks: Check[] = [
     },
   },
   {
+    id: 'db.bloat',
+    name: 'Database dead-tuple ratio',
+    async run({ deps }) {
+      if (!deps.db.maintenanceStats) return { status: 'skip', message: 'maintenance statistics unavailable' };
+      const stats = await deps.db.maintenanceStats();
+      const over = stats.filter((row) => row.deadRatio > 0.2);
+      return over.length
+        ? {
+            status: 'warn',
+            message: `${over.length} table(s) exceed 20% dead tuples: ${over.map((row) => row.table).join(', ')}`,
+            hint: 'Review autovacuum activity and consider VACUUM (ANALYZE) during a safe maintenance window.',
+            details: { tables: stats },
+          }
+        : {
+            status: 'pass',
+            message: `dead-tuple ratio is below 20% for ${stats.length} table(s)`,
+            details: { tables: stats },
+          };
+    },
+  },
+  {
+    id: 'db.replication-slots',
+    name: 'Logical replication slots',
+    async run({ deps, env }) {
+      if (!deps.db.replicationSlots) return { status: 'skip', message: 'replication slot statistics unavailable' };
+      const slots = await deps.db.replicationSlots();
+      const requestedThresholdMs = Number(env['DOCTOR_REPLICATION_SLOT_INACTIVE_AFTER_MS'] ?? 60 * 60 * 1000);
+      const assessment = assessReplicationSlots(slots, requestedThresholdMs);
+      if (assessment.stale.length > 0 || assessment.ageUnavailable.length > 0) {
+        const names = [...assessment.stale, ...assessment.ageUnavailable].map((slot) => slot.name);
+        return {
+          status: 'warn',
+          message: `${names.length} logical replication slot(s) need attention: ${names.join(', ')}`,
+          hint: `Reconnect subscribers or drop abandoned slots. The inactivity threshold is ${assessment.thresholdMs} ms; this PostgreSQL version may not expose inactive age.`,
+          details: { ...assessment, slots },
+        };
+      }
+      return { status: 'pass', message: `no inactive logical replication slots exceed ${assessment.thresholdMs} ms`, details: { ...assessment, slots } };
+    },
+  },
+  {
     id: 'rpc.reachability',
     name: 'RPC reachability',
     async run({ env, deps }) {
       const info = await deps.rpc.reachable();
       return {
         status: 'pass',
-        message: `reachable at ${redactUrl(env.RPC_URL)} (version ${info.version})`,
+        message: `reachable at ${redactUrl(env['RPC_URL'])} (version ${info.version})`,
         details: { version: info.version },
       };
     },
@@ -560,7 +616,7 @@ export const checks: Check[] = [
     name: 'RPC network passphrase',
     async run({ env, deps }) {
       const info = await deps.rpc.reachable();
-      const expected = env.NETWORK_PASSPHRASE ?? '';
+      const expected = env['NETWORK_PASSPHRASE'] ?? '';
       if (!expected) {
         return {
           status: 'fail',
@@ -582,7 +638,7 @@ export const checks: Check[] = [
     id: 'rpc.contract',
     name: 'RPC contract existence',
     async run({ env, deps }) {
-      const contractId = env.CONTRACT_ID ?? '';
+      const contractId = env['CONTRACT_ID'] ?? '';
       if (!contractId) {
         return {
           status: 'fail',
@@ -629,7 +685,7 @@ export const checks: Check[] = [
       const info = await deps.kubo.reachable();
       return {
         status: 'pass',
-        message: `reachable at ${redactUrl(env.KUBO_URL)} (version ${info.version})`,
+        message: `reachable at ${redactUrl(env['KUBO_URL'])} (version ${info.version})`,
         details: { version: info.version },
       };
     },
@@ -741,7 +797,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<{
   results: CheckResult[];
   exitCode: number;
 }> {
-  const env = options.env ?? process.env;
+  const env = options.env ?? getProcessEnv();
   const baseDeps = createDefaultDeps(env);
   const deps: DoctorDeps = { ...baseDeps, ...options.deps };
   const ctx: CheckContext = { env, deps };
@@ -773,17 +829,13 @@ const STATUS_LABEL: Record<CheckStatus, string> = {
 
 export function renderTable(results: CheckResult[]): string {
   const headers = ['STATUS', 'CHECK', 'TIME', 'MESSAGE'];
-  const rows = results.map((r) => [
-    STATUS_LABEL[r.status],
-    r.name,
-    `${r.durationMs}ms`,
-    r.message,
-  ]);
-  const widths = headers.map((h, i) =>
-    Math.max(h.length, ...rows.map((row) => row[i].length)),
-  );
+  const rows = results.map((r) => [STATUS_LABEL[r.status], r.name, `${r.durationMs}ms`, r.message]);
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((row) => (row[i] ?? '').length)));
   const fmt = (row: string[]) =>
-    row.map((cell, i) => cell.padEnd(widths[i])).join('  ').trimEnd();
+    row
+      .map((cell, i) => cell.padEnd(widths[i] ?? 0))
+      .join('  ')
+      .trimEnd();
 
   const lines: string[] = [];
   lines.push(fmt(headers));
@@ -800,9 +852,7 @@ export function renderTable(results: CheckResult[]): string {
   const failed = results.filter((r) => r.status === 'fail').length;
   const warned = results.filter((r) => r.status === 'warn').length;
   lines.push('');
-  lines.push(
-    `${results.length} checks, ${failed} failed, ${warned} warnings`,
-  );
+  lines.push(`${results.length} checks, ${failed} failed, ${warned} warnings`);
   return `${lines.join('\n')}\n`;
 }
 
@@ -822,13 +872,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 }
 
-const isDirectRun =
-  typeof process !== 'undefined' &&
-  process.argv[1] &&
-  /doctor\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
-
-if (isDirectRun) {
-  main().then((code) => {
+if (require.main === module) {
+  void main().then((code) => {
     process.exitCode = code;
   });
 }

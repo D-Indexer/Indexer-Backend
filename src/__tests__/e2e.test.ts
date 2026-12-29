@@ -14,7 +14,7 @@ import path from 'node:path';
  *   E2E=1 npm run test:e2e
  */
 
-const E2E_ENABLED = process.env.E2E === '1' || process.env.E2E === 'true';
+const E2E_ENABLED = process.env['E2E'] === '1' || process.env['E2E'] === 'true';
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const SCENARIO_SCRIPT = path.join(ROOT, 'scripts', 'e2e', 'run-scenario.ts');
@@ -46,21 +46,19 @@ const describeE2E = E2E_ENABLED ? describe : describe.skip;
 describeE2E('e2e: indexer read model against local quickstart network', () => {
   let result: ScenarioResult;
 
-  beforeAll(() => {
-    if (!existsSync(SCENARIO_SCRIPT)) {
-      throw new Error(
-        `e2e scenario script not found at ${SCENARIO_SCRIPT}. ` +
-          'Run `npm run e2e:setup` to prepare the local network.',
-      );
-    }
+  beforeAll(
+    () => {
+      if (!existsSync(SCENARIO_SCRIPT)) {
+        throw new Error(
+          `e2e scenario script not found at ${SCENARIO_SCRIPT}. ` +
+            'Run `npm run e2e:setup` to prepare the local network.'
+        );
+      }
 
-    // The scenario script boots quickstart (if needed), deploys the pinned
-    // contract wasm, drives the scripted scenario, runs the indexer against
-    // the local RPC and prints the resulting API snapshot as JSON.
-    const stdout = execFileSync(
-      process.execPath,
-      ['-r', 'ts-node/register', SCENARIO_SCRIPT],
-      {
+      // The scenario script boots quickstart (if needed), deploys the pinned
+      // contract wasm, drives the scripted scenario, runs the indexer against
+      // the local RPC and prints the resulting API snapshot as JSON.
+      const stdout = execFileSync(process.execPath, ['-r', 'ts-node/register', SCENARIO_SCRIPT], {
         cwd: ROOT,
         env: {
           ...process.env,
@@ -69,11 +67,12 @@ describeE2E('e2e: indexer read model against local quickstart network', () => {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'inherit'],
         timeout: 9 * 60 * 1000,
-      },
-    );
+      });
 
-    result = JSON.parse(stdout) as ScenarioResult;
-  }, 10 * 60 * 1000);
+      result = JSON.parse(stdout) as ScenarioResult;
+    },
+    10 * 60 * 1000
+  );
 
   it('reflects admin add/remove in the read model', () => {
     expect(result.snapshot.admins).toEqual(result.expected.admins);

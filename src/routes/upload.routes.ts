@@ -1,25 +1,12 @@
-import { Router, Request, Response, NextFunction } from 'express';
-import busboy from 'busboy';
+import { Router } from 'express';
+import multer from 'multer';
+import { createUploadController, type UploadControllerDeps } from '../controllers/upload.controller';
+import { createUploadSemaphore } from '../middleware/uploadSemaphore';
 import { MAX_UPLOAD_BYTES } from '../validation/schemas';
-import type { FeatureFlagChecker } from '../featureFlags';
 
-export interface UploadRoutesDeps {
-  ipfs: {
-    /**
-     * Stream a single uploaded file to Kubo. The implementation must consume
-     * `stream` (or abort it) and resolve with the resulting CID and size.
-     * `onAbort` is invoked if the route aborts the upload (size/type violation)
-     * so the implementation can abort the Kubo request and unpin partial results.
-     */
-    uploadStream: (input: {
-      stream: NodeJS.ReadableStream;
-      filename: string;
-      mimeType: string;
-      sizeLimit: number;
-      onAbort: (reason: string) => void;
-    }) => Promise<{ cid: string; size: number }>;
-  };
-  featureFlags: FeatureFlagChecker;
+export interface UploadRoutesDeps extends UploadControllerDeps {
+  /** Uploads buffered in memory at the same time; more are answered with 503. */
+  maxConcurrent: number;
 }
 
 const SNIFF_BYTES = 16;
@@ -61,7 +48,6 @@ function sniffKind(head: Buffer): SniffedKind {
 
 export function createUploadRoutes(deps: UploadRoutesDeps): Router {
   const router = Router();
-=======
 
   const requireUploadsEnabled = async (
     _req: Request,
@@ -304,8 +290,14 @@ export function createUploadRoutes(deps: UploadRoutesDeps): Router {
   };
 
   router.post('/', requireUploadsEnabled, handleUpload);
+  const ctrl = createUploadController(deps);
+  const semaphore = createUploadSemaphore(deps.maxConcurrent);
+  const parseFile = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 10, parts: 11 },
+  });
+
+  router.post('/', semaphore.middleware, parseFile.single('file'), ctrl.upload);
 
   return router;
 }
-
-export default createUploadRoutes;

@@ -14,10 +14,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
-  envSchemaMetadata,
-  type EnvVarMetadata,
-} from '../src/config/env.js';
+import { envSchemaMetadata, type EnvVarMetadata } from '../src/config/env.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
@@ -148,9 +145,7 @@ interface GeneratedFile {
 }
 
 function buildGeneratedFiles(): GeneratedFile[] {
-  const existingDocs = existsSync(DOCS_PATH)
-    ? readFileSync(DOCS_PATH, 'utf8')
-    : '# Configuration\n';
+  const existingDocs = existsSync(DOCS_PATH) ? readFileSync(DOCS_PATH, 'utf8') : '# Configuration\n';
 
   return [
     { path: DOCS_PATH, content: generateDocsContent(existingDocs) },
@@ -190,8 +185,7 @@ function main(): void {
 
 // Only run when invoked directly, so the module can be imported in tests.
 const invokedDirectly =
-  process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (invokedDirectly) {
   main();

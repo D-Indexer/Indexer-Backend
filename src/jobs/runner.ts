@@ -29,8 +29,7 @@
 //    recording a time series and alerting when retrievability drops.
 
 import type { Pool, PoolClient } from 'pg';
-import { reconcilePinReplicas } from '../ipfs/reconcile';
-import { monitorRetrievability } from '../ipfs/reconcile';
+import type { Component, ComponentHealth } from '../lifecycle';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -95,6 +94,10 @@ let running = false;
 let workerId = `worker-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 let pollIntervalMs = 1000;
 let inFlight = 0;
+let lastPollError: string | null = null;
+let lastPollAt: Date | null = null;
+let consecutivePollFailures = 0;
+let activeComponent: JobRunnerComponent | null = null;
 
 // ---------------------------------------------------------------------------
 // Registration
@@ -173,11 +176,89 @@ export function registerDefaultJobs(opts?: {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
+/**
+ * The job runner as a lifecycle `Component` (issue #425).
+ *
+ * `start(signal)` starts the polling loop, `stop(deadline)` stops polling and
+ * waits for in-flight runs to settle up to the deadline, and `health()`
+ * reports ok/degraded based on recent poll failures.
+ */
+export interface JobRunnerComponent extends Component {
+  readonly pool: Pool;
+  readonly options: RunnerOptions;
+}
+
+export function createJobRunnerComponent(
+  pool: Pool,
+  options: Omit<RunnerOptions, 'pool'> = {},
+): JobRunnerComponent {
+  const opts: RunnerOptions = { ...options, pool };
+  let stopped = false;
+
+  const component: JobRunnerComponent = {
+    name: 'job-runner',
+    pool,
+    options: opts,
+
+    async start(signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return;
+      await startRunner(opts);
+      if (signal) {
+        signal.addEventListener(
+          'abort',
+          () => {
+            void component.stop(new Date(Date.now() + 5000)).catch(() => {});
+          },
+          { once: true },
+        );
+      }
+    },
+
+    async stop(deadline: Date): Promise<void> {
+      if (stopped) return;
+      stopped = true;
+      await stopRunner(deadline);
+      if (activeComponent === component) activeComponent = null;
+    },
+
+    health(): ComponentHealth {
+      if (!running) {
+        return {
+          status: 'down',
+          message: 'job runner is not running',
+          details: { inFlight, lastPollAt, lastPollError },
+        };
+      }
+      if (consecutivePollFailures > 0) {
+        return {
+          status: 'degraded',
+          message: `poll failed ${consecutivePollFailures} time(s): ${lastPollError ?? 'unknown error'}`,
+          details: {
+            inFlight,
+            lastPollAt,
+            lastPollError,
+            consecutivePollFailures,
+          },
+        };
+      }
+      return {
+        status: 'ok',
+        details: { inFlight, lastPollAt },
+      };
+    },
+  };
+
+  return component;
+}
+
 export async function startRunner(opts: RunnerOptions): Promise<void> {
   if (running) return;
   runnerPool = opts.pool;
   pollIntervalMs = opts.pollIntervalMs ?? 1000;
   if (opts.workerId) workerId = opts.workerId;
+  lastPollError = null;
+  lastPollAt = null;
+  consecutivePollFailures = 0;
 
   await ensureSchema(runnerPool);
   await syncJobDefinitions(runnerPool);
@@ -186,15 +267,15 @@ export async function startRunner(opts: RunnerOptions): Promise<void> {
   scheduleNextPoll();
 }
 
-export async function stopRunner(): Promise<void> {
+export async function stopRunner(deadline?: Date): Promise<void> {
   running = false;
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
   }
-  // Wait briefly for in-flight runs to settle.
-  const deadline = Date.now() + 5000;
-  while (inFlight > 0 && Date.now() < deadline) {
+  // Wait for in-flight runs to settle, bounded by the deadline.
+  const until = deadline ? deadline.getTime() : Date.now() + 5000;
+  while (inFlight > 0 && Date.now() < until) {
     await sleep(50);
   }
   runnerPool = null;
@@ -205,7 +286,13 @@ function scheduleNextPoll(): void {
   pollTimer = setTimeout(async () => {
     try {
       await tick();
+      lastPollAt = new Date();
+      lastPollError = null;
+      consecutivePollFailures = 0;
     } catch (err) {
+      lastPollAt = new Date();
+      lastPollError = err instanceof Error ? err.message : String(err);
+      consecutivePollFailures++;
       // eslint-disable-next-line no-console
       console.error('[jobs] poll tick failed:', err);
     } finally {
@@ -235,8 +322,8 @@ async function enqueueDueCronRuns(pool: Pool): Promise<void> {
     await pool.query(
       `INSERT INTO job_runs (job_name, scheduled_for, status, attempt, run_at)
        VALUES ($1, $2, 'pending', 0, $2)
-       ON CONFLICT (job_name, scheduled_for) DO NOTHING`,
-      [def.name, scheduledFor],
+       ON CONFLICT (job_name, scheduled_for) WHERE scheduled_for IS NOT NULL DO NOTHING`,
+      [def.name, scheduledFor]
     );
   }
 }
@@ -273,6 +360,8 @@ async function claimOne(pool: Pool): Promise<ClaimedRun | null> {
     await client.query('BEGIN');
 
     // Find a candidate run that is due, whose job has capacity, and lock it.
+    // See ADR-0004 (single-writer locking): FOR UPDATE SKIP LOCKED guarantees
+    // a run is leased by exactly one worker across replicas.
     const { rows } = await client.query<ClaimedRun>(
       `SELECT r.id, r.job_name, r.attempt, r.scheduled_for
          FROM job_runs r
@@ -287,15 +376,15 @@ async function claimOne(pool: Pool): Promise<ClaimedRun | null> {
           ) < j.concurrency
         ORDER BY r.run_at ASC
         FOR UPDATE OF r SKIP LOCKED
-        LIMIT 1`,
+        LIMIT 1`
     );
 
-    if (rows.length === 0) {
+    const run = rows[0];
+    if (!run) {
       await client.query('COMMIT');
       return null;
     }
 
-    const run = rows[0];
     const def = registry.get(run.job_name);
     const leaseMs = def?.leaseMs ?? 60_000;
 
@@ -307,7 +396,7 @@ async function claimOne(pool: Pool): Promise<ClaimedRun | null> {
               locked_at = now(),
               lease_expires_at = now() + ($3 || ' milliseconds')::interval
         WHERE id = $1`,
-      [run.id, workerId, leaseMs],
+      [run.id, workerId, leaseMs]
     );
 
     await client.query('COMMIT');
@@ -344,7 +433,7 @@ async function executeRun(pool: Pool, run: ClaimedRun): Promise<void> {
               lease_expires_at = NULL,
               last_error = NULL
         WHERE id = $1`,
-      [run.id],
+      [run.id]
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -364,7 +453,7 @@ async function executeRun(pool: Pool, run: ClaimedRun): Promise<void> {
               locked_by = NULL,
               last_error = $3
         WHERE id = $1`,
-      [run.id, delay, message],
+      [run.id, delay, message]
     );
   }
 }
@@ -377,13 +466,28 @@ async function markFailed(pool: Pool, runId: string, message: string): Promise<v
             lease_expires_at = NULL,
             last_error = $2
       WHERE id = $1`,
-    [runId, message],
+    [runId, message]
   );
 }
 
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
+
+export function getJobRunnerHealth(): ComponentHealth {
+  if (activeComponent) return activeComponent.health();
+  if (!running) {
+    return { status: 'down', message: 'job runner is not running' };
+  }
+  if (consecutivePollFailures > 0) {
+    return {
+      status: 'degraded',
+      message: `poll failed ${consecutivePollFailures} time(s): ${lastPollError ?? 'unknown error'}`,
+      details: { inFlight, lastPollAt, lastPollError, consecutivePollFailures },
+    };
+  }
+  return { status: 'ok', details: { inFlight, lastPollAt } };
+}
 
 export async function getJobStatus(pool: Pool, name?: string): Promise<JobStatus[]> {
   const params: unknown[] = [];
@@ -410,7 +514,7 @@ export async function getJobStatus(pool: Pool, name?: string): Promise<JobStatus
        ${where}
       GROUP BY j.name, j.cron, j.max_attempts, j.concurrency
       ORDER BY j.name`,
-    params,
+    params
   );
   return rows.map((r) => ({
     name: r.name,
@@ -520,7 +624,7 @@ async function syncJobDefinitions(pool: Pool): Promise<void> {
              max_attempts = EXCLUDED.max_attempts,
              concurrency = EXCLUDED.concurrency,
              updated_at = now()`,
-      [def.name, def.cron ?? null, def.maxAttempts ?? 5, def.concurrency ?? 1],
+      [def.name, def.cron ?? null, def.maxAttempts ?? 5, def.concurrency ?? 1]
     );
   }
 }
@@ -572,14 +676,6 @@ interface ParsedCron {
   dow: CronField;
 }
 
-const CRON_RANGES: Array<[number, number]> = [
-  [0, 59], // minute
-  [0, 23], // hour
-  [1, 31], // dom
-  [1, 12], // month
-  [0, 6], // dow (0 = Sunday)
-];
-
 export function isValidCron(expr: string): boolean {
   try {
     parseCron(expr);
@@ -590,15 +686,16 @@ export function isValidCron(expr: string): boolean {
 }
 
 function parseCron(expr: string): ParsedCron {
-  const parts = expr.trim().split(/\s+/);
-  if (parts.length !== 5) throw new Error('cron must have 5 fields');
-  const fields = parts.map((p, i) => parseField(p, CRON_RANGES[i][0], CRON_RANGES[i][1]));
+  const [minute, hour, dom, month, dow, ...rest] = expr.trim().split(/\s+/);
+  if (!minute || !hour || !dom || !month || !dow || rest.length > 0) {
+    throw new Error('cron must have 5 fields');
+  }
   return {
-    minute: fields[0],
-    hour: fields[1],
-    dom: fields[2],
-    month: fields[3],
-    dow: fields[4],
+    minute: parseField(minute, 0, 59),
+    hour: parseField(hour, 0, 23),
+    dom: parseField(dom, 1, 31),
+    month: parseField(month, 1, 12),
+    dow: parseField(dow, 0, 6), // 0 = Sunday
   };
 }
 
@@ -611,24 +708,24 @@ function parseField(field: string, min: number, max: number): CronField {
       for (let v = min; v <= max; v++) values.add(v);
       continue;
     }
-    const stepMatch = part.match(/^(\*|\d+(?:-\d+)?)\/(\d+)$/);
-    if (stepMatch) {
-      const step = parseInt(stepMatch[2], 10);
+    const [, range, every] = part.match(/^(\*|\d+(?:-\d+)?)\/(\d+)$/) ?? [];
+    if (range && every) {
+      const step = parseInt(every, 10);
       if (step <= 0) throw new Error(`invalid step in "${part}"`);
       let lo = min;
       let hi = max;
-      if (stepMatch[1] !== '*') {
-        const [a, b] = stepMatch[1].split('-').map((n) => parseInt(n, 10));
-        lo = a;
-        hi = b ?? max;
+      if (range !== '*') {
+        const [a = '', b] = range.split('-');
+        lo = parseInt(a, 10);
+        hi = b === undefined ? max : parseInt(b, 10);
       }
       for (let v = lo; v <= hi; v += step) values.add(v);
       continue;
     }
-    const rangeMatch = part.match(/^(\d+)-(\d+)$/);
-    if (rangeMatch) {
-      const a = parseInt(rangeMatch[1], 10);
-      const b = parseInt(rangeMatch[2], 10);
+    const [, from, to] = part.match(/^(\d+)-(\d+)$/) ?? [];
+    if (from && to) {
+      const a = parseInt(from, 10);
+      const b = parseInt(to, 10);
       if (a < min || b > max || a > b) throw new Error(`invalid range "${part}"`);
       for (let v = a; v <= b; v++) values.add(v);
       continue;
@@ -678,293 +775,3 @@ function sleep(ms: number): Promise<void> {
 
 // Re-export for convenience.
 export type { PoolClient };
-```
-
-```sql
--- database/schema.sql (append)
--- Shared background job runner tables.
-
-CREATE TABLE IF NOT EXISTS jobs (
-  name          TEXT PRIMARY KEY,
-  cron          TEXT,
-  max_attempts  INTEGER NOT NULL DEFAULT 5,
-  concurrency   INTEGER NOT NULL DEFAULT 1,
-  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS job_runs (
-  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  job_name          TEXT NOT NULL REFERENCES jobs(name) ON DELETE CASCADE,
-  status            TEXT NOT NULL DEFAULT 'pending',
-  attempt           INTEGER NOT NULL DEFAULT 0,
-  run_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-  scheduled_for     TIMESTAMPTZ,
-  locked_by         TEXT,
-  locked_at         TIMESTAMPTZ,
-  lease_expires_at  TIMESTAMPTZ,
-  finished_at       TIMESTAMPTZ,
-  last_error        TEXT,
-  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS job_runs_scheduled_unique
-  ON job_runs (job_name, scheduled_for)
-  WHERE scheduled_for IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS job_runs_due_idx
-  ON job_runs (status, run_at)
-  WHERE status IN ('pending', 'retrying');
-
-CREATE INDEX IF NOT EXISTS job_runs_running_idx
-  ON job_runs (job_name, status)
-  WHERE status = 'running';
-```
-
-```typescript
-// src/__tests__/jobs.db.test.ts
-//
-// Postgres-backed tests for the shared job runner: leasing, retries, schedules.
-// Requires a reachable Postgres via TEST_DATABASE_URL (or DATABASE_URL).
-// Skips gracefully if no database is configured.
-
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { Pool } from 'pg';
-import {
-  registerJob,
-  clearJobs,
-  startRunner,
-  stopRunner,
-  getJobStatus,
-  ensureSchema,
-  previousCronTick,
-  isValidCron,
-} from '../jobs/runner';
-
-const connectionString = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
-const describeDb = connectionString ? describe : describe.skip;
-
-describeDb('job runner (postgres)', () => {
-  let pool: Pool;
-
-  beforeAll(async () => {
-    pool = new Pool({ connectionString });
-    await ensureSchema(pool);
-  });
-
-  afterAll(async () => {
-    await stopRunner();
-    await pool.query('DELETE FROM job_runs');
-    await pool.query('DELETE FROM jobs');
-    await pool.end();
-  });
-
-  beforeEach(async () => {
-    await stopRunner();
-    clearJobs();
-    await pool.query('DELETE FROM job_runs');
-    await pool.query('DELETE FROM jobs');
-  });
-
-  it('runs a queued job exactly once', async () => {
-    let calls = 0;
-    registerJob({
-      name: 'test-once',
-      handler: async () => {
-        calls++;
-      },
-    });
-    await startRunner({ pool, pollIntervalMs: 50 });
-
-    await pool.query(
-      `INSERT INTO job_runs (job_name, status, run_at) VALUES ('test-once', 'pending', now())`,
-    );
-
-    await waitFor(async () => {
-      const { rows } = await pool.query(
-        `SELECT status FROM job_runs WHERE job_name = 'test-once'`,
-      );
-      return rows.length === 1 && rows[0].status === 'succeeded';
-    });
-
-    expect(calls).toBe(1);
-  });
-
-  it('leases a run so two workers do not execute it twice', async () => {
-    let calls = 0;
-    registerJob({
-      name: 'test-lease',
-      handler: async () => {
-        calls++;
-        await new Promise((r) => setTimeout(r, 200));
-      },
-    });
-
-    // Two independent runners sharing the same pool (simulating replicas).
-    await startRunner({ pool, pollIntervalMs: 50, workerId: 'w1' });
-    // Second runner uses a separate pool to simulate a distinct replica.
-    const pool2 = new Pool({ connectionString });
-    await ensureSchema(pool2);
-
-    await pool.query(
-      `INSERT INTO job_runs (job_name, status, run_at) VALUES ('test-lease', 'pending', now())`,
-    );
-
-    // Start a second runner on pool2 by temporarily swapping module state is
-    // not supported; instead we validate leasing at the SQL level by claiming
-    // concurrently.
-    const claim = async (p: Pool, wid: string) => {
-      const client = await p.connect();
-      try {
-        await client.query('BEGIN');
-        const { rows } = await client.query(
-          `SELECT r.id FROM job_runs r
-             JOIN jobs j ON j.name = r.job_name
-            WHERE r.status IN ('pending','retrying') AND r.run_at <= now()
-            ORDER BY r.run_at ASC
-            FOR UPDATE OF r SKIP LOCKED LIMIT 1`,
-        );
-        if (rows.length === 0) {
-          await client.query('COMMIT');
-          return null;
-        }
-        await client.query(
-          `UPDATE job_runs SET status='running', locked_by=$2, lease_expires_at=now() + interval '60 seconds' WHERE id=$1`,
-          [rows[0].id, wid],
-        );
-        await client.query('COMMIT');
-        return rows[0].id as string;
-      } finally {
-        client.release();
-      }
-    };
-
-    // Wait for the runner to pick up the run.
-    await waitFor(async () => {
-      const { rows } = await pool.query(
-        `SELECT status FROM job_runs WHERE job_name = 'test-lease'`,
-      );
-      return rows.length === 1 && rows[0].status === 'running';
-    });
-
-    // A concurrent claim from another replica must find nothing.
-    const other = await claim(pool2, 'w2');
-    expect(other).toBeNull();
-
-    await waitFor(async () => {
-      const { rows } = await pool.query(
-        `SELECT status FROM job_runs WHERE job_name = 'test-lease'`,
-      );
-      return rows.length === 1 && rows[0].status === 'succeeded';
-    });
-    expect(calls).toBe(1);
-
-    await pool2.end();
-  });
-
-  it('retries with backoff and lands in failed after max attempts', async () => {
-    let attempts = 0;
-    registerJob({
-      name: 'test-retry',
-      maxAttempts: 3,
-      backoffBaseMs: 20,
-      backoffMaxMs: 50,
-      handler: async () => {
-        attempts++;
-        throw new Error('boom');
-      },
-    });
-    await startRunner({ pool, pollIntervalMs: 30 });
-
-    await pool.query(
-      `INSERT INTO job_runs (job_name, status, run_at) VALUES ('test-retry', 'pending', now())`,
-    );
-
-    await waitFor(
-      async () => {
-        const { rows } = await pool.query(
-          `SELECT status, attempt, last_error FROM job_runs WHERE job_name = 'test-retry'`,
-        );
-        return rows.length === 1 && rows[0].status === 'failed';
-      },
-      5000,
-    );
-
-    const { rows } = await pool.query(
-      `SELECT status, attempt, last_error FROM job_runs WHERE job_name = 'test-retry'`,
-    );
-    expect(rows[0].status).toBe('failed');
-    expect(rows[0].attempt).toBe(3);
-    expect(rows[0].last_error).toContain('boom');
-    expect(attempts).toBe(3);
-  });
-
-  it('enqueues a cron job exactly once per tick across replicas', async () => {
-    registerJob({
-      name: 'test-cron',
-      cron: '* * * * *',
-      handler: async () => {},
-    });
-    await startRunner({ pool, pollIntervalMs: 50 });
-
-    // Wait for at least one scheduled run to be enqueued.
-    await waitFor(async () => {
-      const { rows } = await pool.query(
-        `SELECT count(*)::int AS c FROM job_runs WHERE job_name = 'test-cron' AND scheduled_for IS NOT NULL`,
-      );
-      return rows[0].c >= 1;
-    });
-
-    // Simulate a second replica enqueuing the same tick: unique constraint
-    // must prevent a duplicate.
-    const tick = previousCronTick('* * * * *', new Date());
-    expect(tick).not.toBeNull();
-    await pool.query(
-      `INSERT INTO job_runs (job_name, scheduled_for, status, run_at)
-       VALUES ('test-cron', $1, 'pending', $1)
-       ON CONFLICT (job_name, scheduled_for) DO NOTHING`,
-      [tick],
-    );
-
-    const { rows } = await pool.query(
-      `SELECT count(*)::int AS c FROM job_runs
-        WHERE job_name = 'test-cron' AND scheduled_for = $1`,
-      [tick],
-    );
-    expect(rows[0].c).toBe(1);
-  });
-
-  it('reports job status', async () => {
-    registerJob({ name: 'test-status', handler: async () => {} });
-    await startRunner({ pool, pollIntervalMs: 50 });
-    await pool.query(
-      `INSERT INTO job_runs (job_name, status, run_at) VALUES ('test-status', 'pending', now())`,
-    );
-    await waitFor(async () => {
-      const statuses = await getJobStatus(pool, 'test-status');
-      return statuses.length === 1 && statuses[0].succeeded === 1;
-    });
-    const statuses = await getJobStatus(pool, 'test-status');
-    expect(statuses[0].name).toBe('test-status');
-    expect(statuses[0].succeeded).toBe(1);
-  });
-
-  it('validates cron expressions', () => {
-    expect(isValidCron('* * * * *')).toBe(true);
-    expect(isValidCron('*/5 0 * * *')).toBe(true);
-    expect(isValidCron('0 12 1-5 * 1-5')).toBe(true);
-    expect(isValidCron('bad')).toBe(false);
-    expect(isValidCron('60 * * * *')).toBe(false);
-  });
-});
-
-async function waitFor(
-  predicate: () => Promise<boolean>,
-  timeoutMs = 3000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error('waitFor timed out');
-}

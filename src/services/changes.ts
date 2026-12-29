@@ -1,17 +1,16 @@
-import { sql } from 'drizzle-orm';
-import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { Pool } from 'pg';
 
 /**
  * Entity-level change feed for read-model synchronisation.
  *
  * The feed is derived from applied contract events (`contract_events`) in
- * commit order (ledger, tx, event id). Each event is mapped to one or more
+ * canonical order (ledger, id). Each event is mapped to one or more
  * entity-level upserts/deletes for folders, portfolios and templates.
  *
- * Cursors are opaque and stable: they are the base64 encoding of the last
+ * Cursors are opaque and stable: they are the base64url encoding of the last
  * consumed event id. A cursor that is malformed, or that points to an event
- * older than the retained window, results in a `CursorExpiredError` so the
- * caller can respond with `410 Gone` and instruct a full resync.
+ * that is no longer stored, results in a `CursorExpiredError` so the caller
+ * can respond with `410 Gone` and instruct a full resync.
  */
 
 export type ChangeEntity = 'folder' | 'portfolio' | 'template';
@@ -19,14 +18,16 @@ export type ChangeOp = 'upsert' | 'delete';
 
 export interface EntityChange {
   entity: ChangeEntity;
+  /** Folder or portfolio owner, or template id. */
   key: string;
   op: ChangeOp;
+  /** Decoded event data; null for deletes. */
   data: Record<string, unknown> | null;
   cursor: string;
 }
 
 export interface GetChangesOptions {
-  since?: string | null;
+  since?: string | undefined;
   limit?: number;
 }
 
@@ -42,224 +43,69 @@ export class CursorExpiredError extends Error {
   }
 }
 
-const DEFAULT_LIMIT = 100;
-const MAX_LIMIT = 1000;
+type AppliedEventRow = { id: string; topic: string; data: Record<string, unknown> | null };
 
-interface ContractEventRow {
-  id: string;
-  ledger: number | string;
-  tx_index: number | string;
-  event_index: number | string;
-  contract_id: string;
-  topic: string | null;
-  event_type: string | null;
-  payload: unknown;
-}
+function mapEventToChanges({ id, topic, data }: AppliedEventRow): EntityChange[] {
+  if (data === null) return [];
+  const cursor = Buffer.from(id).toString('base64url');
+  const change = (entity: ChangeEntity, field: string, op: ChangeOp = 'upsert'): EntityChange => ({
+    entity,
+    key: String(data[field]),
+    op,
+    data: op === 'delete' ? null : data,
+    cursor,
+  });
 
-function encodeCursor(eventId: string): string {
-  return Buffer.from(String(eventId), 'utf8').toString('base64url');
-}
-
-function decodeCursor(cursor: string): string {
-  try {
-    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
-    if (!decoded) {
-      throw new Error('empty');
-    }
-    return decoded;
-  } catch {
-    throw new CursorExpiredError('Malformed cursor; resync from the beginning');
+  switch (topic) {
+    case 'folder_cl':
+    case 'tmpl_set':
+      return [change('folder', 'owner')];
+    case 'tmpl_reg':
+      return [change('template', 'templateId')];
+    case 'port_mint':
+    case 'port_upd':
+      return [change('portfolio', 'owner')];
+    case 'port_xfer':
+      return [change('portfolio', 'from', 'delete'), change('portfolio', 'to')];
+    default:
+      return [];
   }
-}
-
-function clampLimit(limit: number | undefined): number {
-  if (limit === undefined || limit === null || Number.isNaN(limit)) {
-    return DEFAULT_LIMIT;
-  }
-  const n = Math.floor(limit);
-  if (n <= 0) {
-    return DEFAULT_LIMIT;
-  }
-  return Math.min(n, MAX_LIMIT);
-}
-
-function parsePayload(payload: unknown): Record<string, unknown> | null {
-  if (payload === null || payload === undefined) {
-    return null;
-  }
-  if (typeof payload === 'string') {
-    try {
-      const parsed = JSON.parse(payload);
-      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-    } catch {
-      return null;
-    }
-  }
-  if (typeof payload === 'object') {
-    return payload as Record<string, unknown>;
-  }
-  return null;
-}
-
-function pickKey(data: Record<string, unknown> | null, fallback: string): string {
-  if (!data) {
-    return fallback;
-  }
-  const candidates = ['id', 'key', 'address', 'slug', 'name'];
-  for (const c of candidates) {
-    const v = data[c];
-    if (typeof v === 'string' && v.length > 0) {
-      return v;
-    }
-    if (typeof v === 'number') {
-      return String(v);
-    }
-  }
-  return fallback;
 }
 
 /**
- * Map a single applied contract event to zero or more entity-level changes.
- * The mapping is intentionally tolerant of payload shape so that it works
- * across folder, portfolio and template events.
- */
-function mapEventToChanges(row: ContractEventRow, cursor: string): EntityChange[] {
-  const data = parsePayload(row.payload);
-  const type = (row.event_type ?? row.topic ?? '').toLowerCase();
-
-  const changes: EntityChange[] = [];
-
-  const isDelete = type.includes('delete') || type.includes('remove') || type.includes('archive');
-  const op: ChangeOp = isDelete ? 'delete' : 'upsert';
-
-  const fallbackKey = `${row.contract_id}:${row.id}`;
-
-  if (type.includes('folder')) {
-    changes.push({
-      entity: 'folder',
-      key: pickKey(data, fallbackKey),
-      op,
-      data: isDelete ? null : data,
-      cursor,
-    });
-  } else if (type.includes('portfolio')) {
-    changes.push({
-      entity: 'portfolio',
-      key: pickKey(data, fallbackKey),
-      op,
-      data: isDelete ? null : data,
-      cursor,
-    });
-  } else if (type.includes('template')) {
-    changes.push({
-      entity: 'template',
-      key: pickKey(data, fallbackKey),
-      op,
-      data: isDelete ? null : data,
-      cursor,
-    });
-  } else if (data) {
-    // Fall back to inspecting the payload for an entity discriminator.
-    const entityField = data.entity ?? data.kind ?? data.type;
-    if (typeof entityField === 'string') {
-      const normalized = entityField.toLowerCase();
-      if (normalized === 'folder' || normalized === 'portfolio' || normalized === 'template') {
-        changes.push({
-          entity: normalized as ChangeEntity,
-          key: pickKey(data, fallbackKey),
-          op,
-          data: isDelete ? null : data,
-          cursor,
-        });
-      }
-    }
-  }
-
-  return changes;
-}
-
-/**
- * Fetch a page of entity-level changes in commit order.
+ * Fetch a page of entity-level changes in canonical event order.
  *
- * @throws CursorExpiredError when `since` is malformed or older than the
- *   retained window.
+ * @throws CursorExpiredError when `since` is malformed or references an event
+ *   that is no longer stored.
  */
 export async function getChanges(
-  db: NodePgDatabase<any>,
-  options: GetChangesOptions = {},
+  db: Pick<Pool, 'query'>,
+  { since, limit = 100 }: GetChangesOptions = {}
 ): Promise<GetChangesResult> {
-  const limit = clampLimit(options.limit);
-
-  let sinceEventId: string | null = null;
-  if (options.since !== undefined && options.since !== null && options.since !== '') {
-    sinceEventId = decodeCursor(options.since);
+  let after = { ledger: 0, id: '' };
+  if (since !== undefined) {
+    const id = Buffer.from(since, 'base64url').toString('utf8');
+    const { rows } = await db.query<{ ledger: number; id: string }>(
+      'SELECT ledger, id FROM contract_events WHERE id = $1',
+      [id]
+    );
+    if (!rows[0]) throw new CursorExpiredError();
+    after = rows[0];
   }
 
-  // Determine the ordering position of the `since` cursor. If the referenced
-  // event no longer exists (pruned / outside retained window), the cursor is
-  // considered expired.
-  let sinceLedger: number | null = null;
-  let sinceTx: number | null = null;
-  let sinceEventIndex: number | null = null;
-
-  if (sinceEventId !== null) {
-    const cursorRows = await db.execute(sql`
-      SELECT ledger, tx_index, event_index
-      FROM contract_events
-      WHERE id = ${sinceEventId}
-      LIMIT 1
-    `);
-    const rows = (cursorRows as unknown as { rows?: unknown[] }).rows ?? (cursorRows as unknown as unknown[]);
-    const first = Array.isArray(rows) ? (rows[0] as Record<string, unknown> | undefined) : undefined;
-    if (!first) {
-      throw new CursorExpiredError('Cursor references an event outside the retained window; resync from the beginning');
-    }
-    sinceLedger = Number(first.ledger);
-    sinceTx = Number(first.tx_index);
-    sinceEventIndex = Number(first.event_index);
-  }
-
-  // Fetch one extra row to detect whether more pages exist.
-  const fetchLimit = limit + 1;
-
-  const result = await db.execute(sql`
-    SELECT id, ledger, tx_index, event_index, contract_id, topic, event_type, payload
-    FROM contract_events
-    WHERE ${
-      sinceEventId === null
-        ? sql`TRUE`
-        : sql`(
-            ledger > ${sinceLedger}
-            OR (ledger = ${sinceLedger} AND tx_index > ${sinceTx})
-            OR (ledger = ${sinceLedger} AND tx_index = ${sinceTx} AND event_index > ${sinceEventIndex})
-          )`
-    }
-    ORDER BY ledger ASC, tx_index ASC, event_index ASC, id ASC
-    LIMIT ${fetchLimit}
-  `);
-
-  const rawRows = (result as unknown as { rows?: unknown[] }).rows ?? (result as unknown as unknown[]);
-  const rows = (Array.isArray(rawRows) ? rawRows : []) as ContractEventRow[];
-
-  const hasMore = rows.length > limit;
-  const pageRows = hasMore ? rows.slice(0, limit) : rows;
-
-  const changes: EntityChange[] = [];
-  let lastCursor: string | null = options.since ?? null;
-
-  for (const row of pageRows) {
-    const cursor = encodeCursor(String(row.id));
-    lastCursor = cursor;
-    const mapped = mapEventToChanges(row, cursor);
-    for (const change of mapped) {
-      changes.push(change);
-    }
-  }
+  // One extra row tells whether another page exists.
+  const { rows } = await db.query<AppliedEventRow>(
+    `SELECT id, topic, data FROM contract_events
+      WHERE status = 'applied' AND (ledger, id) > ($1, $2)
+      ORDER BY ledger, id
+      LIMIT $3`,
+    [after.ledger, after.id, limit + 1]
+  );
+  const page = rows.slice(0, limit);
+  const last = page[page.length - 1];
 
   return {
-    changes,
-    nextCursor: hasMore ? lastCursor : null,
+    changes: page.flatMap(mapEventToChanges),
+    nextCursor: rows.length > limit && last ? Buffer.from(last.id).toString('base64url') : null,
   };
 }
-
-export default getChanges;

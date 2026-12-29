@@ -1,48 +1,69 @@
-import express, { RequestHandler } from 'express';
+import express, { type Express, type RequestHandler } from 'express';
 import cors from 'cors';
+import type { Pool } from 'pg';
+import { warnIfTrustProxyUnset, type AppEnv } from './config/env';
+import type { FeatureFlagService } from './featureFlags';
+import { createErrorHandler } from './middleware/errorHandler';
+import { dbLoadShedding } from './middleware/loadShedding';
+import { multerErrorHandler } from './middleware/multerErrorHandler';
+import { networkMiddleware } from './middleware/network';
+import { notFoundHandler } from './middleware/notFound';
+import { createOverloadMiddleware } from './middleware/overload';
+import { requestId } from './middleware/requestId';
+import { securityHeaders } from './middleware/securityHeaders';
 import { createFolderRoutes } from './routes/folder.routes';
+import { createHealthRoutes } from './routes/health.routes';
+import { createPortfolioRoutes } from './routes/portfolio.routes';
 import { createTemplateRoutes } from './routes/template.routes';
 import { createUploadRoutes } from './routes/upload.routes';
-import { createPortfolioRoutes } from './routes/portfolio.routes';
-import { createHealthRoutes } from './routes/health.routes';
-import { errorHandler } from './middleware/errorHandler';
-import { multerErrorHandler } from './middleware/multerErrorHandler';
-import { notFoundHandler } from './middleware/notFound';
-import { requestId } from './middleware/requestId';
-import { readConsistency } from './middleware/readConsistency';
-import { securityHeaders } from './middleware/securityHeaders';
-import { noStore } from './middleware/conditionalGet';
-import { AppEnv } from './config/env';
-import type { FeatureFlagKey, FeatureFlagService } from './featureFlags';
+import type { FolderService } from './services/folder';
+import type { IpfsService } from './services/ipfs';
+import type { PortfolioService } from './services/portfolio';
+import type { TemplateService } from './services/template';
+import type { Lifecycle } from './shutdown';
+import type { ErrorReporter } from './utils/errorReporter';
+import { logger } from './utils/logger';
+
+/** The domain services behind the HTTP routes. */
+export interface AppServices {
+  folders: FolderService;
+  portfolios: PortfolioService;
+  templates: TemplateService;
+  ipfs: IpfsService;
+  /** Whether a takedown entry exists for a CID. */
+  isCidDenylisted: (cid: string) => Promise<boolean>;
+}
 
 /**
  * Dependencies required to build the HTTP app. Everything is passed in
  * explicitly so this module can be imported without touching `process.env`
- * or opening any I/O.
+ * or opening any I/O, and two apps in one process share no state.
  */
 export interface AppDependencies {
   env: AppEnv;
-  db: unknown;
-  services: Record<string, unknown>;
-  featureFlags: FeatureFlagService;
+  db: Pool;
+  services: AppServices;
+  featureFlags: Pick<FeatureFlagService, 'isEnabled'>;
+  /** Shutdown state and in-flight tracking; the entrypoint drains through the same instance. */
+  lifecycle: Lifecycle;
+  /** Receives unexpected errors. Defaults to a no-op. */
+  errorReporter?: ErrorReporter;
 }
 
 /** Feature flag gating each gated route group. */
-const ROUTE_FLAGS: Record<string, FeatureFlagKey> = {
+const ROUTE_FLAGS = {
   uploads: 'uploads',
-  bundles: 'bundle_uploads',
-  webhooks: 'webhooks',
-  sse: 'sse',
-  graphql: 'graphql',
-};
+} as const;
+
+export type FeatureFlagKey = (typeof ROUTE_FLAGS)[keyof typeof ROUTE_FLAGS];
 
 /**
  * Builds middleware that rejects requests with 503 when the given feature flag
  * is disabled. The flag is evaluated per request (the service caches reads).
  */
 export function requireFeature(
-  featureFlags: FeatureFlagService,
-  flag: FeatureFlagKey,
+  featureFlags: Pick<FeatureFlagService, 'isEnabled'>,
+  flag: FeatureFlagKey
 ): RequestHandler {
   return (_req, res, next) => {
     featureFlags
@@ -77,15 +98,14 @@ export function corsOrigin(env: Pick<AppEnv, 'CORS_ORIGIN'>): cors.CorsOptions['
   return allowed;
 }
 
-export function createApp(deps: AppDependencies) {
-  const { env, featureFlags } = deps;
+export function createApp(deps: AppDependencies): Express {
+  const { env, db, services, featureFlags, lifecycle } = deps;
   const app = express();
-
-  const { middleware: overloadMiddleware } = createOverloadMiddleware(env);
 
   app.disable('x-powered-by');
   app.set('trust proxy', env.TRUST_PROXY);
   warnIfTrustProxyUnset(env);
+
   app.use(requestId);
   app.use((req, res, next) => {
     const startedAt = Date.now();
@@ -101,17 +121,23 @@ export function createApp(deps: AppDependencies) {
     });
     next();
   });
+  // Before every router, so no response escapes in-flight tracking.
+  app.use(lifecycle.middleware);
   app.use(securityHeaders);
   app.use(cors({ origin: corsOrigin(env) }));
   app.use(express.json({ limit: env.REQUEST_BODY_LIMIT }));
-  const defaultNetworkPassphrase = env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE;
-  app.use(networkMiddleware(defaultNetworkPassphrase));
+  app.use(networkMiddleware(env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE));
 
-  // #188 – Shed load when event-loop lag is high (health probes are exempt).
-  app.use(overloadMiddleware);
+  // Probes are mounted before load shedding: a busy pod must not look dead.
+  app.use('/health', createHealthRoutes({ db, ipfs: services.ipfs, lifecycle, env }));
+
+  // #188 – Shed load when event-loop lag is high.
+  const overload = createOverloadMiddleware(env);
+  lifecycle.signal.addEventListener('abort', overload.stop, { once: true });
+  app.use(overload.middleware);
 
   // #187 – Shed load when the DB pool is saturated.
-  app.use(dbLoadShedding(pool, env));
+  app.use(dbLoadShedding(db, env));
 
   app.get('/', (_req, res) => {
     res.json({
@@ -121,15 +147,26 @@ export function createApp(deps: AppDependencies) {
     });
   });
 
-  app.use('/folders', createFolderRoutes(deps));
-  app.use('/templates', createTemplateRoutes(deps));
-  app.use('/portfolios', createPortfolioRoutes(deps));
-  app.use('/upload', requireFeature(featureFlags, ROUTE_FLAGS.uploads), createUploadRoutes(deps));
-  app.use('/health', createHealthRoutes(deps));
+  app.use('/folders', createFolderRoutes({ folders: services.folders, cachePolicy: env }));
+  app.use('/templates', createTemplateRoutes({ templates: services.templates, cachePolicy: env }));
+  app.use(
+    '/portfolios',
+    createPortfolioRoutes({ portfolios: services.portfolios, ipfs: services.ipfs, cachePolicy: env })
+  );
+  app.use(
+    '/upload',
+    requireFeature(featureFlags, ROUTE_FLAGS.uploads),
+    createUploadRoutes({
+      ipfs: services.ipfs,
+      isCidDenylisted: services.isCidDenylisted,
+      limits: () => env,
+      maxConcurrent: env.UPLOAD_MAX_CONCURRENT,
+    })
+  );
 
   app.use(notFoundHandler);
   app.use(multerErrorHandler);
-  app.use(errorHandler);
+  app.use(createErrorHandler(deps.errorReporter));
 
   return app;
 }

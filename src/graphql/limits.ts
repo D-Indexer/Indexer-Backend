@@ -68,7 +68,7 @@ export type QueryMetrics = { depth: number; complexity: number };
 export function measureQuery(operation: AstNode): QueryMetrics {
   return {
     depth: maxDepth(operation.selectionSet, 0),
-    complexity: selectionCost(operation.selectionSet, 0),
+    complexity: selectionCost(operation.selectionSet),
   };
 }
 

@@ -3,24 +3,24 @@
 Base URL locally: `http://localhost:3000`. All responses are JSON. Examples are real
 responses from the local stack indexing the testnet contract.
 
-| Method | Path                                             | Purpose                               |
-| ------ | ------------------------------------------------ | ------------------------------------- |
-| `GET`  | [`/`](#get-)                                     | Service banner                        |
-| `GET`  | [`/health`](#get-health)                         | API + database health, indexer status |
-| `GET`  | [`/folders`](#get-folders)                       | Folders ordered by claim time         |
-| `GET`  | [`/folders/:address`](#get-foldersaddress)       | Folder claimed by an address          |
-| `GET`  | [`/folders/name/:name`](#get-foldersnamename)    | Folder by name                        |
-| `POST` | [`/folders/lookup`](#post-folderslookup)         | Batch folder lookup by address        |
-| `GET`  | [`/portfolios`](#get-portfolios)                 | Portfolios ordered by mint/update time |
-| `GET`  | [`/portfolios/:address`](#get-portfoliosaddress) | Portfolio NFT minted by an address    |
-| `GET`  | [`/portfolios/:address/versions`](#get-portfoliosaddressversions) | Portfolio version history |
-| `GET`  | [`/portfolios/by-cid/:cid`](#get-portfoliosby-cidcid) | Portfolios referencing a CID      |
-| `GET`  | [`/templates`](#get-templates)                   | All registered templates              |
-| `GET`  | [`/templates/:id`](#get-templatesid)             | One template                          |
-| `GET`  | [`/templates/:id/versions`](#get-templatesidversions) | Template metadata history         |
-| `POST` | [`/upload`](#post-upload)                        | Add and pin a file on IPFS            |
-| `GET`  | [`/.well-known/stellar.toml`](#get-well-knownstellartoml) | SEP-1 stellar.toml          |
-| `GET`  | [`/federation`](#get-federation)                 | SEP-2 federation lookup               |
+| Method | Path                                                              | Purpose                                |
+| ------ | ----------------------------------------------------------------- | -------------------------------------- |
+| `GET`  | [`/`](#get-)                                                      | Service banner                         |
+| `GET`  | [`/health`](#get-health)                                          | API + database health, indexer status  |
+| `GET`  | [`/folders`](#get-folders)                                        | Folders ordered by claim time          |
+| `GET`  | [`/folders/:address`](#get-foldersaddress)                        | Folder claimed by an address           |
+| `GET`  | [`/folders/name/:name`](#get-foldersnamename)                     | Folder by name                         |
+| `POST` | [`/folders/lookup`](#post-folderslookup)                          | Batch folder lookup by address         |
+| `GET`  | [`/portfolios`](#get-portfolios)                                  | Portfolios ordered by mint/update time |
+| `GET`  | [`/portfolios/:address`](#get-portfoliosaddress)                  | Portfolio NFT minted by an address     |
+| `GET`  | [`/portfolios/:address/versions`](#get-portfoliosaddressversions) | Portfolio version history              |
+| `GET`  | [`/portfolios/by-cid/:cid`](#get-portfoliosby-cidcid)             | Portfolios referencing a CID           |
+| `GET`  | [`/templates`](#get-templates)                                    | All registered templates               |
+| `GET`  | [`/templates/:id`](#get-templatesid)                              | One template                           |
+| `GET`  | [`/templates/:id/versions`](#get-templatesidversions)             | Template metadata history              |
+| `POST` | [`/upload`](#post-upload)                                         | Add and pin a file on IPFS             |
+| `GET`  | [`/.well-known/stellar.toml`](#get-well-knownstellartoml)         | SEP-1 stellar.toml                     |
+| `GET`  | [`/federation`](#get-federation)                                  | SEP-2 federation lookup                |
 
 ## Moderation
 
@@ -88,16 +88,16 @@ Every error has the same shape:
 { "error": "Invalid Stellar address", "requestId": "0b6f4c2e-5d1a-4c55-9a43-3b2a9f0e8d11" }
 ```
 
-| Status | When                                                  | `error` examples                                                                                                                                                                                                                                                             |
-| ------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `400`  | Invalid path parameter, query parameter or upload     | `Invalid Stellar address`, `Template ID must be a number`, `Template ID must be at most 4294967295`, `Folder name contains unsupported characters`, `Invalid CID`, `atLedger must be a number`, `atLedger is before the earliest indexed ledger`, `atLedger is after the last indexed ledger`, `Invalid cursor`, `No file provided`, `Unsupported file type`, `File content does not match its declared type`, `File exceeds 10 MB limit` |
-| `404`  | Resource not indexed, or unknown route                | `Folder not found`, `Portfolio not found`, `Template not found`, `Route not found` (also includes `path`)                                                                                                                                                                    |
-| `410`  | `/changes` only: cursor expired or unknown            | `Cursor expired` (body includes `resync: true` and instructions)                                                                                                                                                                                                             |
-| `429`  | `/stream` only: too many concurrent connections       | `Too many stream connections`                                                                                                                                                                                                                                                |
-| `502`  | IPFS node unreachable or returned an error            | `IPFS node unreachable`, `IPFS add failed with status 500`                                                                                                                                                                                                                   |
-| `503`  | `/health` only: database unreachable; uploads: concurrency saturated | see below; uploads include a `Retry-After` header                                                                                                                                                                                                                            |
-| `504`  | IPFS node timed out (`IPFS_TIMEOUT_MS`)               | `IPFS node timed out`                                                                                                                                                                                                                                                        |
-| `500`  | Anything unexpected; details are logged, not returned | `Internal server error`                                                                                                                                                                                                                                                      |
+| Status | When                                                                 | `error` examples                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------ | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400`  | Invalid path parameter, query parameter or upload                    | `Invalid Stellar address`, `Template ID must be a number`, `Template ID must be at most 4294967295`, `Folder name contains unsupported characters`, `Invalid CID`, `atLedger must be a number`, `atLedger is before the earliest indexed ledger`, `atLedger is after the last indexed ledger`, `Invalid cursor`, `No file provided`, `Unsupported file type`, `File content does not match its declared type`, `File exceeds 10 MB limit` |
+| `404`  | Resource not indexed, or unknown route                               | `Folder not found`, `Portfolio not found`, `Template not found`, `Route not found` (also includes `path`)                                                                                                                                                                                                                                                                                                                                 |
+| `410`  | `/changes` only: cursor expired or unknown                           | `Cursor expired` (body includes `resync: true` and instructions)                                                                                                                                                                                                                                                                                                                                                                          |
+| `429`  | `/stream` only: too many concurrent connections                      | `Too many stream connections`                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `502`  | IPFS node unreachable or returned an error                           | `IPFS node unreachable`, `IPFS add failed with status 500`                                                                                                                                                                                                                                                                                                                                                                                |
+| `503`  | `/health` only: database unreachable; uploads: concurrency saturated | see below; uploads include a `Retry-After` header                                                                                                                                                                                                                                                                                                                                                                                         |
+| `504`  | IPFS node timed out (`IPFS_TIMEOUT_MS`)                              | `IPFS node timed out`                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `500`  | Anything unexpected; details are logged, not returned                | `Internal server error`                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
 ### Request IDs
 
@@ -205,12 +205,16 @@ change the status code; the indexer process has its own healthcheck
 
 - `indexer.status`: `ok`, `error` (last poll failed, retrying with backoff),
   `retention_gap` (halted, [needs an operator](operations.md#retention-gap)),
-  `cursor_invalid` (halted, [needs an operator](operations.md#invalid-cursor)) or `not_started`.
+  `cursor_invalid` (halted, [needs an operator](operations.md#invalid-cursor)),
+  `cursor_discontinuity` (halted, [needs an operator](operations.md#cursor-discontinuity)) or `not_started`.
 - `indexer.stale`: no successful poll within `INDEXER_STALE_AFTER_MS`.
 - `indexer.lagSeconds`: seconds since the last successful poll, computed by the
   database (`NOW() - updated_at`), so a skewed API host clock cannot change it.
   `null` when the indexer has never succeeded.
 - `indexer.lastLedger`: the ledger the indexer has scanned up to.
+- `indexer.digest`: `null`, or `{ ledger, digest, events }`, the latest
+  [read-model digest](architecture.md#read-model-digest). Compare it between deployments.
+- `indexer.cursorDiscontinuities`: how many times the RPC was caught skipping events.
 - `indexer.cursorRecovered`: `null`, or `{ invalidCursor, resumedAt, at }` when the indexer
   replaced a corrupt saved cursor with a replay from `last_ledger`.
 
@@ -270,6 +274,24 @@ curl localhost:3000/folders/name/smoke-1794262900.folder
 Errors: `400` invalid name, `404` `Folder not found`. Hidden entries are still returned,
 with `moderation: { hidden: true }`.
 
+**Case and Unicode normalization.** The lookup is insensitive to case and to
+Unicode normalization form: `Alice.folder`, `ALICE.FOLDER` and a
+NFD-normalized encoding of the same characters all resolve to the same
+folder. The match is against `folders.name_canonical`, a generated column
+computed as `lower(normalize(name, NFKC))`; the lookup path canonicalizes
+the requested name the same way before comparing.
+
+The on-chain contract is the source of truth for whether a name can be
+claimed, and its own rules on valid and duplicate names are enforced there,
+not by this read model. The indexer never rejects a claim the contract
+accepted: two different owners can each hold a name that collapses to the
+same canonical form (e.g. `Alice.folder` and `alice.folder`). When that
+happens, the lookup above returns whichever claim is currently stored for
+that canonical name, and every colliding claim is recorded in
+`folder_name_collisions` (`name_canonical`, `owner`, `name`,
+`first_seen_at`) so operators can see and resolve the ambiguity; no row is
+ever dropped to enforce uniqueness.
+
 ## `GET /folders`
 
 Keyset-paginated list of folders ordered by `claimed_at` (ascending, ties broken by owner).
@@ -296,9 +318,15 @@ curl 'localhost:3000/folders?limit=2'
       "updatedAt": "2026-11-09T22:23:07.000Z"
     }
   ],
-  "nextCursor": "djE6Y2xhaW1lZF9hdDoyMDI2LTExLTA5VDIyOjIyOjI3LjAwMFo6R0FQQU1UVFZIQjdSWjVEUUhFSU5aTjNHUVlSQ1hYV05DUU5RU1k1WUFVNktSUVVZWDJRSlQyQ00"
+  "nextCursor": "djE6Y2xhaW1lZF9hdDoyMDI2LTExLTA5VDIyOjIyOjI3LjAwMFo6R0FQQU1UVFZIQjdSWjVEUUhFSU5aTjNHUVlSQ1hYV05DUU5RU1k1WUFVNktSUVVZWDJRSlQyQ00",
+  "total": { "value": 1284, "exact": true }
 }
 ```
+
+`total` is `{ "value": number, "exact": boolean }` and counts all pages, excluding hidden
+folders. Unfiltered totals are exact (`exact: true`), read from a counter maintained in the
+same transaction as the data. Filtered totals are Postgres planner estimates
+(`exact: false`): use them for display, not to compute the last page.
 
 Pass `nextCursor` back as `cursor` to get the next page; `nextCursor` is `null` on the last
 page. Cursors are opaque and versioned: a tampered, malformed, or wrong-`order` cursor
@@ -464,6 +492,80 @@ Request body: the manifest object itself.
 
 Errors: `400` malformed JSON, `422` schema violations.
 
+### Asset checks
+
+Schema validation alone is not enough: a manifest can be well-formed while pointing at
+CIDs that were never uploaded, have been garbage-collected, are denylisted, or are of the
+wrong type for the field that references them. After the schema passes, every CID
+referenced anywhere in the manifest is checked against the local Kubo node:
+
+- **Pinned / retrievable** — the CID must be pinned locally, or retrievable from the
+  network within `MANIFEST_CID_TIMEOUT_MS`. Unpinned, missing or timed-out CIDs fail.
+- **Not denylisted** — CIDs on the [CID denylist](#takedowns-and-the-cid-denylist) fail.
+- **Allowed type** — the content's sniffed media type must be allowed for the field that
+  references it (e.g. an `image` item must resolve to an image, a `pdf` item to a PDF).
+
+When any asset check fails, the response is `422` with the same envelope as schema
+violations, plus a per-asset `assets` report. Each entry carries a stable `code` so the
+frontend can block minting and explain the problem:
+
+```json
+{
+  "error": "Manifest validation failed",
+  "valid": false,
+  "schemaVersion": 1,
+  "errors": [
+    { "path": "/items/1/cid", "message": "CID is not pinned or retrievable", "code": "CID_NOT_RETRIEVABLE" }
+  ],
+  "assets": [
+    {
+      "path": "/items/0/cid",
+      "cid": "bafkreiacuprjr4kth5rfldcy4tdq5xfltl22kdlc3es72u4qsqqcb6ypxa",
+      "field": "image",
+      "ok": true,
+      "pinned": true,
+      "retrievable": true,
+      "denylisted": false,
+      "contentType": "image/png"
+    },
+    {
+      "path": "/items/1/cid",
+      "cid": "bafkreifwfa7v77kn2om36djjtqiwqykldpady3ytsfbqkqgcrfilhjqtnu",
+      "field": "image",
+      "ok": false,
+      "pinned": false,
+      "retrievable": false,
+      "denylisted": false,
+      "contentType": null,
+      "code": "CID_NOT_RETRIEVABLE"
+    }
+  ],
+  "requestId": "…"
+}
+```
+
+Stable asset error codes:
+
+| Code                    | Meaning                                                                 |
+| ----------------------- | ----------------------------------------------------------------------- |
+| `CID_INVALID`           | The CID is not a valid CIDv0/CIDv1 string.                              |
+| `CID_NOT_PINNED`        | The CID is not pinned on the local node.                                |
+| `CID_NOT_RETRIEVABLE`   | The CID could not be retrieved within `MANIFEST_CID_TIMEOUT_MS`.        |
+| `CID_DENYLISTED`        | The CID is on the denylist.                                             |
+| `CID_TYPE_NOT_ALLOWED`  | The content type is not allowed for the field referencing the CID.      |
+
+`assets` is present whenever the manifest references at least one CID; each entry is
+reported regardless of outcome, with `ok: false` and a `code` when the check failed.
+
+### GC grace period
+
+A successful validation protects the manifest CID and every CID it references from
+garbage collection for `MANIFEST_GC_GRACE_MS` (default 24 h). The protection is recorded
+when validation succeeds and refreshed on each successful validation, so a mint shortly
+after validation cannot race with GC. After the grace period the CIDs are eligible for
+collection again unless they are referenced by an indexed portfolio or template.
+=======
+
 ### Schema versioning
 
 `schemaVersion` is a required integer field. The policy for evolving it:
@@ -475,6 +577,10 @@ Errors: `400` malformed JSON, `422` schema violations.
   versions stay published and validated so existing on-chain manifests keep rendering.
 - The API validates against the version declared in the manifest; an unknown
   `schemaVersion` is a `422` with `path: "/schemaVersion"`.
+
+## `GET /ipfs/:cid`
+
+Fetch the root object for a CID referenced by a visible portfolio. The same access checks apply to subpaths.
 
 ## `GET /ipfs/:cid/*`
 
@@ -610,10 +716,10 @@ and archival is not announced by contract events, so the indexer periodically qu
 
 Every folder, portfolio and template response includes an `archival` object:
 
-| Field             | Meaning                                                                                                                       |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `liveUntilLedger` | The ledger at which the entity's storage entry expires, or `null` if it hasn't been checked yet.                              |
-| `archived`        | `true` when the entry is no longer live (its TTL has passed or the key is missing on-chain).                                  |
+| Field             | Meaning                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------ |
+| `liveUntilLedger` | The ledger at which the entity's storage entry expires, or `null` if it hasn't been checked yet. |
+| `archived`        | `true` when the entry is no longer live (its TTL has passed or the key is missing on-chain).     |
 
 An archived entry must be restored (via `RestoreFootprint`) before the contract can read
 or write it, so treat `archived: true` as "not currently usable on-chain" even though the
@@ -670,3 +776,59 @@ uses a separate cursor. To stay within provider quotas:
 - Recently active entities are checked first; entities whose TTL is far from expiry are
   refreshed less often.
 - If the RPC returns a rate-limit error the poll backs off and retries on the next interval.
+
+
+---
+
+## Sparse Fieldsets & Related-Resource Expansion
+
+Read endpoints for `folders`, `portfolios`, and `templates` support optional `fields=` and `include=` query parameters.
+
+### `fields=`
+Comma-separated list of top-level fields to return. Unknown fields return `400 Bad Request` with the resource's allowed field list in the error message and `details.allowedFields`.
+
+Allowed fields per resource:
+- **folder**: `owner`, `name`, `templateId`, `claimedAt`, `updatedAt`, `moderation`
+- **portfolio**: `tokenId`, `owner`, `templateId`, `ipfsCid`, `ipfsCidRaw`, `cidValid`, `mintedAt`, `updatedAt`
+- **template**: `id`, `metadataUri`, `creator`, `registeredAt`
+
+### `include=`
+Comma-separated list of directly related resources to expand inline (maximum depth 1; nested paths like `template.folders` are rejected with `400 Bad Request`). Related rows are resolved in batches using `WHERE ... = ANY($1)` (never N+1).
+
+Allowed includes per resource:
+- **folder**: `template`, `portfolio`
+- **portfolio**: `template`, `folder`
+- **template**: `folders`, `portfolios`
+
+### Caching & ETags
+The effective `fields` and `include` parameters are folded into the `ETag` hash (`resourceEtag` / `collectionEtag`), so conditional `GET` requests with different fieldsets or expansions never collide in cache.
+
+---
+
+## Streaming Exports (`GET /exports/:resource`)
+
+Stream large datasets without buffering the entire result set in memory.
+
+- **Supported resources**: `folders`, `portfolios`, `templates`
+- **Content negotiation (`Accept`)**:
+  - `application/x-ndjson` (default when `Accept` is omitted or `*/*`) — newline-delimited JSON objects
+  - `text/csv` — RFC 4180 CSV with header row
+  - Any other `Accept` type returns `406 Not Acceptable`
+- **Snapshot consistency**: Reads execute inside a `REPEATABLE READ READ ONLY` PostgreSQL transaction using a server-side `NO SCROLL` cursor (`DECLARE ... CURSOR` / `FETCH`), and emit `X-Indexed-Ledger` (header and trailer) reflecting the exact snapshot ledger.
+- **Backpressure & abort**: Rows are streamed through `stream.pipeline` with backpressure. Disconnecting mid-stream aborts the cursor, rolls back the transaction, and releases the DB connection.
+- **Concurrency limit**: Each client is limited to **1** concurrent export; additional simultaneous requests return `429 Too Many Requests` with `Retry-After`.
+
+---
+
+## Pagination Cursor Opacity
+
+Keyset pagination cursors are **opaque** tokens formatted as:
+
+```text
+v1.<base64url-payload>.<truncated-hmac-sha256>
+```
+
+- Clients must treat cursors as opaque strings and never construct, parse, or modify them.
+- Each cursor is cryptographically signed with HMAC-SHA256 using `CURSOR_SECRET` (with seamless key rotation via `CURSOR_SECRET_PREVIOUS`).
+- Each cursor is bound to its listing scope `(resource, sort, filters)` and cannot be replayed across different endpoints, sort orders, or filter combinations.
+- Any version mismatch, MAC failure, malformed payload, or scope mismatch returns `400 Bad Request` with `code: "invalid_cursor"`.

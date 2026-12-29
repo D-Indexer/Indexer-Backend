@@ -1,16 +1,19 @@
-import { Request } from 'express';
-import { upload } from '../controllers/upload.controller';
-import { invokeHandler, mockResponse } from './testUtils';
-import { pinFile } from '../services/ipfs';
-import { sniffContentType } from '../validation/fileType';
-import { sanitiseFilename } from '../services/filename';
-import {
-  createResumableUpload,
-  patchResumableUpload,
-  headResumableUpload,
-  completeResumableUpload,
-} from '../services/resumableUpload';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import express, { type Express, type Request } from 'express';
+import request from 'supertest';
+import { getEnv } from '../config/env';
+import { createResumableUploadController } from '../controllers/resumableUpload.controller';
+import { upload, uploadBundle } from '../controllers/upload.controller';
+import { errorHandler } from '../middleware/errorHandler';
+import { createUploadRoutes } from '../routes/upload.routes';
 import { isCidDenylisted } from '../services/cidDenylist';
+import { sanitiseFilename } from '../services/filename';
+import { pinFile } from '../services/ipfs';
+import { createResumableUploads } from '../services/resumableUpload';
+import { sniffContentType } from '../validation/fileType';
+import { invokeHandler, mockResponse, waitFor } from './testUtils';
 
 jest.mock('../services/ipfs', () => ({
   pinFile: jest.fn(),
@@ -18,70 +21,50 @@ jest.mock('../services/ipfs', () => ({
 jest.mock('../services/imageSanitize', () => ({
   sanitizeImage: jest.fn(async (buffer: Buffer) => buffer),
 }));
-jest.mock('../db/client', () => ({
-  __esModule: true,
-  default: { query: jest.fn().mockResolvedValue({ rows: [] }) },
-}));
-
-jest.mock('../services/resumableUpload', () => ({
-  createResumableUpload: jest.fn(),
-  patchResumableUpload: jest.fn(),
-  headResumableUpload: jest.fn(),
-  completeResumableUpload: jest.fn(),
-}));
-
 jest.mock('../services/cidDenylist', () => ({
   isCidDenylisted: jest.fn(),
 }));
 
 const mockPin = pinFile as jest.Mock;
-const mockCreate = createResumableUpload as jest.Mock;
-const mockPatch = patchResumableUpload as jest.Mock;
-const mockHead = headResumableUpload as jest.Mock;
-const mockComplete = completeResumableUpload as jest.Mock;
 const mockDenylisted = isCidDenylisted as jest.Mock;
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]);
 
 describe('upload semaphore', () => {
-  const ORIGINAL = process.env.UPLOAD_MAX_CONCURRENT;
-
-  beforeAll(() => {
-    process.env.UPLOAD_MAX_CONCURRENT = '2';
-  });
-
-  afterAll(() => {
-    if (ORIGINAL === undefined) delete process.env.UPLOAD_MAX_CONCURRENT;
-    else process.env.UPLOAD_MAX_CONCURRENT = ORIGINAL;
-  });
-
-  afterEach(() => jest.clearAllMocks());
-
   it('rejects the third concurrent upload with 503 and Retry-After', async () => {
     let release: (cid: string) => void = () => undefined;
     const gate = new Promise<string>((resolve) => {
       release = resolve;
     });
-    mockPin.mockReturnValue(gate);
+    const pin = jest.fn(() => gate);
+    const app = express();
+    app.use(
+      createUploadRoutes({
+        ipfs: { pinFile: pin, pinBundle: jest.fn() },
+        isCidDenylisted: async () => false,
+        limits: getEnv,
+        maxConcurrent: 2,
+      })
+    );
+    const server = app.listen(0, '127.0.0.1');
+    try {
+      const send = () =>
+        request(server).post('/').attach('file', PNG, { filename: 'test.png', contentType: 'image/png' });
 
-    const makeReq = () =>
-      ({
-        file: { buffer: PNG, originalname: 'test.png', mimetype: 'image/png', size: PNG.length },
-      }) as unknown as Request;
+      const accepted = Promise.all([send(), send()]);
+      await waitFor(() => pin.mock.calls.length === 2);
 
-    const first = invokeHandler(upload, makeReq(), mockResponse());
-    const second = invokeHandler(upload, makeReq(), mockResponse());
+      const third = await send();
+      expect(third.status).toBe(503);
+      expect(third.headers['retry-after']).toBe('1');
 
-    // Give the first two requests a chance to acquire their slots.
-    await new Promise((r) => setImmediate(r));
+      release('QmDone');
+      expect((await accepted).map((res) => res.body)).toEqual([{ cid: 'QmDone' }, { cid: 'QmDone' }]);
 
-    const thirdRes = mockResponse();
-    const third = await invokeHandler(upload, makeReq(), thirdRes);
-
-    expect(third.next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 503 }));
-    expect(thirdRes.setHeader).toHaveBeenCalledWith('Retry-After', expect.any(String));
-
-    release('QmDone');
-    await Promise.all([first, second]);
+      // The slots are free again.
+      expect((await send()).status).toBe(200);
+    } finally {
+      server.close();
+    }
   });
 });
 
@@ -134,7 +117,7 @@ function craftPdf(body: string, opts: { encrypted?: boolean } = {}): Buffer {
     parts.push('1 0 obj\n<< /Filter /Standard /V 1 /R 2 >>\nendobj\n');
   }
   parts.push(body);
-  parts.push('\ntrailer\n<< /Root 2 0 R >>\n%%EOF\n');
+  parts.push(`\ntrailer\n<< /Root 2 0 R ${opts.encrypted ? '/Encrypt 1 0 R ' : ''}>>\n%%EOF\n`);
   return Buffer.from(parts.join(''));
 }
 
@@ -182,16 +165,17 @@ describe('upload controller', () => {
     const { next } = await invokeHandler(upload, req, res);
 
     expect(next).not.toHaveBeenCalled();
-    const passedName = mockPin.mock.calls[0][1] as string;
+    const passedName = mockPin.mock.calls[0]?.[1] as string;
     expect(passedName).toBe(expected);
     expect(passedName).toMatch(/^[A-Za-z0-9._-]{1,100}$/);
     expect(passedName).not.toContain('/');
     expect(passedName).not.toContain('\\');
+    // eslint-disable-next-line no-control-regex -- control characters are the point
     expect(passedName).not.toMatch(/[\u0000-\u001f\u202a-\u202e]/);
   });
 
   it('rejects re-upload of denylisted content', async () => {
-    mockDenylisted.mockResolvedValue(true);
+    mockDenylisted.mockResolvedValueOnce(true);
     const req = {
       file: { buffer: PNG, originalname: 'test.png', mimetype: 'image/png', size: PNG.length },
     } as unknown as Request;
@@ -204,7 +188,8 @@ describe('upload controller', () => {
   });
 
   it('flags contentRemoved when the pinned CID is denylisted', async () => {
-    mockDenylisted.mockResolvedValue(false);
+    // Not known before pinning, then found under the CID Kubo returned.
+    mockDenylisted.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     mockPin.mockResolvedValue('QmTestCID');
     const req = {
       file: { buffer: PNG, originalname: 'test.png', mimetype: 'image/png', size: PNG.length },
@@ -213,7 +198,7 @@ describe('upload controller', () => {
 
     await invokeHandler(upload, req, res);
 
-    expect(res.json).toHaveBeenCalledWith({ cid: 'QmTestCID', contentRemoved: false });
+    expect(res.json).toHaveBeenCalledWith({ cid: 'QmTestCID', contentRemoved: true });
   });
 
   it('rejects unsupported file types', async () => {
@@ -299,7 +284,9 @@ describe('upload controller', () => {
 
       const { next } = await invokeHandler(upload, req);
 
-      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+      expect(next).toHaveBeenCalledWith(
+        expect.objectContaining({ statusCode: 400, message: expect.stringMatching(/^PDF contains/) })
+      );
       expect(mockPin).not.toHaveBeenCalled();
     });
 
@@ -311,7 +298,9 @@ describe('upload controller', () => {
 
       const { next } = await invokeHandler(upload, req);
 
-      expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+      expect(next).toHaveBeenCalledWith(
+        expect.objectContaining({ statusCode: 400, message: 'Encrypted PDFs are not allowed' })
+      );
       expect(mockPin).not.toHaveBeenCalled();
     });
 
@@ -364,135 +353,129 @@ describe('sanitiseFilename', () => {
 
   it('never returns path separators or control characters', () => {
     const result = sanitiseFilename('..\\..\\a\u0000\r\n\u202E' + 'x'.repeat(2000));
+    // eslint-disable-next-line no-control-regex -- control characters are the point
     expect(result).not.toMatch(/[/\\\u0000-\u001f\u202a-\u202e]/);
     expect(result.length).toBeLessThanOrEqual(100);
   });
 });
 
 describe('resumable upload protocol', () => {
-  const CHUNK_A = PNG;
-  const CHUNK_B = Buffer.from('second-half-of-file');
-  const FULL = Buffer.concat([CHUNK_A, CHUNK_B]);
+  const FULL = Buffer.concat([PNG, Buffer.from('second-half-of-file')]);
   const CID = 'QmResumableCID';
+  const pin = jest.fn<Promise<string>, [Buffer, string?]>();
+  const denylisted = jest.fn<Promise<boolean>, [string]>();
+  let dir: string;
+  let app: Express;
 
-  afterEach(() => jest.clearAllMocks());
+  beforeEach(async () => {
+    pin.mockReset().mockResolvedValue(CID);
+    denylisted.mockReset().mockResolvedValue(false);
+    dir = await mkdtemp(join(tmpdir(), 'resumable-'));
+    const deps = { ipfs: { pinFile: pin, pinBundle: jest.fn() }, isCidDenylisted: denylisted };
+    const uploads = createResumableUploadController(
+      createResumableUploads({ ...deps, dir, ttlMs: 60_000, limits: getEnv() })
+    );
 
-  it('creates an upload and returns an upload id', async () => {
-    mockCreate.mockResolvedValue({ uploadId: 'up_1', offset: 0 });
-    const req = {
-      headers: { 'upload-length': String(FULL.length), 'upload-metadata': 'filename dGVzdC5wbmc=' },
-    } as unknown as Request;
-    const res = mockResponse();
+    app = express();
+    app.use('/upload', createUploadRoutes({ ...deps, limits: getEnv, maxConcurrent: 5 }));
+    const router = express.Router();
+    router.post('/', uploads.create);
+    router.head('/:id', uploads.head);
+    router.patch('/:id', uploads.patch);
+    router.post('/:id/complete', uploads.complete);
+    app.use('/uploads', router);
+    app.use(errorHandler);
+  });
 
-    const { next } = await invokeHandler(createResumableUpload, req, res);
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
 
-    expect(next).not.toHaveBeenCalled();
-    expect(res.status).toHaveBeenCalledWith(201);
-    expect(res.setHeader).toHaveBeenCalledWith('Location', expect.stringContaining('up_1'));
-    expect(res.setHeader).toHaveBeenCalledWith('Upload-Offset', '0');
+  const base64 = (value: string) => Buffer.from(value).toString('base64');
+
+  async function create(size = FULL.length): Promise<string> {
+    const res = await request(app)
+      .post('/uploads')
+      .set('Upload-Length', String(size))
+      .set('Upload-Metadata', `filename ${base64('test.png')},filetype ${base64('image/png')}`);
+    expect(res.status).toBe(201);
+    expect(res.headers['upload-offset']).toBe('0');
+    return String(res.headers['location']);
+  }
+
+  const patch = (location: string, offset: number, chunk: Buffer) =>
+    request(app)
+      .patch(location)
+      .set('Upload-Offset', String(offset))
+      .set('Content-Type', 'application/offset+octet-stream')
+      .send(chunk);
+
+  it('creates an upload and returns its location', async () => {
+    await expect(create()).resolves.toMatch(/^\/uploads\/[0-9a-f-]{36}$/);
   });
 
   it('patches a chunk and reports the new offset', async () => {
-    mockPatch.mockResolvedValue({ offset: CHUNK_A.length });
-    const req = {
-      params: { id: 'up_1' },
-      headers: { 'upload-offset': '0', 'content-type': 'application/offset+octet-stream' },
-      body: CHUNK_A,
-    } as unknown as Request;
-    const res = mockResponse();
+    const res = await patch(await create(), 0, PNG);
 
-    const { next } = await invokeHandler(patchResumableUpload, req, res);
-
-    expect(next).not.toHaveBeenCalled();
-    expect(res.status).toHaveBeenCalledWith(204);
-    expect(res.setHeader).toHaveBeenCalledWith('Upload-Offset', String(CHUNK_A.length));
+    expect(res.status).toBe(204);
+    expect(res.headers['upload-offset']).toBe(String(PNG.length));
   });
 
   it('rejects a patch whose offset does not match the stored offset', async () => {
-    mockPatch.mockRejectedValue(
-      Object.assign(new Error('Offset mismatch'), { statusCode: 409 })
-    );
-    const req = {
-      params: { id: 'up_1' },
-      headers: { 'upload-offset': '999', 'content-type': 'application/offset+octet-stream' },
-      body: CHUNK_A,
-    } as unknown as Request;
-    const res = mockResponse();
+    const location = await create();
 
-    const { next } = await invokeHandler(patchResumableUpload, req, res);
-
-    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 409 }));
+    expect((await patch(location, 999, PNG)).status).toBe(409);
+    expect((await request(app).head(location)).headers['upload-offset']).toBe('0');
   });
 
-  it('heads an upload to report the stored offset after interruption', async () => {
-    mockHead.mockResolvedValue({ offset: CHUNK_A.length, length: FULL.length });
-    const req = { params: { id: 'up_1' } } as unknown as Request;
-    const res = mockResponse();
+  it('rejects a chunk past the declared length and keeps the stored offset', async () => {
+    const location = await create(PNG.length + 1);
+    await patch(location, 0, PNG);
 
-    const { next } = await invokeHandler(headResumableUpload, req, res);
-
-    expect(next).not.toHaveBeenCalled();
-    expect(res.setHeader).toHaveBeenCalledWith('Upload-Offset', String(CHUNK_A.length));
-    expect(res.setHeader).toHaveBeenCalledWith('Upload-Length', String(FULL.length));
+    expect((await patch(location, PNG.length, Buffer.from('too long'))).status).toBe(413);
+    expect((await request(app).head(location)).headers['upload-offset']).toBe(String(PNG.length));
   });
 
   it('resumes from the stored offset after an interruption at 60%', async () => {
     const cut = Math.floor(FULL.length * 0.6);
-    const first = FULL.subarray(0, cut);
-    const rest = FULL.subarray(cut);
+    const location = await create();
+    await patch(location, 0, FULL.subarray(0, cut));
 
-    mockHead.mockResolvedValue({ offset: first.length, length: FULL.length });
-    const headReq = { params: { id: 'up_1' } } as unknown as Request;
-    const headRes = mockResponse();
-    await invokeHandler(headResumableUpload, headReq, headRes);
-    expect(headRes.setHeader).toHaveBeenCalledWith('Upload-Offset', String(first.length));
+    expect((await request(app).post(`${location}/complete`)).status).toBe(409);
 
-    mockPatch.mockResolvedValue({ offset: FULL.length });
-    const patchReq = {
-      params: { id: 'up_1' },
-      headers: { 'upload-offset': String(first.length), 'content-type': 'application/offset+octet-stream' },
-      body: rest,
-    } as unknown as Request;
-    const patchRes = mockResponse();
-    await invokeHandler(patchResumableUpload, patchReq, patchRes);
-    expect(patchRes.setHeader).toHaveBeenCalledWith('Upload-Offset', String(FULL.length));
+    const head = await request(app).head(location);
+    expect(head.headers['upload-offset']).toBe(String(cut));
+    expect(head.headers['upload-length']).toBe(String(FULL.length));
 
-    mockComplete.mockResolvedValue({ cid: CID });
-    const completeReq = { params: { id: 'up_1' } } as unknown as Request;
-    const completeRes = mockResponse();
-    const { next } = await invokeHandler(completeResumableUpload, completeReq, completeRes);
+    const rest = await patch(location, cut, FULL.subarray(cut));
+    expect(rest.headers['upload-offset']).toBe(String(FULL.length));
 
-    expect(next).not.toHaveBeenCalled();
-    expect(completeRes.json).toHaveBeenCalledWith(expect.objectContaining({ cid: CID }));
+    const done = await request(app).post(`${location}/complete`);
+    expect(done.status).toBe(200);
+    expect(done.body).toMatchObject({ cid: CID });
+    expect(pin).toHaveBeenCalledWith(FULL, 'test.png');
+    expect((await request(app).head(location)).status).toBe(404);
   });
 
-  it('produces the same CID as a single-request upload', async () => {
-    mockPin.mockResolvedValue(CID);
-    const singleReq = {
-      file: { buffer: FULL, originalname: 'test.png', mimetype: 'image/png', size: FULL.length },
-    } as unknown as Request;
-    const singleRes = mockResponse();
-    await invokeHandler(upload, singleReq, singleRes);
-    expect(singleRes.json).toHaveBeenCalledWith(expect.objectContaining({ cid: CID }));
+  it('pins the same bytes under the same name as a single-request upload', async () => {
+    await request(app)
+      .post('/upload')
+      .attach('file', FULL, { filename: 'test.png', contentType: 'image/png' });
+    const location = await create();
+    await patch(location, 0, FULL);
+    await request(app).post(`${location}/complete`);
 
-    mockComplete.mockResolvedValue({ cid: CID });
-    const completeReq = { params: { id: 'up_1' } } as unknown as Request;
-    const completeRes = mockResponse();
-    await invokeHandler(completeResumableUpload, completeReq, completeRes);
-
-    expect(completeRes.json).toHaveBeenCalledWith(expect.objectContaining({ cid: CID }));
+    expect(pin).toHaveBeenCalledTimes(2);
+    expect(pin.mock.calls[1]).toEqual(pin.mock.calls[0]);
   });
 
   it('rejects completion of a denylisted upload', async () => {
-    mockComplete.mockRejectedValue(
-      Object.assign(new Error('Content unavailable for legal reasons'), { statusCode: 451 })
-    );
-    const req = { params: { id: 'up_1' } } as unknown as Request;
-    const res = mockResponse();
+    denylisted.mockResolvedValue(true);
+    const location = await create();
+    await patch(location, 0, FULL);
 
-    const { next } = await invokeHandler(completeResumableUpload, req, res);
-
-    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 451 }));
+    expect((await request(app).post(`${location}/complete`)).status).toBe(451);
+    expect(pin).not.toHaveBeenCalled();
   });
 });
 
@@ -528,16 +511,18 @@ describe('upload bundle controller', () => {
   });
 
   it('rejects a bundle whose total size exceeds the limit', async () => {
-    const big = Buffer.alloc(6 * 1024 * 1024, 0x89);
+    const size = getEnv().UPLOAD_BUNDLE_MAX_BYTES / 2 + 1;
     const files = [
-      { buffer: big, originalname: 'a.png', mimetype: 'image/png', size: big.length },
-      { buffer: big, originalname: 'b.png', mimetype: 'image/png', size: big.length },
+      { buffer: PNG, originalname: 'a.png', mimetype: 'image/png', size },
+      { buffer: PNG, originalname: 'b.png', mimetype: 'image/png', size },
     ];
     const req = { files, body: { manifest: '{}' } } as unknown as Request;
 
     const { next } = await invokeHandler(uploadBundle, req);
 
-    expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }));
+    expect(next).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: 400, message: expect.stringMatching(/at most \d+ bytes/) })
+    );
     expect(mockPin).not.toHaveBeenCalled();
   });
 
