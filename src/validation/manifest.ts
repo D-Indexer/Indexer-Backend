@@ -309,9 +309,22 @@ export const SCHEMA_VERSION_POLICY = {
 /** Schema versions this service can validate. */
 export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = SCHEMA_VERSION_POLICY.supported;
 
-/** From src/validation the schemas are two levels up; from a bundle in dist/ or dist/indexer/ one or two. */
-const SCHEMA_DIR =
-  [join(__dirname, '..', 'schemas'), join(__dirname, '..', '..', 'schemas')].find(existsSync) ?? 'schemas';
+/**
+ * Schema files live in `<repo>/schemas` in source and in `/app/schemas` in the
+ * bundled Docker image (`__dirname` is `dist/` there). Check the likely roots
+ * so validation works in both layouts.
+ */
+function resolveSchemaDir(): string {
+  const candidates = [
+    join(__dirname, '..', '..', 'schemas'),
+    join(__dirname, '..', 'schemas'),
+    join(process.cwd(), 'schemas'),
+  ];
+  const found = candidates.find((dir) => existsSync(dir));
+  return found ?? candidates[0];
+}
+
+const SCHEMA_DIR = resolveSchemaDir();
 
 const ajv = new Ajv2020({
   allErrors: true,

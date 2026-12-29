@@ -17,7 +17,8 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json package-lock.json tsconfig.json ./
 COPY src ./src
-COPY scripts/build.mjs ./scripts/build.mjs
+COPY scripts ./scripts
+COPY schemas ./schemas
 RUN npm run build
 
 # Prune the dependency tree down to production-only packages so the runtime
@@ -36,6 +37,7 @@ RUN apt-get update \
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY package.json package-lock.json ./
 COPY --from=build /app/dist ./dist
+COPY schemas ./schemas
 COPY database ./database
 COPY schemas ./schemas
 COPY deploy/entrypoint.sh /usr/local/bin/entrypoint.sh

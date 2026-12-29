@@ -1,49 +1,52 @@
-// Bundles each entrypoint into dist/ as a single CommonJS file with a source map.
-// Packages stay external: they are installed next to dist/, and sharp is native.
-import { readFile, rm } from 'node:fs/promises';
-import { resolve } from 'node:path';
-import { build } from 'esbuild';
-
-const ENTRYPOINTS = {
-  server: 'src/server.ts',
-  'indexer/main': 'src/indexer/main.ts',
-  'indexer/cli': 'src/indexer/cli.ts',
-  'db/migrate': 'src/db/migrate.ts',
-};
-
+#!/usr/bin/env node
+/* global process, console */
 /**
- * `require.main === module` is true for every module of a bundle, so a module
- * that is both a CLI and a library (db/migrate.ts) would run when imported.
- * Only keep the check in the bundle's own entrypoint.
+ * Production bundler.
+ *
+ * Bundles the three Node entrypoints with esbuild so the release image only
+ * needs `dist/` plus production dependencies. Packages stay external because
+ * they are installed in the runtime image (`npm ci --omit=dev`), which keeps
+ * native addons such as `sharp` and `pg` working.
  */
-const onlyEntrypointIsMain = (entry) => ({
-  name: 'only-entrypoint-is-main',
-  setup({ onLoad }) {
-    onLoad({ filter: /[\\/]src[\\/].*\.ts$/ }, async ({ path }) => {
-      const contents = await readFile(path, 'utf8');
-      const isEntry = resolve(path) === entry;
-      return {
-        contents: isEntry ? contents : contents.replaceAll('require.main === module', 'false'),
-        loader: 'ts',
-      };
-    });
-  },
-});
+import { build } from 'esbuild';
+import { access, rm } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-await rm('dist', { recursive: true, force: true });
-await Promise.all(
-  Object.entries(ENTRYPOINTS).map(([name, file]) =>
-    build({
-      entryPoints: { [name]: file },
-      outdir: 'dist',
-      bundle: true,
-      packages: 'external',
-      platform: 'node',
-      target: 'node22',
-      format: 'cjs',
-      sourcemap: true,
-      logLevel: 'info',
-      plugins: [onlyEntrypointIsMain(resolve(file))],
-    })
-  )
-);
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, '..');
+
+export const ENTRY_POINTS = ['src/server.ts', 'src/indexer/main.ts', 'src/indexer/cli.ts'];
+
+export const EXPECTED_OUTPUTS = ['dist/server.js', 'dist/indexer/main.js', 'dist/indexer/cli.js'];
+
+export async function buildBundle() {
+  const outdir = resolve(repoRoot, 'dist');
+  await rm(outdir, { recursive: true, force: true });
+
+  await build({
+    absWorkingDir: repoRoot,
+    entryPoints: ENTRY_POINTS,
+    outbase: 'src',
+    outdir,
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    // package.json has no "type": "module", so the emitted files are CommonJS.
+    format: 'cjs',
+    packages: 'external',
+    sourcemap: true,
+    logLevel: 'info',
+  });
+
+  for (const output of EXPECTED_OUTPUTS) {
+    await access(resolve(repoRoot, output));
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  buildBundle().catch((err) => {
+    console.error('Build failed:', err);
+    process.exit(1);
+  });
+}
