@@ -127,6 +127,12 @@ export const envVarMeta = {
     description: 'Comma-separated list of allowed CORS origins, or * to allow all. Required in production.',
     example: 'https://app.example.com',
   },
+  CONTENT_ORIGIN: {
+    description:
+      'Isolated origin (scheme + host) that serves user-uploaded content under /ipfs. ' +
+      'Requests for /ipfs on any other host are redirected here. Required in production.',
+    example: 'https://content.example.org',
+  },
   REQUEST_BODY_LIMIT: {
     description: 'Maximum accepted request body size (express body-parser syntax).',
     default: '1mb',
@@ -487,6 +493,9 @@ export const envSchema = z
       .string()
       .optional()
       .transform((value) => value),
+    CONTENT_ORIGIN: z
+      .union([z.literal('').transform(() => undefined), z.string().url('CONTENT_ORIGIN must be a valid URL')])
+      .optional(),
     REQUEST_BODY_LIMIT: z.string().default('1mb'),
     STELLAR_RPC_RPS: z.coerce.number().positive().default(10),
     STELLAR_RPC_BURST: z.coerce.number().int().positive().default(1),
@@ -574,6 +583,15 @@ export const envSchema = z
         code: z.ZodIssueCode.custom,
         path: ['CORS_ORIGIN'],
         message: 'CORS_ORIGIN is required in production (comma-separated origins, or * to allow all)',
+      });
+    }
+
+    if (env.NODE_ENV === 'production' && !env.CONTENT_ORIGIN) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['CONTENT_ORIGIN'],
+        message:
+          'CONTENT_ORIGIN is required in production (isolated origin that serves /ipfs content)',
       });
     }
 
