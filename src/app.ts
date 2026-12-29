@@ -1,3 +1,4 @@
+import { bodyGuard, jsonBodyErrorHandler, verifyJsonBody } from './middleware/bodyGuard';
 import express, { type Express, type RequestHandler } from 'express';
 import cors from 'cors';
 import type { Pool } from 'pg';
@@ -125,8 +126,13 @@ export function createApp(deps: AppDependencies): Express {
   app.use(lifecycle.middleware);
   app.use(securityHeaders);
   app.use(cors({ origin: corsOrigin(env) }));
-  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT }));
-  app.use(networkMiddleware(env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE));
+  // #366 – reject oversized nesting and prototype-polluting keys before any
+  // Zod/recursive validator sees the body, and flatten polluted query strings.
+  app.use(express.json({ limit: env.REQUEST_BODY_LIMIT, verify: verifyJsonBody }));
+  app.use(jsonBodyErrorHandler);
+  app.use(bodyGuard);
+  const defaultNetworkPassphrase = env.API_NETWORK_DEFAULT || env.STELLAR_NETWORK_PASSPHRASE;
+  app.use(networkMiddleware(defaultNetworkPassphrase));
 
   // Probes are mounted before load shedding: a busy pod must not look dead.
   app.use('/health', createHealthRoutes({ db, ipfs: services.ipfs, lifecycle, env }));

@@ -1,146 +1,252 @@
-import express, { type NextFunction, type Request, type Response } from 'express';
-import request from 'supertest';
+import http, { Server } from 'node:http';
+import express, { ErrorRequestHandler } from 'express';
 import {
-  jsonBodyGuard,
   MAX_JSON_DEPTH,
-  queryPollutionGuard,
-  safeJsonReviver,
-  validateJsonStructure,
+  bodyGuard,
+  createBodyGuard,
+  findUnsafeJsonText,
+  findUnsafeValue,
+  jsonBodyErrorHandler,
+  normalizeQueryString,
+  verifyJsonBody,
 } from '../middleware/bodyGuard';
-import { HttpError } from '../http/errors';
 
-function buildTestApp(queryOptions?: Parameters<typeof queryPollutionGuard>[0]) {
+function makeApp() {
   const app = express();
-  app.use(express.json({ reviver: safeJsonReviver }));
-  app.use(jsonBodyGuard());
-  app.use(queryPollutionGuard(queryOptions));
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '1mb', verify: verifyJsonBody }));
+  app.use(jsonBodyErrorHandler);
+  app.use(bodyGuard);
 
   app.post('/echo', (req, res) => {
-    res.status(200).json({ body: req.body });
+    res.json({ ok: true, keys: Object.keys(req.body ?? {}) });
   });
-  app.get('/search', (req, res) => {
-    res.status(200).json({ query: req.query });
-  });
-
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-    if (err instanceof HttpError) {
-      res.status(err.statusCode).json({ error: err.message });
-      return;
-    }
-    const status = typeof (err as { status?: number })?.status === 'number'
-      ? (err as { status: number }).status
-      : 500;
-    res.status(status).json({ error: err instanceof Error ? err.message : 'Internal error' });
+  app.get('/query', (req, res) => {
+    res.json({
+      query: req.query,
+      nullPrototype: Object.getPrototypeOf(req.query) === null,
+    });
   });
 
+  const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
+    const status =
+      typeof err === 'object' && err !== null && 'statusCode' in err && typeof err.statusCode === 'number'
+        ? err.statusCode
+        : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+  };
+  app.use(errorHandler);
   return app;
 }
 
-function buildNestedObject(depth: number): Record<string, unknown> {
-  let obj: Record<string, unknown> = { leaf: true };
-  for (let i = 1; i < depth; i++) {
-    obj = { nested: obj };
-  }
-  return obj;
+interface TestResponse {
+  status: number;
+  body: Record<string, unknown>;
 }
 
-function buildNestedArray(depth: number): unknown {
-  let arr: unknown = 'leaf';
-  for (let i = 0; i < depth; i++) {
-    arr = [arr];
-  }
-  return arr;
+let server: Server;
+let baseUrl: string;
+
+async function send(path: string, body?: string): Promise<TestResponse> {
+  return new Promise<TestResponse>((resolve, reject) => {
+    const req = http.request(
+      `${baseUrl}${path}`,
+      {
+        method: body === undefined ? 'GET' : 'POST',
+        headers:
+          body === undefined
+            ? {}
+            : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+      },
+      (res) => {
+        let data = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          data += chunk;
+        });
+        res.on('end', () => {
+          let parsed: unknown = {};
+          try {
+            parsed = JSON.parse(data) as unknown;
+          } catch {
+            // Keep the raw text for non-JSON responses.
+            parsed = { text: data };
+          }
+          resolve({ status: res.statusCode ?? 0, body: parsed as Record<string, unknown> });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
 }
 
-describe('bodyGuard & queryPollutionGuard (#366)', () => {
-  it('rejects JSON nesting depth > 32 and allows depth <= 32', async () => {
-    const app = buildTestApp();
+function deepJson(depth: number): string {
+  return '{"a":'.repeat(depth) + '1' + '}'.repeat(depth);
+}
 
-    const okRes = await request(app)
-      .post('/echo')
-      .send(buildNestedObject(MAX_JSON_DEPTH));
-    expect(okRes.status).toBe(200);
+function isPolluted(): boolean {
+  const prototype = Object.prototype as Record<string, unknown>;
+  return prototype['polluted'] !== undefined || ({} as Record<string, unknown>)['polluted'] !== undefined;
+}
 
-    const tooDeepObj = await request(app)
-      .post('/echo')
-      .send(buildNestedObject(MAX_JSON_DEPTH + 1));
-    expect(tooDeepObj.status).toBe(400);
-    expect(tooDeepObj.body.error).toMatch(/nesting depth/i);
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = state;
+    value = Math.imul(value ^ (value >>> 15), value | 1);
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
-    const tooDeepArr = await request(app)
-      .post('/echo')
-      .send({ data: buildNestedArray(MAX_JSON_DEPTH + 1) });
-    expect(tooDeepArr.status).toBe(400);
-  });
-
-  it('rejects __proto__, constructor, and prototype keys in JSON bodies', async () => {
-    const app = buildTestApp();
-
-    const payloads = [
-      '{"__proto__":{"polluted":true}}',
-      '{"nested":{"constructor":{"prototype":{"polluted":true}}}}',
-      '{"prototype":{"admin":true}}',
-      '[{"a":{"__proto__":{"x":1}}}]',
-    ];
-
-    for (const raw of payloads) {
-      const res = await request(app)
-        .post('/echo')
-        .set('Content-Type', 'application/json')
-        .send(raw);
-      expect(res.status).toBe(400);
-      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-      expect(({} as Record<string, unknown>).admin).toBeUndefined();
-    }
-  });
-
-  it('survives fuzz payloads with Object.prototype frozen', () => {
-    // Freeze a fresh prototype check & verify Object.prototype is never mutated
-    const beforeKeys = Object.getOwnPropertyNames(Object.prototype);
+describe('body and query parsing guard', () => {
+  beforeAll(async () => {
+    // Jest gives every test file its own realm, so freezing here cannot affect
+    // other suites. Any prototype write performed by a request then throws.
     Object.freeze(Object.prototype);
-
-    const fuzzPayloads = [
-      '{"__proto__":{"isAdmin":true}}',
-      '{"a":{"b":{"constructor":{"prototype":{"pwned":1}}}}}',
-      '{"x":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}',
-      JSON.stringify(buildNestedObject(40)),
-    ];
-
-    for (const payload of fuzzPayloads) {
-      expect(() => {
-        const parsed = JSON.parse(payload, safeJsonReviver);
-        validateJsonStructure(parsed, MAX_JSON_DEPTH, 1);
-      }).toThrow(HttpError);
+    server = http.createServer(makeApp());
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('Failed to bind the test server');
     }
-
-    expect(Object.getOwnPropertyNames(Object.prototype)).toEqual(beforeKeys);
+    baseUrl = `http://127.0.0.1:${address.port}`;
   });
 
-  it('rejects duplicated query parameters by default (HPP guard)', async () => {
-    const app = buildTestApp({ mode: 'reject', allowArrayParams: ['tag'] });
-
-    const dup = await request(app).get('/search?limit=10&limit=9999');
-    expect(dup.status).toBe(400);
-    expect(dup.body.error).toMatch(/Duplicate query parameter/i);
-
-    const allowed = await request(app).get('/search?tag=a&tag=b');
-    expect(allowed.status).toBe(200);
-    expect(allowed.body.query.tag).toEqual(['a', 'b']);
+  afterAll(async () => {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err === undefined ? resolve() : reject(err)));
+    });
   });
 
-  it('supports first-wins normalization mode for duplicated query parameters', async () => {
-    const app = buildTestApp({ mode: 'first' });
+  it('rejects 10,000-level nesting with 400 instead of overflowing the stack', async () => {
+    const res = await send('/echo', deepJson(10_000));
 
-    const res = await request(app).get('/search?limit=10&limit=9999');
-    expect(res.status).toBe(200);
-    expect(res.body.query.limit).toBe('10');
-  });
-
-  it('rejects prototype pollution attempts via query parameters', async () => {
-    const app = buildTestApp();
-
-    const res = await request(app).get('/search?constructor=evil');
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/Forbidden query parameter/i);
+    expect(isPolluted()).toBe(false);
+  });
+
+  it.each([
+    '{"__proto__":{"polluted":true},"safe":1}',
+    '{"a":{"constructor":{"prototype":{"polluted":true}}}}',
+    '[{"prototype":{"polluted":true}}]',
+    '{"a":[1,{"__proto__":{"polluted":true}}]}',
+    '{"\\u005f\\u005fproto__":{"polluted":true}}',
+    '{"a":{"constructor":{"prototype":{"polluted":true}}},"b":1}',
+  ])('rejects prototype-polluting body key %#', async (payload) => {
+    const res = await send('/echo', payload);
+
+    expect(res.status).toBe(400);
+    expect(isPolluted()).toBe(false);
+  });
+
+  it('allows forbidden-looking words when they only appear as values', async () => {
+    const res = await send('/echo', '{"note":"__proto__ constructor prototype"}');
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true, keys: ['note'] });
+  });
+
+  it('accepts nesting at the configured limit', async () => {
+    const res = await send('/echo', deepJson(MAX_JSON_DEPTH));
+
+    expect(res.status).toBe(200);
+  });
+
+  it('rejects duplicated scalar query parameters', async () => {
+    const res = await send('/query?limit=1&limit=1000');
+
+    expect(res.status).toBe(400);
+  });
+
+  it('rejects prototype-polluting query keys, including encoded ones', async () => {
+    for (const query of [
+      '?__proto__%5Bpolluted%5D=true',
+      '?constructor%5Bprototype%5D%5Bpolluted%5D=true',
+      '?%5f%5fproto%5f%5f=polluted',
+      '?a.b.__proto__.polluted=1',
+    ]) {
+      const res = await send(`/query${query}`);
+      expect(res.status).toBe(400);
+    }
+    expect(isPolluted()).toBe(false);
+  });
+
+  it('normalises benign queries to a flat null-prototype object', async () => {
+    const res = await send('/query?limit=1&topics=a&topics=b');
+
+    expect(res.status).toBe(200);
+    expect(res.body['nullPrototype']).toBe(true);
+    expect(res.body['query']).toEqual({ limit: '1', topics: ['a', 'b'] });
+  });
+
+  it('supports the first-wins policy for callers that opt into it', () => {
+    const guard = createBodyGuard({ duplicatePolicy: 'first' });
+    const req = { originalUrl: '/x?limit=1&limit=1000', body: {} } as express.Request;
+    const next = jest.fn();
+
+    guard(req, {} as express.Response, next);
+
+    expect(next).toHaveBeenCalledWith();
+    expect(req.query).toEqual({ limit: '1' });
+  });
+
+  it('finds unsafe values iteratively without recursing', () => {
+    let deep: unknown = 1;
+    for (let i = 0; i < 10_000; i++) deep = { a: deep };
+
+    expect(findUnsafeValue(deep)).toBe(`JSON nesting exceeds ${MAX_JSON_DEPTH} levels`);
+    expect(findUnsafeValue({ safe: { deeper: 1 } })).toBeNull();
+    expect(findUnsafeValue({ constructor: { prototype: {} } })).toBe('Forbidden key "constructor"');
+  });
+
+  it('scans raw JSON keys without matching forbidden words in values', () => {
+    expect(findUnsafeJsonText('{"note":"__proto__"}')).toBeNull();
+    expect(findUnsafeJsonText(JSON.stringify({ a: '{"__proto__":1}' }))).toBeNull();
+    expect(findUnsafeJsonText('{"__proto__":1}')?.message).toBe('forbidden key "__proto__"');
+    expect(findUnsafeJsonText('{"a":{"b":['.repeat(40))?.message).toBe(
+      `nesting exceeds ${MAX_JSON_DEPTH} levels`
+    );
+  });
+
+  it('normalises encoded keys and rejects duplicate scalar keys', () => {
+    expect(() => normalizeQueryString('a=1&a=2')).toThrow('Duplicate query parameter "a"');
+    expect(() => normalizeQueryString('constructor%5Bprototype%5D%5Bx%5D=1')).toThrow(
+      'Forbidden query parameter'
+    );
+    expect(normalizeQueryString('topics=a&topics=b')).toEqual({ topics: ['a', 'b'] });
+  });
+
+  it('treats verify errors as client errors', () => {
+    expect(() => verifyJsonBody({} as never, {} as never, Buffer.from('{"__proto__":1}'), 'utf8')).toThrow(
+      'Unsafe JSON: forbidden key "__proto__"'
+    );
+  });
+
+  it('fuzzes crafted bodies and queries without 500s or pollution', async () => {
+    const nextRandom = mulberry32(0x366);
+    const rawKeys = ['a', 'safe', '__proto__', 'constructor', 'prototype'];
+    const queries = ['', '?safe=1', '?limit=1&limit=1000', '?__proto__%5Bx%5D=1', '?topics=a&topics=b'];
+    const caseCount = Number.parseInt(process.env['BODY_GUARD_FUZZ_CASES'] ?? '200', 10);
+
+    for (let i = 0; i < caseCount; i++) {
+      const key = rawKeys[Math.floor(nextRandom() * rawKeys.length)] ?? 'a';
+      const depth = 1 + Math.floor(nextRandom() * (MAX_JSON_DEPTH + 6));
+      const queryIndex = Math.floor(nextRandom() * queries.length);
+      const query = queries[queryIndex] ?? '';
+      const forbidden = key !== 'a' && key !== 'safe';
+      const expectedBad =
+        forbidden || depth > MAX_JSON_DEPTH || query.startsWith('?limit') || query.startsWith('?__proto__');
+
+      const payload = '{"'.concat(key, '":').repeat(depth).concat('1', '}'.repeat(depth));
+      const res = await send(`/echo${query}`, payload);
+
+      expect([200, 400]).toContain(res.status);
+      expect(res.status).toBe(expectedBad ? 400 : 200);
+      expect(isPolluted()).toBe(false);
+    }
   });
 });
