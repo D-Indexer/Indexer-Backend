@@ -1,5 +1,4 @@
 """Guardian. Never check out, import, build, or run PR files."""
-import collections
 import json
 import os
 from pathlib import Path
@@ -164,6 +163,8 @@ def protect(before, after):
     git("merge-base", "--is-ancestor", before, after)
     bad, warnings = scan(before, after)
     if not bad:
+        if warnings:
+            print("::warning::Guardian flagged changes for manual review. See findings above.")
         return not warnings
     commits = git("rev-list", "--first-parent", before + ".." + after).decode().split()
     if not commits or rev(commits[-1] + "^1") != before or len(commits) > 50:
@@ -177,10 +178,20 @@ def protect(before, after):
             result = inverse(result, sha)
     if result == tip or scan(before, result)[0]:
         raise RuntimeError("Cannot isolate malicious commit")
-    if scan(tip, result)[0]:
-        raise RuntimeError("Inverse would restore flagged content")
-    # Only new fast-forward commits. A competing push causes rejection.
+    restored, review = scan(tip, result)
+    if restored or "antivirus incomplete" in review or any(x.startswith("scan limit") for x in review):
+        raise RuntimeError("Could not verify the inverse")
+    # Only fast-forward main. A competing push causes rejection.
+    protected = os.getenv("GITHUB_REF_PROTECTED") == "true"
+    if protected:
+        if review:
+            raise RuntimeError("Rollback needs review under branch protection")
+        staging = "refs/heads/guardian/rollback-" + result
+        git("push", "origin", result + ":" + staging)
+        status(result, "success", "Scanned Guardian inverse commit")
     git("push", "origin", result + ":refs/heads/main")
+    if protected:
+        git("push", "--force-with-lease=" + staging + ":" + result, "origin", ":" + staging)
     print("Reverted. Investigate exposure and rotate affected credentials.", result, flush=True)
     return False
 
