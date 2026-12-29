@@ -3,7 +3,7 @@ export interface Folder {
   owner: string;
   name: string;
   /** Owner's selected template (`tmpl_set` / `port_mint`), null until one is chosen. */
-  templateId: number | null;
+  templateId: string | null;
   claimedAt: Date;
   updatedAt: Date;
   /** Other live folder names that look like this one (UTS #39 skeleton match). */
@@ -12,7 +12,7 @@ export interface Folder {
 
 /** A registered template (contract event `tmpl_reg`). */
 export interface Template {
-  id: number;
+  id: string;
   metadataUri: string;
   creator: string | null;
   registeredAt: Date;
@@ -39,7 +39,7 @@ export interface ContractEvent {
 export interface Portfolio {
   /** Current owner; may change on transfer. */
   owner: string;
-  templateId: number;
+  templateId: string;
   /** Canonical CIDv1 base32, or null when the on-chain string is not a parseable CID. */
   ipfsCid: string | null;
   mintedAt: Date;

@@ -3,35 +3,15 @@ import { StrKey } from '@stellar/stellar-base';
 import { z } from 'zod';
 import networksJson from './networks.json';
 
-export type StellarNetwork = keyof typeof networksJson;
-interface NetworkProfile {
-  passphrase: string;
-  rpcUrl: string;
-  contractId: string;
-}
-const networkProfiles = Object.fromEntries(
-  Object.entries(networksJson).map(([name, profile]) => [
-    name,
-    {
-      passphrase: profile.networkPassphrase,
-      rpcUrl: profile.defaultRpcUrl,
-      contractId: profile.contractId,
-    },
-  ])
-) as Record<StellarNetwork, NetworkProfile>;
-const STELLAR_NETWORKS = Object.keys(networkProfiles) as StellarNetwork[];
-export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
-export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
-export const TESTNET_PASSPHRASE = networkProfiles.testnet.passphrase;
-const REDACTED = '[REDACTED]';
-const SECRET_FIELD = /(PASSWORD|PASS|AUTH|TOKEN|SECRET|SALT|KEY)/i;
+const REDACTED = "[REDACTED]";
+const SECRET_FIELD = /(URL|PASSWORD|PASS|AUTH|TOKEN|SECRET|SALT|KEY)/i;
 const warnedAliases = new Set<string>();
 
 function isSecretField(path: PropertyKey[]): boolean {
   return SECRET_FIELD.test(String(path[0] ?? ''));
 }
 
-function resolveSecretFiles(source: NodeJS.ProcessEnv): {
+export function resolveSecretFiles(source: NodeJS.ProcessEnv): {
   env: NodeJS.ProcessEnv;
   issues: Array<{ path: string[]; message: string }>;
 } {
@@ -238,6 +218,41 @@ export const envVarMeta = {
   },
 };
 
+export const STELLAR_NETWORKS = ['testnet', 'mainnet', 'futurenet', 'local'] as const;
+export type StellarNetwork = (typeof STELLAR_NETWORKS)[number];
+
+export interface NetworkProfile {
+  passphrase: string;
+  rpcUrl: string;
+  contractId: string;
+  /** Allow-listed contract WASM hashes (hex) for this network. */
+  wasmHashes: string[];
+}
+
+const rawNetworks = networksJson as Record<
+  string,
+  { networkPassphrase: string; defaultRpcUrl: string; contractId: string; wasmHashes?: string[] }
+>;
+
+export const networkProfiles = Object.fromEntries(
+  STELLAR_NETWORKS.map((network) => {
+    const raw = rawNetworks[network];
+    return [
+      network,
+      {
+        passphrase: raw.networkPassphrase,
+        rpcUrl: raw.defaultRpcUrl,
+        contractId: raw.contractId,
+        wasmHashes: raw.wasmHashes ?? [],
+      } satisfies NetworkProfile,
+    ];
+  })
+) as Record<StellarNetwork, NetworkProfile>;
+
+/** Deployed Folder contract on Stellar testnet (Indexer-Contract deployments/testnet.json). */
+export const TESTNET_CONTRACT_ID = networkProfiles.testnet.contractId;
+export const TESTNET_RPC_URL = networkProfiles.testnet.rpcUrl;
+export const TESTNET_PASSPHRASE = networkProfiles.testnet.passphrase;
 Object.assign(envVarMeta, {
   STELLAR_RPC_URL: {
     description: 'Soroban RPC endpoint. Deprecated alias: RPC_URL.',
@@ -513,6 +528,18 @@ export const envSchema = z
     CURSOR_SECRET_PREVIOUS: z
       .union([z.literal('').transform(() => undefined), z.string().min(16)])
       .optional(),
+    AUTH_SIGNING_KEY: z
+      .union([z.literal('').transform(() => undefined), z.string().min(32)])
+      .optional(),
+    AUTH_SIGNING_KEY_FILE: z
+      .union([z.literal('').transform(() => undefined), z.string().min(1)])
+      .optional(),
+    AUTH_CHALLENGE_TTL_SECONDS: z.coerce.number().int().positive().max(3600).default(300),
+    AUTH_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().max(86400).default(3600),
+    AUTH_ANONYMOUS_UPLOADS: z
+      .enum(['true', 'false', '1', '0'])
+      .default('true')
+      .transform((value) => value === 'true' || value === '1'),
   })
   .superRefine((env, ctx) => {
     if (!env.FOLDER_CONTRACT_ID && env.FOLDER_CONTRACT_IDS.length === 0) {
