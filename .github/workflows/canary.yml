@@ -43,7 +43,6 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write
 
 jobs:
   canary:
@@ -129,6 +128,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       issues: write
+      contents: read
       actions: read
     steps:
       - name: Checkout

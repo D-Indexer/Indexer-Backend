@@ -126,4 +126,3 @@ watch:
   - docs
   - openapi.yaml
   - generated
-</mkdocs.yml>

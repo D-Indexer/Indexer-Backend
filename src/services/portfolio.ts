@@ -1,3 +1,4 @@
+import { getEnv } from '../config/env';
 import type { Pool } from 'pg';
 import pool from '../db/client';
 import type { NftMetadata, Portfolio } from '../types';
@@ -112,7 +113,7 @@ export type PublicNftMetadata = {
 /** Builds Soroban/SEP-compatible NFT metadata from a portfolio row. */
 export function buildNftMetadata(portfolio: Portfolio, folderName?: string | null): PublicNftMetadata {
   const cid = portfolio.ipfsCid ?? null;
-  const gateway = getEnv().IPFS_GATEWAY_URL.replace(/\/+$/, '');
+  const gateway = getEnv().IPFS_GATEWAY.replace(/\/+$/, '');
   const metadata: PublicNftMetadata = {
     name: folderName ? `${folderName} #${portfolio.tokenId}` : `Portfolio #${portfolio.tokenId}`,
     description: folderName
@@ -140,12 +141,6 @@ export function portfolioCardEtag(card: PortfolioCard): string {
   return `"portfolio-${card.owner}-v${card.version}"`;
 }
 
-export async function getPortfolio(owner: string): Promise<Portfolio | null> {
-  const { rows } = await pool.query<PortfolioCardRow>(GET_PORTFOLIO_CARD_SQL, [owner]);
-  const row = rows[0];
-  return row ? mapPortfolioCard(row) : null;
-}
-
 export async function getPortfolioCard(owner: string): Promise<PortfolioCard | null> {
   const { rows } = await pool.query<PortfolioCardRow>(GET_PORTFOLIO_CARD_SQL, [owner]);
   const row = rows[0];
@@ -166,4 +161,12 @@ export async function listPortfolioCards(
 export async function rebuildPortfolioCards(): Promise<number> {
   const result = await pool.query(REBUILD_PORTFOLIO_CARDS_SQL);
   return result.rowCount ?? 0;
+}
+function normaliseLimit(limit?: number): number {
+  if (limit === undefined || limit === null || Number.isNaN(limit)) {
+    return DEFAULT_LIMIT;
+  }
+  const n = Math.floor(limit);
+  if (n <= 0) return DEFAULT_LIMIT;
+  return Math.min(n, MAX_LIMIT);
 }

@@ -283,7 +283,7 @@ services:
   ha-postgres-base: &ha-postgres-base
     image: ghcr.io/zalando/spilo-16:3.3-p1
     profiles: ['ha']
-    environment:
+    environment: &ha-postgres-env
       PGPASSWORD_SUPERUSER: ${HA_POSTGRES_PASSWORD:-folder}
       PGPASSWORD_ADMIN: ${HA_POSTGRES_PASSWORD:-folder}
       PGPASSWORD_STANDBY: ${HA_POSTGRES_PASSWORD:-folder}
@@ -306,7 +306,7 @@ services:
   ha-pg-primary:
     <<: *ha-postgres-base
     environment:
-      <<: *ha-postgres-base.environment
+      <<: *ha-postgres-env
       PATRONI_NAME: ha-pg-primary
       PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/pgdata/pgroot/data
     volumes:
@@ -325,7 +325,7 @@ services:
   ha-pg-replica:
     <<: *ha-postgres-base
     environment:
-      <<: *ha-postgres-base.environment
+      <<: *ha-postgres-env
       PATRONI_NAME: ha-pg-replica
       PATRONI_POSTGRESQL_DATA_DIR: /home/postgres/pgdata/pgroot/data
     volumes:

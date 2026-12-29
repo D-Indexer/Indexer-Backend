@@ -72,9 +72,8 @@ export function conditionalGet(
   entityEtag: string,
   lastModified: Date | null,
   req: Request,
-  res: Response
+  res: Response, env: CachePolicy = NO_CACHE
 ): boolean {
-  const env = getEnv();
   const etag = networkEtag(entityEtag, res);
   // Append: the network middleware and CORS have already added their own fields.
   res.vary('Origin');
@@ -86,7 +85,6 @@ export function conditionalGet(
   );
   res.setHeader('ETag', etag);
   if (lastModified) res.setHeader('Last-Modified', lastModified.toUTCString());
-  res.setHeader('Vary', 'Origin');
 
   const ifNoneMatch = req.header('if-none-match');
   const ifModifiedSince = req.header('if-modified-since');

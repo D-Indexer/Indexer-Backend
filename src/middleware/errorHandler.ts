@@ -1,5 +1,5 @@
 import type { ErrorRequestHandler, Request } from 'express';
-import { HttpError } from '../http/errors';
+import { HttpError, sendProblem } from '../http/errors';
 import { logger } from '../utils/logger';
 import { noopErrorReporter, type ErrorReporter } from '../utils/errorReporter';
 
@@ -91,11 +91,7 @@ export function createErrorHandler(reporter: ErrorReporter = noopErrorReporter):
     if (err instanceof HttpError) {
       for (const [name, value] of Object.entries(err.headers)) res.setHeader(name, value);
     }
-    res.status(statusCode).json({
-      error: message,
-      ...(err instanceof HttpError && err.details !== undefined ? { details: err.details } : {}),
-      requestId: req.id,
-    });
+    sendProblem(res, { status: statusCode, detail: message, code: err instanceof HttpError ? err.code : undefined, errors: expose && err instanceof HttpError ? err.errors : undefined }, req.id ?? '');
   };
 }
 
