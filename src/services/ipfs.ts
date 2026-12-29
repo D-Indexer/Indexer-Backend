@@ -28,6 +28,10 @@ export interface BundleResult {
   files: Record<string, string>;
 }
 
+export type ReplicaProvider =
+  | { kind: 'kubo'; id: string; apiUrl: string }
+  | { kind: 'pinning-service'; id: string; endpoint: string; token?: string };
+
 export interface IpfsService {
   pinFile(buffer: Buffer, filename: string): Promise<string>;
   /** Add files as one directory and pin its root. */
@@ -42,6 +46,41 @@ function upstreamError(err: unknown): HttpError {
   return err instanceof Error && err.name === 'TimeoutError'
     ? new HttpError(504, 'IPFS node timed out', true)
     : new HttpError(502, 'IPFS node unreachable', true);
+}
+
+/**
+ * Parse the replication policy from the environment. `IPFS_REPLICATION`
+ * defaults to 2 (primary + one secondary) and `IPFS_REPLICATION_QUORUM`
+ * defaults to 1 (the primary alone is enough for an upload to succeed).
+ */
+export function getReplicationPolicy(): { replicationFactor: number; quorum: number } {
+  const replicationFactor = Math.max(1, Number(env.IPFS_REPLICATION ?? 2) || 2);
+  const quorum = Math.max(1, Math.min(replicationFactor, Number(env.IPFS_REPLICATION_QUORUM ?? 1) || 1));
+  return { replicationFactor, quorum };
+}
+
+/**
+ * Build the list of secondary providers from the environment. Secondary Kubo
+ * nodes are configured via `IPFS_REPLICA_KUBO_URLS` (comma separated) and
+ * pinning services via `IPFS_PINNING_SERVICE_ENDPOINTS` (comma separated).
+ */
+export function getReplicaProviders(): ReplicaProvider[] {
+  const providers: ReplicaProvider[] = [];
+  const kuboUrls = (env.IPFS_REPLICA_KUBO_URLS ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  kuboUrls.forEach((apiUrl, index) => {
+    providers.push({ kind: 'kubo', id: `kubo-${index + 1}`, apiUrl });
+  });
+  const pinningEndpoints = (env.IPFS_PINNING_SERVICE_ENDPOINTS ?? '')
+    .split(',')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  pinningEndpoints.forEach((endpoint, index) => {
+    providers.push({ kind: 'pinning-service', id: `pinning-service-${index + 1}`, endpoint });
+  });
+  return providers;
 }
 
 export function createIpfsService(deps: IpfsServiceDeps): IpfsService {
@@ -182,4 +221,40 @@ export async function isCidReferenced(db: Pick<Pool, 'query'>, cid: string): Pro
     const root = uri.slice('ipfs://'.length).split('/')[0] ?? '';
     return normaliseCid(root).cid === canonical;
   });
+}
+
+/**
+ * Pin an existing CID on a secondary provider. Used by the replication job.
+ * Throws on failure so the job runner can retry with backoff.
+ */
+export async function pinCidOnProvider(
+  cid: string,
+  provider: ReplicaProvider,
+  timeoutMs: number,
+): Promise<void> {
+  if (provider.kind === 'kubo') {
+    const pinUrl = new URL('/api/v0/pin/add', provider.apiUrl);
+    pinUrl.searchParams.set('arg', cid);
+    const response = await fetch(pinUrl, {
+      method: 'POST',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      throw new Error(`Kubo pin failed with status ${response.status}`);
+    }
+    return;
+  }
+
+  const response = await fetch(`${provider.endpoint.replace(/\/$/, '')}/pins`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(provider.token ? { authorization: `Bearer ${provider.token}` } : {}),
+    },
+    body: JSON.stringify({ cid }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) {
+    throw new Error(`Pinning service failed with status ${response.status}`);
+  }
 }
