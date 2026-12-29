@@ -5,14 +5,15 @@ process.env['PORT'] = '3000';
 // The base URL points at the test database; the global setup creates a
 // schema named `test_<workerId>` per Jest worker and sets `search_path`
 // per connection so workers never see each other's rows.
-// If TEST_DATABASE_URL is provided it takes precedence over DATABASE_URL.
+// TEST_DATABASE_URL gates the Postgres-backed suites (CI sets it) and takes
+// precedence over DATABASE_URL. It is left unset when it was not provided, so
+// those suites are skipped instead of failing to connect.
 const baseDatabaseUrl =
   process.env['TEST_DATABASE_URL'] ??
   process.env['DATABASE_URL'] ??
   'postgresql://user:password@localhost:5432/folder_test';
 
 process.env['DATABASE_URL'] = baseDatabaseUrl;
-process.env['TEST_DATABASE_URL'] = baseDatabaseUrl;
 
 // Optional direct (non-pooled) URL used for DDL and LISTEN when the suite runs
 // through PgBouncer in transaction mode (see the `pgbouncer` CI job).
