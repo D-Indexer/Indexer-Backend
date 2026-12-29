@@ -77,9 +77,13 @@ export function createHealthState(): HealthState {
   };
 }
 
+export type HealthPhase = 'starting' | 'ok' | 'unhealthy';
+
 export interface HealthReport {
   ok: boolean;
   state: HealthState;
+  /** Lifecycle phase: `starting` until the first successful tick. */
+  status: HealthPhase;
   /** Reason the check failed, if any. */
   reason?: string;
   /** Age of the last tick in ms, or null if none. */
@@ -109,15 +113,15 @@ export function evaluateHealth(
   const windowMs = config.pollIntervalMs * config.tickWindowMultiplier;
 
   if (state.halted) {
-    return { ok: false, state, reason: 'halted', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'halted', tickAgeMs, pageAgeMs };
   }
   if (tickAgeMs === null) {
-    return { ok: false, state, reason: 'no-tick-yet', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'starting', reason: 'starting', tickAgeMs, pageAgeMs };
   }
   if (tickAgeMs > windowMs) {
-    return { ok: false, state, reason: 'tick-stale', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'tick-stale', tickAgeMs, pageAgeMs };
   }
-  return { ok: true, state, tickAgeMs, pageAgeMs };
+  return { ok: true, state, status: 'ok', tickAgeMs, pageAgeMs };
 }
 
 /**
@@ -133,15 +137,17 @@ export function evaluateReadiness(
   const pageAgeMs = ageOf(state.lastPageAt, now);
 
   if (state.halted) {
-    return { ok: false, state, reason: 'halted', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'halted', tickAgeMs, pageAgeMs };
   }
   if (pageAgeMs === null) {
-    return { ok: false, state, reason: 'no-page-yet', tickAgeMs, pageAgeMs };
+    // Until the first successful tick the process is still starting, not
+    // unhealthy: readiness must stay false so no traffic is routed here.
+    return { ok: false, state, status: 'starting', reason: 'starting', tickAgeMs, pageAgeMs };
   }
   if (pageAgeMs > config.staleAfterMs) {
-    return { ok: false, state, reason: 'page-stale', tickAgeMs, pageAgeMs };
+    return { ok: false, state, status: 'unhealthy', reason: 'page-stale', tickAgeMs, pageAgeMs };
   }
-  return { ok: true, state, tickAgeMs, pageAgeMs };
+  return { ok: true, state, status: 'ok', tickAgeMs, pageAgeMs };
 }
 
 /**

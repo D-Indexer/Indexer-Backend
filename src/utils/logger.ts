@@ -47,7 +47,14 @@ function write(level: LogLevel, message: string, context?: LogContext): void {
   console.log(line);
 }
 
-export const logger = {
+export interface Logger {
+  debug(message: string, context?: Record<string, unknown>): void;
+  info(message: string, context?: Record<string, unknown>): void;
+  warn(message: string, context?: Record<string, unknown>): void;
+  error(message: string, context?: Record<string, unknown>): void;
+}
+
+export const logger: Logger = {
   debug: (message: string, context?: LogContext) => write('debug', message, context),
   info: (message: string, context?: LogContext) => write('info', message, context),
   warn: (message: string, context?: LogContext) => write('warn', message, context),
