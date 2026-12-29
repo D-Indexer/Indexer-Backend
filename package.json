@@ -37,7 +37,11 @@
     "client:generate": "tsx scripts/generate-client.ts",
     "client:check": "node scripts/check-client-version.mjs && tsc -p src/openapi && npm run build -w @d-indexer/client && npm run typecheck -w @d-indexer/client && npm test -w @d-indexer/client",
     "db:migrate": "tsx src/db/migrate.ts",
-    "docs:errors": "tsx scripts/gen-error-docs.ts"
+    "docs:errors": "tsx scripts/gen-error-docs.ts",
+    "changeset:version": "changeset version",
+    "changeset": "changeset",
+    "changeset:check": "node scripts/check-changeset.mjs",
+    "release": "changeset publish"
   },
   "dependencies": {
     "@stellar/stellar-base": "12.1.1",
@@ -56,6 +60,8 @@
   },
   "devDependencies": {
     "@asteasolutions/zod-to-openapi": "7.3.4",
+
+    "@changesets/cli": "^2.27.9",
     "@eslint/js": "9.39.5",
     "@types/cors": "2.8.17",
     "@types/express": "^5.0.0",

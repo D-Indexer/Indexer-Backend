@@ -1,0 +1,95 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommits",
+    ":timezone(UTC)"
+  ],
+  "timezone": "UTC",
+  "schedule": [
+    "after 10pm every weekday",
+    "before 5am every weekday",
+    "every weekend"
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": ["security"],
+    "schedule": ["at any time"],
+    "minimumReleaseAge": "0 days"
+  },
+  "osvVulnerabilityAlerts": true,
+  "pinDigests": true,
+  "pin": {
+    "enabled": true
+  },
+  "digest": {
+    "enabled": true,
+    "automerge": false
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 5am on monday"]
+  },
+  "packageRules": [
+    {
+      "description": "Group all @types/* packages",
+      "matchPackagePatterns": ["^@types/"],
+      "groupName": "@types packages"
+    },
+    {
+      "description": "Group eslint ecosystem packages",
+      "matchPackagePatterns": ["eslint", "^@eslint/", "^@typescript-eslint/", "^eslint-"],
+      "groupName": "eslint packages"
+    },
+    {
+      "description": "Group Jest ecosystem packages",
+      "matchPackagePatterns": ["^jest", "^@jest/", "^@types/jest", "ts-jest", "babel-jest"],
+      "groupName": "jest packages"
+    },
+    {
+      "description": "Group GitHub Actions updates",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions",
+      "pinDigests": true
+    },
+    {
+      "description": "Group Docker image digest updates",
+      "matchManagers": ["dockerfile", "docker-compose"],
+      "groupName": "Docker digests",
+      "pinDigests": true
+    },
+    {
+      "description": "Automerge patch updates for devDependencies when CI passes",
+      "matchDepTypes": ["devDependencies"],
+      "matchUpdateTypes": ["patch"],
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": true,
+      "requiredStatusChecks": ["ci"]
+    },
+    {
+      "description": "Require review for runtime dependencies",
+      "matchDepTypes": ["dependencies", "peerDependencies", "optionalDependencies"],
+      "automerge": false,
+      "reviewers": ["team:maintainers"]
+    },
+    {
+      "description": "Require review for major updates",
+      "matchUpdateTypes": ["major"],
+      "automerge": false,
+      "reviewers": ["team:maintainers"]
+    },
+    {
+      "description": "Require review for minor updates of runtime dependencies",
+      "matchDepTypes": ["dependencies", "peerDependencies", "optionalDependencies"],
+      "matchUpdateTypes": ["minor"],
+      "automerge": false,
+      "reviewers": ["team:maintainers"]
+    }
+  ],
+  "prConcurrentLimit": 10,
+  "prHourlyLimit": 2,
+  "rebaseWhen": "conflicted",
+  "labels": ["dependencies"]
+}
