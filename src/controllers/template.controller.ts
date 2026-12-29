@@ -1,19 +1,51 @@
-import { Request, Response } from 'express';
+import type { RequestHandler } from 'express';
 import * as templateService from '../services/template';
-import { asyncHandler } from '../middleware/asyncHandler';
-import { badRequest, notFound } from '../http/errors';
-import { templateIdSchema } from '../validation/schemas';
+import type { TemplateService } from '../services/template';
+import { notFound } from '../http/errors';
+import { parseOrBadRequest } from '../http/parse';
+import {
+  collectionEtag,
+  conditionalGet,
+  NO_CACHE,
+  resourceEtag,
+  type CachePolicy,
+} from '../middleware/conditionalGet';
+import { atLedgerQuerySchema, templateIdSchema } from '../validation/schemas';
 
-export const list = asyncHandler(async (_req: Request, res: Response) => {
-  const templates = await templateService.listTemplates();
-  res.json(templates);
-});
+export interface TemplateController {
+  list: RequestHandler;
+  getOne: RequestHandler;
+}
 
-export const getOne = asyncHandler(async (req: Request, res: Response) => {
-  const parsed = templateIdSchema.safeParse(req.params.id);
-  if (!parsed.success) throw badRequest(parsed.error.errors[0].message);
+export function createTemplateController(
+  service: TemplateService,
+  cachePolicy: CachePolicy = NO_CACHE
+): TemplateController {
+  return {
+    async list(req, res) {
+      const templates = await service.listTemplates();
+      const newest = templates.reduce<Date | null>(
+        (acc, template) => (acc === null || template.registeredAt > acc ? template.registeredAt : acc),
+        null
+      );
+      const etag = collectionEtag(templates.map((template) => ({ marker: template.registeredAt })));
+      if (conditionalGet(etag, newest, req, res, cachePolicy)) return;
+      res.json(templates);
+    },
 
-  const template = await templateService.getTemplate(parsed.data);
-  if (!template) throw notFound('Template not found');
-  res.json(template);
-});
+    async getOne(req, res) {
+      const id = parseOrBadRequest(templateIdSchema, req.params['id']);
+      const { atLedger } = parseOrBadRequest(atLedgerQuerySchema, req.query ?? {});
+
+      const template = await (atLedger === undefined
+        ? service.getTemplate(id)
+        : service.getTemplate(id, atLedger));
+      if (!template) throw notFound('Template not found');
+      const { registeredAt } = template;
+      if (conditionalGet(resourceEtag(registeredAt), registeredAt, req, res, cachePolicy)) return;
+      res.json(template);
+    },
+  };
+}
+
+export const { list, getOne } = createTemplateController(templateService);

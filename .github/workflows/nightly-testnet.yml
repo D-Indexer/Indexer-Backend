@@ -8,6 +8,12 @@ on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      force_failure:
+        description: 'Force a job failure to verify the issue notification path'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,6 +23,78 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  simulation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SIMULATION_SEEDS: '500'
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: folder
+          POSTGRES_PASSWORD: folder
+          POSTGRES_DB: folder_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U folder"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Force a failure for notification testing
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.force_failure }}
+        run: exit 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run simulation suite (large seed count)
+        env:
+          TEST_DATABASE_URL: postgresql://folder:folder@localhost:5432/folder_test
+          LOG_LEVEL: info
+        run: |
+          set -o pipefail
+          npx jest --runInBand src/__tests__/simulation 2>&1 | tee "$RUNNER_TEMP/simulation.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Simulation suite failed. Reproduce with the seed(s) printed above."
+            grep -E 'seed[ =:]' "$RUNNER_TEMP/simulation.log" || true
+          fi
+          exit "$status"
+
+  notify-failure:
+    if: ${{ failure() }}
+    needs: [simulation, testnet]
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Open or update the nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Scheduled workflow failed: Nightly testnet"
+          body="The [Nightly testnet run](${RUN_URL}) failed. Inspect its job logs and distinguish test failures from transient RPC infrastructure errors."
+          .github/scripts/notify-workflow-failure.sh "$title" "$body"
+
   testnet:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -40,18 +118,18 @@ jobs:
 
     steps:
       - name: Checkout backend
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Checkout contract
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: D-Indexer/Indexer-Contract
           path: contract
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Install dependencies
@@ -98,3 +176,48 @@ jobs:
           SMOKE_FOLDER: ${{ steps.smoke.outputs.folder }}
           LOG_LEVEL: info
         run: npx jest --runInBand src/__tests__/testnet.integration.test.ts
+
+  failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HA_COMPOSE_FILE: deploy/ha/docker-compose.ha.yml
+      HA_PROJECT_NAME: folder-ha
+      FAILOVER_RECOVERY_BUDGET_SECONDS: '60'
+    steps:
+      - name: Checkout backend
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Bring up HA stack (Patroni, 2 Postgres nodes, PgBouncer, direct service)
+        run: |
+          docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" up -d --wait --wait-timeout 180
+
+      - name: Run failover test (promote replica mid-indexing)
+        env:
+          HA_COMPOSE_FILE: ${{ env.HA_COMPOSE_FILE }}
+          HA_PROJECT_NAME: ${{ env.HA_PROJECT_NAME }}
+          FAILOVER_RECOVERY_BUDGET_SECONDS: ${{ env.FAILOVER_RECOVERY_BUDGET_SECONDS }}
+          LOG_LEVEL: info
+        run: |
+          set -o pipefail
+          npx jest --runInBand src/__tests__/failover.integration.test.ts 2>&1 | tee "$RUNNER_TEMP/failover.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Failover test failed (recovery budget ${FAILOVER_RECOVERY_BUDGET_SECONDS}s)."
+            docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" ps || true
+            docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" logs --tail 200 || true
+          fi
+          exit "$status"
+
+      - name: Tear down HA stack
+        if: always()
+        run: docker compose -p "$HA_PROJECT_NAME" -f "$HA_COMPOSE_FILE" down -v --remove-orphans || true

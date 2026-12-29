@@ -1,10 +1,13 @@
 import { Router } from 'express';
+import { createEventController } from '../controllers/event.controller';
+import type { EventService } from '../services/event';
 
-const router = Router();
+export function createEventRoutes(deps: { events: EventService }): Router {
+  const router = Router();
+  const ctrl = createEventController(deps.events);
 
-/** GET /events — paginated contract event log. */
-router.get('/', (_req, res) => {
-  res.json({ events: [] });
-});
+  router.get('/', ctrl.list);
+  router.get('/:id', ctrl.getOne);
 
-export default router;
+  return router;
+}

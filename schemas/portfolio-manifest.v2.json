@@ -1,0 +1,95 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.com/schemas/portfolio-manifest.v2.json",
+  "title": "Portfolio Manifest v2",
+  "description": "Portfolio manifest schema version 2. Extends v1 with an optional renditions field on items.",
+  "type": "object",
+  "required": ["schemaVersion", "items"],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "2",
+      "description": "Manifest schema version."
+    },
+    "items": {
+      "type": "array",
+      "description": "Portfolio items included in the manifest.",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "cid"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Stable identifier for the portfolio item."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Human-readable title of the portfolio item."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional description of the portfolio item."
+          },
+          "cid": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Content identifier (CID) of the original asset."
+          },
+          "mimeType": {
+            "type": "string",
+            "minLength": 1,
+            "description": "MIME type of the original asset."
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pixel width of the original asset."
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pixel height of the original asset."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Optional tags associated with the portfolio item."
+          },
+          "renditions": {
+            "type": "array",
+            "description": "Optional responsive image renditions generated for this item.",
+            "items": {
+              "type": "object",
+              "required": ["width", "format", "cid"],
+              "properties": {
+                "width": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Pixel width of the rendition."
+                },
+                "format": {
+                  "type": "string",
+                  "enum": ["webp", "avif"],
+                  "description": "Image format of the rendition."
+                },
+                "cid": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Content identifier (CID) of the rendition."
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

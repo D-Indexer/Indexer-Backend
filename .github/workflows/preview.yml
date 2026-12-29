@@ -1,0 +1,311 @@
+name: Preview Environment
+
+# Ephemeral per-PR preview environments.
+#
+# Triggered when a PR is labelled `preview` (or updated while labelled) and torn
+# down when the PR is closed or merged.
+#
+# Security model:
+#   - We use `pull_request` (NOT `pull_request_target`) so that fork PRs never
+#     receive repository secrets. Fork PRs are additionally rejected by the
+#     maintainer/association gate below.
+#   - Only PRs authored by maintainers (or with a trusted association) are
+#     deployed, and only when the `preview` label is present.
+#
+# Dry run:
+#   Run the workflow manually via `workflow_dispatch` with `dry_run: true`.
+#   This executes the full plan (validation, render, seed selection) without
+#   provisioning or destroying any infrastructure, and prints the commands it
+#   would run. See "Dry run procedure" at the bottom of this file.
+
+on:
+  pull_request:
+    types: [labeled, synchronize, closed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to preview (required for manual runs)"
+        required: true
+        type: string
+      dry_run:
+        description: "Plan only; do not provision or destroy resources"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: write
+  packages: read
+
+concurrency:
+  # One preview per PR; new pushes cancel in-flight deploys for the same PR.
+  group: preview-${{ github.event.pull_request.number || inputs.pr_number }}
+  cancel-in-progress: true
+
+env:
+  # Cost controls
+  PREVIEW_TTL_HOURS: "6"
+  MAX_CONCURRENT_PREVIEWS: "5"
+  # Deployment target
+  PREVIEW_NAMESPACE_PREFIX: "preview-pr-"
+  HELM_CHART_PATH: "deploy/helm"
+  # Seed source: recorded cassette keeps startup fast and deterministic.
+  SEED_CASSETTE: "src/__tests__/cassettes/full-catch-up.json"
+  SEED_MODE: "cassette"
+
+jobs:
+  guard:
+    name: Validate preview request
+    runs-on: ubuntu-latest
+    outputs:
+      should_deploy: ${{ steps.gate.outputs.should_deploy }}
+      pr_number: ${{ steps.gate.outputs.pr_number }}
+      dry_run: ${{ steps.gate.outputs.dry_run }}
+      namespace: ${{ steps.gate.outputs.namespace }}
+      preview_url: ${{ steps.gate.outputs.preview_url }}
+    steps:
+      - name: Evaluate gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          pr_number="${PR_NUMBER:-}"
+          namespace="${PREVIEW_NAMESPACE_PREFIX}${pr_number}"
+          preview_url="https://pr-${pr_number}.preview.example.com"
+
+          echo "pr_number=${pr_number}" >> "$GITHUB_OUTPUT"
+          echo "namespace=${namespace}" >> "$GITHUB_OUTPUT"
+          echo "preview_url=${preview_url}" >> "$GITHUB_OUTPUT"
+
+          dry_run="false"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            dry_run="${DRY_RUN_INPUT:-true}"
+          fi
+          echo "dry_run=${dry_run}" >> "$GITHUB_OUTPUT"
+
+          should_deploy="false"
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "Manual dispatch for PR #${pr_number} (dry_run=${dry_run})"
+            should_deploy="true"
+          else
+            # Only maintainers / trusted associations may get a preview.
+            case "${PR_ASSOCIATION}" in
+              OWNER|MEMBER|COLLABORATOR) trusted="true" ;;
+              *) trusted="false" ;;
+            esac
+
+            if [ "${trusted}" != "true" ]; then
+              echo "::notice::Skipping preview: author association '${PR_ASSOCIATION}' is not trusted."
+            elif [ "${PR_HEAD_REPO}" != "${BASE_REPO}" ]; then
+              echo "::notice::Skipping preview: fork PRs never receive secrets."
+            elif [ "${ACTION}" = "closed" ]; then
+              echo "PR closed/merged; proceeding to teardown."
+              should_deploy="true"
+            elif echo "${PR_LABELS}" | grep -q '"preview"'; then
+              echo "PR labelled 'preview'; proceeding to deploy."
+              should_deploy="true"
+            else
+              echo "::notice::Skipping preview: 'preview' label not present."
+            fi
+          fi
+
+          echo "should_deploy=${should_deploy}" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Deploy preview
+    needs: guard
+    if: needs.guard.outputs.should_deploy == 'true' && github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    environment:
+      name: preview
+      url: ${{ needs.guard.outputs.preview_url }}
+    steps:
+      - name: Checkout (safe, no secrets on forks)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Enforce concurrency limit
+        id: concurrency
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          active=$(gh pr list --label preview --state open --json number --jq 'length')
+          echo "Active preview PRs: ${active} (limit ${MAX_CONCURRENT_PREVIEWS})"
+          if [ "${active}" -gt "${MAX_CONCURRENT_PREVIEWS}" ]; then
+            echo "::error::Concurrency limit reached (${active} > ${MAX_CONCURRENT_PREVIEWS}). Remove the 'preview' label from another PR first."
+            exit 1
+          fi
+
+      - name: Set up tooling
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Render preview manifests
+        env:
+          NAMESPACE: ${{ needs.guard.outputs.namespace }}
+          PR_NUMBER: ${{ needs.guard.outputs.pr_number }}
+          PREVIEW_URL: ${{ needs.guard.outputs.preview_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p .preview
+          cat > .preview/values.yaml <<EOF
+          namespace: ${NAMESPACE}
+          preview:
+            prNumber: "${PR_NUMBER}"
+            url: "${PREVIEW_URL}"
+            ttlHours: ${PREVIEW_TTL_HOURS}
+          api:
+            image:
+              repository: ghcr.io/${{ github.repository }}/api
+              tag: "pr-${PR_NUMBER}"
+          indexer:
+            network: testnet
+            seed:
+              mode: "${SEED_MODE}"
+              cassette: "${SEED_CASSETTE}"
+          postgres:
+            enabled: true
+            ephemeral: true
+          kubo:
+            enabled: true
+          EOF
+          echo "Rendered .preview/values.yaml:"
+          cat .preview/values.yaml
+
+      - name: Deploy stack (dry run)
+        if: needs.guard.outputs.dry_run == 'true'
+        env:
+          NAMESPACE: ${{ needs.guard.outputs.namespace }}
+        run: |
+          set -euo pipefail
+          echo "DRY RUN: would run the following:"
+          echo "  helm upgrade --install ${NAMESPACE} ${HELM_CHART_PATH} -n ${NAMESPACE} --create-namespace -f .preview/values.yaml"
+          echo "  kubectl -n ${NAMESPACE} wait --for=condition=available deploy --all --timeout=8m"
+          echo "  seed from ${SEED_CASSETTE} (mode=${SEED_MODE})"
+
+      - name: Deploy stack
+        if: needs.guard.outputs.dry_run != 'true'
+        env:
+          NAMESPACE: ${{ needs.guard.outputs.namespace }}
+          KUBECONFIG_DATA: ${{ secrets.PREVIEW_KUBECONFIG }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KUBECONFIG_DATA}" ]; then
+            echo "::error::PREVIEW_KUBECONFIG secret is not configured."
+            exit 1
+          fi
+          echo "${KUBECONFIG_DATA}" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+
+          helm upgrade --install "${NAMESPACE}" "${HELM_CHART_PATH}" \
+            --namespace "${NAMESPACE}" --create-namespace \
+            -f .preview/values.yaml \
+            --wait --timeout 8m
+
+          kubectl -n "${NAMESPACE}" wait --for=condition=available deploy --all --timeout=8m
+
+      - name: Seed preview data
+        if: needs.guard.outputs.dry_run != 'true'
+        env:
+          NAMESPACE: ${{ needs.guard.outputs.namespace }}
+          PREVIEW_URL: ${{ needs.guard.outputs.preview_url }}
+        run: |
+          set -euo pipefail
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          # Seed from the recorded cassette for fast, deterministic startup.
+          kubectl -n "${NAMESPACE}" exec deploy/indexer -- \
+            node dist/seed.js --mode "${SEED_MODE}" --cassette "${SEED_CASSETTE}"
+          # Wait for the API to report healthy.
+          for i in $(seq 1 30); do
+            if curl -fsS "${PREVIEW_URL}/healthz" >/dev/null 2>&1; then
+              echo "Preview healthy at ${PREVIEW_URL}"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Preview did not become healthy in time."
+          exit 1
+
+      - name: Comment preview URL on PR
+        if: needs.guard.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.guard.outputs.pr_number }}
+          PREVIEW_URL: ${{ needs.guard.outputs.preview_url }}
+          NAMESPACE: ${{ needs.guard.outputs.namespace }}
+        run: |
+          set -euo pipefail
+          body=$(cat <<EOF
+          🚀 **Preview environment ready**
+
+          - URL: ${PREVIEW_URL}
+          - Namespace: \`${NAMESPACE}\`
+          - TTL: ${PREVIEW_TTL_HOURS}h (auto-destroyed on PR close/merge)
+
+          Seeded from \`${SEED_CASSETTE}\` (mode: \`${SEED_MODE}\`).
+          EOF
+          )
+          gh pr comment "${PR_NUMBER}" --body "${body}"
+
+  teardown:
+    name: Tear down preview
+    needs: guard
+    if: needs.guard.outputs.should_deploy == 'true' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Destroy resources
+        env:
+          NAMESPACE: ${{ needs.guard.outputs.namespace }}
+          PR_NUMBER: ${{ needs.guard.outputs.pr_number }}
+          KUBECONFIG_DATA: ${{ secrets.PREVIEW_KUBECONFIG }}
+          DRY_RUN: ${{ needs.guard.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "DRY RUN: would delete namespace ${NAMESPACE}"
+            exit 0
+          fi
+          if [ -z "${KUBECONFIG_DATA}" ]; then
+            echo "::error::PREVIEW_KUBECONFIG secret is not configured."
+            exit 1
+          fi
+          echo "${KUBECONFIG_DATA}" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          helm uninstall "${NAMESPACE}" -n "${NAMESPACE}" --ignore-not-found || true
+          kubectl delete namespace "${NAMESPACE}" --ignore-not-found --wait=true
+
+      - name: Comment teardown on PR
+        if: needs.guard.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ needs.guard.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh pr comment "${PR_NUMBER}" --body "🧹 Preview environment torn down."
+
+# Dry run procedure
+# -----------------
+# 1. Go to Actions → "Preview Environment" → "Run workflow".
+# 2. Enter the PR number and leave `dry_run` checked (default).
+# 3. The workflow validates the gate, renders `.preview/values.yaml`, and prints
+#    the exact helm/kubectl/seed commands without touching any cluster.
+# 4. To exercise a real deploy, uncheck `dry_run` (requires PREVIEW_KUBECONFIG).

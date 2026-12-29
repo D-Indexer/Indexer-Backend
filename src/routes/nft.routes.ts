@@ -1,10 +1,12 @@
 import { Router } from 'express';
+import { createPortfolioController } from '../controllers/portfolio.controller';
+import type { PortfolioRoutesDeps } from './portfolio.routes';
 
-const router = Router();
+export function createNftRoutes(deps: PortfolioRoutesDeps): Router {
+  const router = Router();
+  const ctrl = createPortfolioController(deps.portfolios, deps.ipfs, deps.cachePolicy);
 
-/** GET /nft/:id — NFT metadata for a minted portfolio. */
-router.get('/:id', (_req, res) => {
-  res.json({ id: _req.params.id });
-});
+  router.get('/:tokenId/metadata', ctrl.getMetadata);
 
-export default router;
+  return router;
+}

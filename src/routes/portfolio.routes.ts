@@ -1,8 +1,21 @@
 import { Router } from 'express';
-import * as ctrl from '../controllers/portfolio.controller';
+import { createPortfolioController } from '../controllers/portfolio.controller';
+import type { CachePolicy } from '../middleware/conditionalGet';
+import type { IpfsService } from '../services/ipfs';
+import type { PortfolioService } from '../services/portfolio';
 
-const router = Router();
+export interface PortfolioRoutesDeps {
+  portfolios: PortfolioService;
+  ipfs: Pick<IpfsService, 'resolveUrl'>;
+  cachePolicy: CachePolicy;
+}
 
-router.get('/:address', ctrl.getByAddress);
+export function createPortfolioRoutes({ db }: Dependencies): Router {
+  const router = Router();
+  const ctrl = createPortfolioController(deps.portfolios, deps.ipfs, deps.cachePolicy);
 
-export default router;
+  router.post('/validate', ctrl.validate);
+  router.get('/:address', ctrl.getByAddress);
+
+  return router;
+}

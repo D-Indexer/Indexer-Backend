@@ -1,55 +1,41 @@
 import 'dotenv/config';
 import { createApp } from './app';
-import { getEnv } from './config/env';
-import pool from './db/client';
+import { createContainer, toAppDeps } from './container';
+import { createShutdown, drainHttpServer, exitOnShutdownRequest } from './shutdown';
 import { logger } from './utils/logger';
+import { installProcessHandlers } from './utils/process';
 
-/** API process entrypoint. The indexer runs separately: see src/indexer/main.ts. */
-const env = getEnv();
-const app = createApp(env);
+/**
+ * API process entrypoint: reads the environment, starts I/O and wires up
+ * shutdown. The indexer runs separately, see `src/indexer/main.ts`.
+ */
+const container = createContainer();
+const { env, pool, lifecycle } = container;
 
-const server = app.listen(env.PORT, () => {
-  logger.info('Server started', { port: env.PORT, nodeEnv: env.NODE_ENV });
-});
-
-async function shutdown(signal: string): Promise<void> {
-  logger.info('Shutdown requested', { signal });
-
-  const timeout = setTimeout(() => {
-    logger.error('Shutdown timed out', { timeoutMs: env.SHUTDOWN_TIMEOUT_MS });
+const server = createApp(toAppDeps(container)).listen(env.PORT, (err?: Error) => {
+  if (err) {
+    logger.error('Server failed to start', { error: err.message });
     process.exit(1);
-  }, env.SHUTDOWN_TIMEOUT_MS);
-  timeout.unref();
-
-  server.close(async (err) => {
-    if (err) {
-      logger.error('HTTP server close failed', { error: err.message });
-      clearTimeout(timeout);
-      process.exit(1);
-    }
-
-    await pool.end();
-    clearTimeout(timeout);
-    logger.info('Shutdown complete');
-    process.exit(0);
+  }
+  const address = server.address();
+  logger.info('Server started', {
+    port: typeof address === 'object' && address ? address.port : env.PORT,
+    nodeEnv: env.NODE_ENV,
   });
-}
-
-process.on('SIGTERM', () => {
-  void shutdown('SIGTERM');
 });
 
-process.on('SIGINT', () => {
-  void shutdown('SIGINT');
+const shutdown = createShutdown({
+  lifecycle,
+  logger,
+  timeoutMs: env.SHUTDOWN_TIMEOUT_MS,
+  steps: [
+    {
+      name: 'http',
+      run: () => drainHttpServer(server, lifecycle, { forceCloseMs: env.SHUTDOWN_FORCE_CLOSE_MS, logger }),
+    },
+    { name: 'database', run: () => pool.end() },
+  ],
 });
 
-process.on('unhandledRejection', (reason) => {
-  logger.error('Unhandled promise rejection', { reason });
-});
-
-process.on('uncaughtException', (err) => {
-  logger.error('Uncaught exception', { error: err.message });
-  void shutdown('uncaughtException');
-});
-
-export default app;
+exitOnShutdownRequest(shutdown);
+installProcessHandlers({ logger, shutdown });
