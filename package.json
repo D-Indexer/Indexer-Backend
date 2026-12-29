@@ -11,19 +11,24 @@
   "workspaces": [
     "packages/*"
   ],
+
+  "bin": {
+    "folderctl": "dist/cli/folderctl.js"
+  },
   "engines": {
     "node": ">=22"
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "dev:indexer": "tsx watch src/indexer/main.ts",
-    "build": "tsc --noEmit && node scripts/build.mjs",
+    "build": "tsc -b && node scripts/build.mjs",
     "start": "node dist/server.js",
     "start:indexer": "node dist/indexer/main.js",
     "indexer": "tsx src/indexer/cli.ts",
-    "test": "jest --runInBand",
+    "folderctl": "tsx src/cli/folderctl.ts",
+    "test": "npm run test --workspaces --if-present",
     "test:integration": "TESTNET_INTEGRATION=1 jest --runInBand src/__tests__/testnet.integration.test.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -b",
     "lint": "eslint . && prettier --check .",
     "format": "prettier --write . && eslint --fix .",
     "test:unit": "jest --runInBand --testPathIgnorePatterns='(db|ipfs|fuzz)'",
