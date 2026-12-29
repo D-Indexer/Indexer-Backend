@@ -14,6 +14,7 @@ export function createPortfolioRoutes({ db }: Dependencies): Router {
   const router = Router();
   const ctrl = createPortfolioController(deps.portfolios, deps.ipfs, deps.cachePolicy);
 
+  router.post('/validate', ctrl.validate);
   router.get('/:address', ctrl.getByAddress);
 
   return router;

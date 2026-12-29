@@ -22,6 +22,7 @@
 // `pg`-compatible Pool passed in by the caller.
 
 import type { Pool, PoolClient } from 'pg';
+import type { Component, ComponentHealth } from '../lifecycle';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -86,6 +87,10 @@ let running = false;
 let workerId = `worker-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 let pollIntervalMs = 1000;
 let inFlight = 0;
+let lastPollError: string | null = null;
+let lastPollAt: Date | null = null;
+let consecutivePollFailures = 0;
+let activeComponent: JobRunnerComponent | null = null;
 
 // ---------------------------------------------------------------------------
 // Registration
@@ -117,11 +122,89 @@ export function clearJobs(): void {
 // Lifecycle
 // ---------------------------------------------------------------------------
 
+/**
+ * The job runner as a lifecycle `Component` (issue #425).
+ *
+ * `start(signal)` starts the polling loop, `stop(deadline)` stops polling and
+ * waits for in-flight runs to settle up to the deadline, and `health()`
+ * reports ok/degraded based on recent poll failures.
+ */
+export interface JobRunnerComponent extends Component {
+  readonly pool: Pool;
+  readonly options: RunnerOptions;
+}
+
+export function createJobRunnerComponent(
+  pool: Pool,
+  options: Omit<RunnerOptions, 'pool'> = {},
+): JobRunnerComponent {
+  const opts: RunnerOptions = { ...options, pool };
+  let stopped = false;
+
+  const component: JobRunnerComponent = {
+    name: 'job-runner',
+    pool,
+    options: opts,
+
+    async start(signal?: AbortSignal): Promise<void> {
+      if (signal?.aborted) return;
+      await startRunner(opts);
+      if (signal) {
+        signal.addEventListener(
+          'abort',
+          () => {
+            void component.stop(new Date(Date.now() + 5000)).catch(() => {});
+          },
+          { once: true },
+        );
+      }
+    },
+
+    async stop(deadline: Date): Promise<void> {
+      if (stopped) return;
+      stopped = true;
+      await stopRunner(deadline);
+      if (activeComponent === component) activeComponent = null;
+    },
+
+    health(): ComponentHealth {
+      if (!running) {
+        return {
+          status: 'down',
+          message: 'job runner is not running',
+          details: { inFlight, lastPollAt, lastPollError },
+        };
+      }
+      if (consecutivePollFailures > 0) {
+        return {
+          status: 'degraded',
+          message: `poll failed ${consecutivePollFailures} time(s): ${lastPollError ?? 'unknown error'}`,
+          details: {
+            inFlight,
+            lastPollAt,
+            lastPollError,
+            consecutivePollFailures,
+          },
+        };
+      }
+      return {
+        status: 'ok',
+        details: { inFlight, lastPollAt },
+      };
+    },
+  };
+
+  return component;
+}
+
 export async function startRunner(opts: RunnerOptions): Promise<void> {
   if (running) return;
   runnerPool = opts.pool;
   pollIntervalMs = opts.pollIntervalMs ?? 1000;
   if (opts.workerId) workerId = opts.workerId;
+  lastPollError = null;
+  lastPollAt = null;
+  consecutivePollFailures = 0;
 
   await ensureSchema(runnerPool);
   await syncJobDefinitions(runnerPool);
@@ -130,15 +213,15 @@ export async function startRunner(opts: RunnerOptions): Promise<void> {
   scheduleNextPoll();
 }
 
-export async function stopRunner(): Promise<void> {
+export async function stopRunner(deadline?: Date): Promise<void> {
   running = false;
   if (pollTimer) {
     clearTimeout(pollTimer);
     pollTimer = null;
   }
-  // Wait briefly for in-flight runs to settle.
-  const deadline = Date.now() + 5000;
-  while (inFlight > 0 && Date.now() < deadline) {
+  // Wait for in-flight runs to settle, bounded by the deadline.
+  const until = deadline ? deadline.getTime() : Date.now() + 5000;
+  while (inFlight > 0 && Date.now() < until) {
     await sleep(50);
   }
   runnerPool = null;
@@ -149,7 +232,13 @@ function scheduleNextPoll(): void {
   pollTimer = setTimeout(async () => {
     try {
       await tick();
+      lastPollAt = new Date();
+      lastPollError = null;
+      consecutivePollFailures = 0;
     } catch (err) {
+      lastPollAt = new Date();
+      lastPollError = err instanceof Error ? err.message : String(err);
+      consecutivePollFailures++;
       // eslint-disable-next-line no-console
       console.error('[jobs] poll tick failed:', err);
     } finally {
@@ -217,6 +306,8 @@ async function claimOne(pool: Pool): Promise<ClaimedRun | null> {
     await client.query('BEGIN');
 
     // Find a candidate run that is due, whose job has capacity, and lock it.
+    // See ADR-0004 (single-writer locking): FOR UPDATE SKIP LOCKED guarantees
+    // a run is leased by exactly one worker across replicas.
     const { rows } = await client.query<ClaimedRun>(
       `SELECT r.id, r.job_name, r.attempt, r.scheduled_for
          FROM job_runs r
@@ -328,6 +419,21 @@ async function markFailed(pool: Pool, runId: string, message: string): Promise<v
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
+
+export function getJobRunnerHealth(): ComponentHealth {
+  if (activeComponent) return activeComponent.health();
+  if (!running) {
+    return { status: 'down', message: 'job runner is not running' };
+  }
+  if (consecutivePollFailures > 0) {
+    return {
+      status: 'degraded',
+      message: `poll failed ${consecutivePollFailures} time(s): ${lastPollError ?? 'unknown error'}`,
+      details: { inFlight, lastPollAt, lastPollError, consecutivePollFailures },
+    };
+  }
+  return { status: 'ok', details: { inFlight, lastPollAt } };
+}
 
 export async function getJobStatus(pool: Pool, name?: string): Promise<JobStatus[]> {
   const params: unknown[] = [];
