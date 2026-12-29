@@ -1,17 +1,21 @@
 import { Router } from 'express';
 import type { Pool } from 'pg';
-import { isShuttingDown } from '../shutdown';
+import type { AppEnv } from '../config/env';
+import { readState, STATE } from '../indexer/stellar';
+import type { IpfsService } from '../services/ipfs';
+import type { Lifecycle } from '../shutdown';
 
 export interface HealthRoutesDeps {
-  db: Pool;
-  env: {
-    HEALTHCHECK_DATABASE_TIMEOUT_MS: number;
-    INDEXER_STALE_AFTER_MS: number;
-    IPFS_API_URL: string;
-    IPFS_API_AUTH?: string | undefined;
-    HEALTHCHECK_CACHE_MS?: number;
-    HEALTHCHECK_IPFS_TIMEOUT_MS?: number;
-  };
+  db: Pick<Pool, 'query'>;
+  ipfs: Pick<IpfsService, 'checkReachable'>;
+  lifecycle: Pick<Lifecycle, 'isShuttingDown'>;
+  env: Pick<
+    AppEnv,
+    | 'HEALTHCHECK_DATABASE_TIMEOUT_MS'
+    | 'HEALTHCHECK_IPFS_TIMEOUT_MS'
+    | 'HEALTHCHECK_CACHE_MS'
+    | 'INDEXER_STALE_AFTER_MS'
+  >;
 }
 
 export function createHealthRoutes({ db: pool, env }: HealthRoutesDeps): Router {
@@ -50,29 +54,31 @@ export function createHealthRoutes({ db: pool, env }: HealthRoutesDeps): Router 
     }
   }
 
-  type DependencyStatus = 'ok' | 'unreachable' | 'skipped';
+type DependencyStatus = 'ok' | 'unreachable' | 'skipped';
 
-  interface DependencyCheck {
-    status: DependencyStatus;
-    latencyMs: number | null;
+interface DependencyCheck {
+  status: DependencyStatus;
+  latencyMs: number | null;
+}
+
+interface ReadinessChecks {
+  db: DependencyCheck;
+  ipfs: DependencyCheck;
+}
+
+async function timed(check: () => Promise<unknown>): Promise<DependencyCheck> {
+  const startedAt = performance.now();
+  try {
+    await check();
+    return { status: 'ok', latencyMs: Math.round(performance.now() - startedAt) };
+  } catch {
+    return { status: 'unreachable', latencyMs: Math.round(performance.now() - startedAt) };
   }
+}
 
-  interface ReadinessChecks {
-    db: DependencyCheck;
-    ipfs: DependencyCheck;
-  }
-
+export function createHealthRoutes({ db, ipfs, lifecycle, env }: HealthRoutesDeps): Router {
+  const router = Router();
   let cachedChecks: { at: number; checks: ReadinessChecks } | null = null;
-
-  async function timed(check: () => Promise<unknown>): Promise<DependencyCheck> {
-    const startedAt = performance.now();
-    try {
-      await check();
-      return { status: 'ok', latencyMs: Math.round(performance.now() - startedAt) };
-    } catch {
-      return { status: 'unreachable', latencyMs: Math.round(performance.now() - startedAt) };
-    }
-  }
 
   /**
    * Run the readiness dependency checks, reusing a result for
@@ -80,16 +86,16 @@ export function createHealthRoutes({ db: pool, env }: HealthRoutesDeps): Router 
    */
   async function runReadinessChecks(): Promise<ReadinessChecks> {
     const now = Date.now();
-    if (cachedChecks && now - cachedChecks.at < (env.HEALTHCHECK_CACHE_MS ?? 1000)) {
+    if (cachedChecks && now - cachedChecks.at < env.HEALTHCHECK_CACHE_MS) {
       return cachedChecks.checks;
     }
 
-    const [db, ipfs] = await Promise.all([
-      timed(() => withTimeout(pool.query('SELECT 1'), env.HEALTHCHECK_DATABASE_TIMEOUT_MS)),
-      timed(() => checkKuboReachable(env.HEALTHCHECK_IPFS_TIMEOUT_MS)),
+    const [dbCheck, ipfsCheck] = await Promise.all([
+      timed(() => withTimeout(readState(db), env.HEALTHCHECK_DATABASE_TIMEOUT_MS)),
+      timed(() => ipfs.checkReachable(env.HEALTHCHECK_IPFS_TIMEOUT_MS)),
     ]);
 
-    const checks: ReadinessChecks = { db, ipfs };
+    const checks: ReadinessChecks = { db: dbCheck, ipfs: ipfsCheck };
     cachedChecks = { at: Date.now(), checks };
     return checks;
   }
@@ -108,7 +114,7 @@ export function createHealthRoutes({ db: pool, env }: HealthRoutesDeps): Router 
    * answers `/api/v0/version` within HEALTHCHECK_IPFS_TIMEOUT_MS.
    */
   router.get('/ready', async (req, res) => {
-    if (isShuttingDown()) {
+    if (lifecycle.isShuttingDown()) {
       res.setHeader('Connection', 'close');
       res.status(503).json({
         status: 'shutting_down',
@@ -137,10 +143,15 @@ export function createHealthRoutes({ db: pool, env }: HealthRoutesDeps): Router 
    * own healthcheck (`npm run indexer -- healthcheck`).
    */
   router.get('/', async (req, res) => {
+    if (lifecycle.isShuttingDown()) {
+      res.status(503).json({ status: 'shutting_down', requestId: req.id });
+      return;
+    }
+
     let dbOk = false;
     let state: Partial<Record<string, string>> = {};
     try {
-      state = await withTimeout(readState(pool), env.HEALTHCHECK_DATABASE_TIMEOUT_MS);
+      state = await withTimeout(readState(db), env.HEALTHCHECK_DATABASE_TIMEOUT_MS);
       dbOk = true;
     } catch {
       dbOk = false;
@@ -168,4 +179,3 @@ export function createHealthRoutes({ db: pool, env }: HealthRoutesDeps): Router 
 
   return router;
 }
-export default createHealthRoutes;

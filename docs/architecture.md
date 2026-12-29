@@ -38,12 +38,15 @@ the API never talks to the RPC.
 
 | Path                                            | Responsibility                                                                                                    |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `src/indexer/rpc.ts`                            | JSON-RPC client for `getEvents` / `getHealth` / `getVersionInfo`: timeouts, retries with backoff, URL redaction |
+| `src/indexer/rpc.ts`                            | JSON-RPC client for `getEvents` / `getHealth` / `getVersionInfo`: timeouts, retries with backoff, URL redaction   |
 | `src/indexer/decode.ts`                         | Decode raw events (Symbol topic, ScVec data) into typed objects                                                   |
-| `src/indexer/handlers.ts`                       | Apply one decoded event to the read model                                                                         |
+| `src/indexer/handlers.ts`                       | One handler per topic, in a registry, applying one decoded event to the read model                                |
+| `src/services/cid.ts`                           | CID parsing and normalisation, shared by the indexer and the API                                                  |
+| `src/app.ts`, `src/container.ts`                | HTTP app built from explicit dependencies, and the composition root that provides them                            |
+| `src/shutdown.ts`                               | Shutdown state, in-flight tracking and connection draining, shared by the API and the indexer                     |
 | `src/indexer/stellar.ts`                        | Poll loop, page transactions, cursor, retention-gap handling                                                      |
 | `src/indexer/cli.ts`                            | `status`, `reset-cursor`, `healthcheck`                                                                           |
-| `src/outbox/`                                   | Transactional outbox: row model, leased dispatcher, retries/backoff, dead-lettering, `noop` and `log` sinks        |
+| `src/outbox/`                                   | Transactional outbox: row model, leased dispatcher, retries/backoff, dead-lettering, `noop` and `log` sinks       |
 | `src/routes`, `src/controllers`, `src/services` | REST API: routing, validation, SQL                                                                                |
 | `src/cache`                                     | In-process LRU cache with per-key TTL and tag invalidation, flushed by indexer NOTIFY messages                    |
 | `src/jobs`                                      | Postgres-leased background job runner: cron schedules, retries with backoff, per-job concurrency                  |
@@ -58,23 +61,30 @@ The contract's event format is defined in Indexer-Contract
 Every event has one `Symbol` topic and an `ScVec` of data fields. Fields are decoded by
 position; trailing fields are ignored because the contract only appends.
 
-| Topic       | Data (in order)                                                    | Effect                                                 |
-| ----------- | ------------------------------------------------------------------ | ------------------------------------------------------ |
-| `init`      | `admin`                                                            | insert into `admins`; append `admin_changes`           |
-| `adm_add`   | `admin`, `new_admin`                                               | insert `new_admin` into `admins`; append `admin_changes` |
-| `adm_rm`    | `admin`, `target`                                                  | delete `target` from `admins`; append `admin_changes`  |
-| `folder_cl` | `owner`, `folder_name`                                             | upsert `folders`                                       |
-| `tmpl_reg`  | `template_id: u32`, `metadata_uri`, `creator` (appended; optional) | upsert `templates`; append `template_versions`         |
-| `tmpl_set`  | `owner`, `template_id: u32`                                        | set `folders.template_id` and `portfolios.template_id` |
+| Topic       | Data (in order)                                                    | Effect                                                                      |
+| ----------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `init`      | `admin`                                                            | insert into `admins`; append `admin_changes`                                |
+| `adm_add`   | `admin`, `new_admin`                                               | insert `new_admin` into `admins`; append `admin_changes`                    |
+| `adm_rm`    | `admin`, `target`                                                  | delete `target` from `admins`; append `admin_changes`                       |
+| `folder_cl` | `owner`, `folder_name`                                             | upsert `folders`                                                            |
+| `tmpl_reg`  | `template_id: u32`, `metadata_uri`, `creator` (appended; optional) | upsert `templates`; append `template_versions`                              |
+| `tmpl_set`  | `owner`, `template_id: u32`                                        | set `folders.template_id` and `portfolios.template_id`                      |
 | `port_mint` | `owner`, `template_id: u32`, `ipfs_cid`                            | upsert `portfolios`; set `folders.template_id`; append `portfolio_versions` |
-| `port_upd`  | `owner`, `ipfs_cid`                                                | update `portfolios.ipfs_cid`; append `portfolio_versions` |
+| `port_upd`  | `owner`, `ipfs_cid`                                                | update `portfolios.ipfs_cid`; append `portfolio_versions`                   |
 
 Timestamps (`claimed_at`, `minted_at`, `updated_at`, …) are the event's `ledgerClosedAt`.
 Unknown topics are stored with status `ignored`, so new contract events don't break the
 indexer.
 
-To support a new event: add a case to `decode.ts` and `handlers.ts`, a table or column to
-`database/schema.sql` if needed, and tests in `decode.test.ts` and `indexer.db.test.ts`.
+To support a new event: add a case to `decode.ts` and a handler to the registry in
+`handlers.ts` (a topic without one doesn't compile), a table or column to
+`database/schema.sql` if needed, and tests in `decode.test.ts` and `handlers.db.test.ts`.
+
+Handlers receive an `ApplyContext` (transaction, network, contract, event id, ledger, close
+time) and keep no state of their own, so pages of different contracts can be applied
+concurrently. An update that matches no row returns `orphaned`; the outcome of every event is
+stored in `contract_events.status`. An orphan is re-applied once its parent row exists,
+unless the parent already carries newer state.
 
 ## How indexing works
 
@@ -169,19 +179,19 @@ events. The outbox is the delivery path for external systems.
 
 ## Data model
 
-| Table             | Key                     | Source                                                                                         |
-| ----------------- | ----------------------- | ---------------------------------------------------------------------------------------------- |
-| `contract_events` | RPC event id            | every event: ledger, close time, tx hash, raw topic/value XDR, decoded data, status, error, TOID (`toid`, `tx_order`, `op_order`, `event_index`) |
-| `folders`         | `owner` (unique `name`) | `folder_cl`, `tmpl_set`, `port_mint`                                                           |
-| `folder_name_history` | `(name, owner, claimed_at)` | `folder_cl` (every claim, including names later moved to another owner)                  |
-| `templates`       | `id`                    | `tmpl_reg`                                                                                     |
-| `portfolios`      | `owner`                 | `port_mint`, `port_upd`, `tmpl_set`                                                            |
-| `portfolio_versions` | `(owner, version)`   | `port_mint`, `port_upd`: owner, version number, cid, template id, event id, time               |
-| `template_versions`  | `(id, version)`      | `tmpl_reg`: template id, version number, metadata uri, creator, event id, time                 |
-| `admins`          | `address`               | `init`, `adm_add`, `adm_rm`                                                                    |
-| `indexer_state`   | `key`                   | `cursor`, `last_ledger`, `last_success_at`, `status`, `last_error`, `start_ledger`, `last_gap` |
-| `moderation`      | `(entity_type, key)`    | operator actions: `hidden` / `flagged`, reason, actor, timestamps                              |
-| `jobs`            | `id`                    | job runner state: name, payload, run at, attempts, lease owner/expiry, status, last error      |
+| Table                 | Key                         | Source                                                                                                                                           |
+| --------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `contract_events`     | RPC event id                | every event: ledger, close time, tx hash, raw topic/value XDR, decoded data, status, error, TOID (`toid`, `tx_order`, `op_order`, `event_index`) |
+| `folders`             | `owner` (unique `name`)     | `folder_cl`, `tmpl_set`, `port_mint`                                                                                                             |
+| `folder_name_history` | `(name, owner, claimed_at)` | `folder_cl` (every claim, including names later moved to another owner)                                                                          |
+| `templates`           | `id`                        | `tmpl_reg`                                                                                                                                       |
+| `portfolios`          | `owner`                     | `port_mint`, `port_upd`, `tmpl_set`                                                                                                              |
+| `portfolio_versions`  | `(owner, version)`          | `port_mint`, `port_upd`: owner, version number, cid, template id, event id, time                                                                 |
+| `template_versions`   | `(id, version)`             | `tmpl_reg`: template id, version number, metadata uri, creator, event id, time                                                                   |
+| `admins`              | `address`                   | `init`, `adm_add`, `adm_rm`                                                                                                                      |
+| `indexer_state`       | `key`                       | `cursor`, `last_ledger`, `last_success_at`, `status`, `last_error`, `start_ledger`, `last_gap`                                                   |
+| `moderation`          | `(entity_type, key)`        | operator actions: `hidden` / `flagged`, reason, actor, timestamps                                                                                |
+| `jobs`                | `id`                        | job runner state: name, payload, run at, attempts, lease owner/expiry, status, last error                                                        |
 
 Template ids are `BIGINT` because the contract uses `u32`. There are no foreign keys between
 `folders` and `portfolios`: an indexer that starts partway through history can see a mint

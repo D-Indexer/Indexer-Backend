@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS contract_events (
   data              JSONB,
   status            TEXT NOT NULL CHECK (status IN ('applied', 'ignored', 'rejected', 'orphaned')),
   error             TEXT,
+  toid              BIGINT,
+  tx_order          INTEGER,
+  op_order          INTEGER,
+  event_index       INTEGER,
+  retry_count       INTEGER NOT NULL DEFAULT 0,
+  last_retry_at     TIMESTAMPTZ,
   indexed_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (ledger, id)
 ) PARTITION BY RANGE (ledger);
@@ -45,6 +51,9 @@ CREATE INDEX IF NOT EXISTS idx_contract_events_toid_event_index
   ON contract_events (toid, event_index);
 CREATE INDEX IF NOT EXISTS idx_contract_events_rejected
   ON contract_events (indexed_at) WHERE status = 'rejected';
+-- Orphaned events waiting for their parent row (see reapplyOrphans in src/indexer/stellar.ts).
+CREATE INDEX IF NOT EXISTS idx_contract_events_orphaned_owner
+  ON contract_events ((COALESCE(data->>'owner', data->>'from'))) WHERE status = 'orphaned';
 CREATE INDEX IF NOT EXISTS idx_contract_events_topic_ledger
   ON contract_events (topic, ledger);
 
@@ -72,6 +81,50 @@ CREATE TABLE IF NOT EXISTS hidden_portfolios (
   hidden_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Takedowns (src/cli/denylist.ts). cid_sha256 is the SHA-256 of the canonical CID, so entries
+-- from shared double-hash lists match without knowing the CID itself.
+CREATE TABLE IF NOT EXISTS cid_denylist (
+  cid_sha256  TEXT PRIMARY KEY,
+  cid         TEXT NOT NULL,
+  reason      TEXT NOT NULL,
+  reference   TEXT NOT NULL,
+  created_by  TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS cid_denylist_audit (
+  id          BIGSERIAL PRIMARY KEY,
+  action      TEXT NOT NULL CHECK (action IN ('add', 'remove')),
+  cid         TEXT NOT NULL,
+  cid_sha256  TEXT NOT NULL,
+  reason      TEXT,
+  reference   TEXT,
+  actor       TEXT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Operator moderation (src/cli/moderation.ts), with an append-only audit trail.
+CREATE TABLE IF NOT EXISTS moderation (
+  entity_type  TEXT NOT NULL CHECK (entity_type IN ('folder', 'portfolio', 'template')),
+  entity_key   TEXT NOT NULL,
+  state        TEXT NOT NULL CHECK (state IN ('hidden', 'flagged')),
+  reason       TEXT,
+  actor        TEXT NOT NULL,
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (entity_type, entity_key)
+);
+
+CREATE TABLE IF NOT EXISTS moderation_audit (
+  id           BIGSERIAL PRIMARY KEY,
+  entity_type  TEXT NOT NULL,
+  entity_key   TEXT NOT NULL,
+  action       TEXT NOT NULL CHECK (action IN ('set', 'clear')),
+  state        TEXT,
+  reason       TEXT,
+  actor        TEXT NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- Keyset listing indexes. The trailing owner column makes each ordering total,
 -- so a cursor on (timestamp, owner) never repeats or skips a row.
 CREATE INDEX IF NOT EXISTS idx_folders_claimed_at ON folders (claimed_at, owner);
@@ -94,7 +147,7 @@ ALTER TABLE templates ADD COLUMN IF NOT EXISTS to_ledger INTEGER;
 CREATE TABLE IF NOT EXISTS portfolios (
   owner          TEXT PRIMARY KEY,
   template_id    BIGINT NOT NULL,
-  ipfs_cid       TEXT NOT NULL,
+  ipfs_cid       TEXT,
   minted_at      TIMESTAMPTZ NOT NULL,
   updated_at     TIMESTAMPTZ NOT NULL,
   last_event_id  TEXT NOT NULL
@@ -108,6 +161,40 @@ CREATE TABLE IF NOT EXISTS admins (
   removed_at     TIMESTAMPTZ,
   last_event_id  TEXT NOT NULL
 );
+
+-- Partitioned event IDs are only globally unique when paired with their ledger.
+-- Keep provenance IDs in read models without an invalid FK to a non-unique key.
+DO $$
+DECLARE constraint_row RECORD;
+BEGIN
+  FOR constraint_row IN
+    SELECT conrelid::regclass AS relation, conname FROM pg_constraint
+    WHERE confrelid = 'contract_events'::regclass AND contype = 'f'
+  LOOP
+    EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I',
+      constraint_row.relation, constraint_row.conname);
+  END LOOP;
+END;
+$$;
+DROP INDEX IF EXISTS idx_contract_events_id;
+
+-- Upgrade a database created before last_event_id existed. Rows written by the old
+-- indexer have no provenance, so they are dropped and rebuilt from contract_events
+-- on the next replay (docs/operations.md). The tables are recreated above.
+DO $$
+DECLARE
+  t TEXT;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['folders', 'templates', 'portfolios', 'admins'] LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+       WHERE table_schema = current_schema() AND table_name = t AND column_name = 'last_event_id'
+    ) THEN
+      EXECUTE format('DROP TABLE %I CASCADE', t);
+    END IF;
+  END LOOP;
+END
+$$;
 
 -- Partitioned event IDs are only globally unique when paired with their ledger.
 -- Keep provenance IDs in read models without an invalid FK to a non-unique key.
@@ -179,6 +266,8 @@ CREATE TABLE IF NOT EXISTS templates (
   to_ledger      INTEGER
 );
 
+ALTER TABLE templates ADD COLUMN IF NOT EXISTS from_ledger INTEGER;
+ALTER TABLE templates ADD COLUMN IF NOT EXISTS to_ledger INTEGER;
 ALTER TABLE templates ADD COLUMN IF NOT EXISTS live_until_ledger INTEGER;
 ALTER TABLE templates ADD COLUMN IF NOT EXISTS ttl_checked_at TIMESTAMPTZ;
 
@@ -251,6 +340,30 @@ CREATE TABLE IF NOT EXISTS folder_versions (
   CHECK (to_ledger IS NULL OR to_ledger > from_ledger)
 );
 
+ALTER TABLE portfolio_versions ADD COLUMN IF NOT EXISTS ipfs_cid_raw TEXT;
+ALTER TABLE portfolio_versions ADD COLUMN IF NOT EXISTS cid_valid BOOLEAN;
+ALTER TABLE portfolio_versions ADD COLUMN IF NOT EXISTS cid_normalized TEXT;
+ALTER TABLE portfolio_versions ADD COLUMN IF NOT EXISTS from_ledger INTEGER;
+ALTER TABLE portfolio_versions ADD COLUMN IF NOT EXISTS to_ledger INTEGER;
+ALTER TABLE portfolio_versions ALTER COLUMN ipfs_cid DROP NOT NULL;
+-- Only rows written before ipfs_cid_raw existed need the backfill.
+UPDATE portfolio_versions SET ipfs_cid_raw = ipfs_cid, cid_valid = cid_normalized IS NOT NULL,
+  ipfs_cid = cid_normalized
+ WHERE ipfs_cid_raw IS NULL;
+ALTER TABLE portfolio_versions ALTER COLUMN ipfs_cid_raw SET NOT NULL;
+ALTER TABLE portfolio_versions ALTER COLUMN cid_valid SET NOT NULL;
+
+-- Version history for folder claims and template selections.
+CREATE TABLE IF NOT EXISTS folder_versions (
+  owner         TEXT NOT NULL,
+  from_ledger   INTEGER NOT NULL,
+  to_ledger     INTEGER,
+  name          TEXT,
+  template_id   BIGINT,
+  PRIMARY KEY (owner, from_ledger),
+  CHECK (to_ledger IS NULL OR to_ledger > from_ledger)
+);
+
 -- Version history for template metadata (tmpl_reg re-registration).
 CREATE TABLE IF NOT EXISTS template_versions (
   id             BIGINT NOT NULL,
@@ -294,7 +407,92 @@ CREATE TABLE IF NOT EXISTS indexer_state (
   key         TEXT NOT NULL,
   value       TEXT NOT NULL,
   version     BIGINT NOT NULL DEFAULT 0,
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (network, key)
+);
+
+-- Every retention/config/manual gap: ledgers that were never indexed.
+-- `filled_at` is set by an operator once the range has been backfilled.
+CREATE TABLE IF NOT EXISTS index_gaps (
+  id           BIGSERIAL PRIMARY KEY,
+  reason       TEXT NOT NULL CHECK (reason IN ('retention', 'config', 'manual')),
+  missed_from  INTEGER NOT NULL,
+  missed_to    INTEGER NOT NULL,
+  resumed_at   INTEGER NOT NULL,
+  filled_at    TIMESTAMPTZ,
+  detected_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (missed_from <= missed_to)
+);
+
+CREATE INDEX IF NOT EXISTS idx_index_gaps_open
+  ON index_gaps (missed_from) WHERE filled_at IS NULL;
+
+-- Enriched transactions: one row per tx_hash seen in contract_events, filled by
+-- the enrichment worker from RPC getTransaction (source account, fee, memo).
+CREATE TABLE IF NOT EXISTS transactions (
+  hash            TEXT PRIMARY KEY,
+  ledger          INTEGER,
+  source_account  TEXT,
+  fee_charged     BIGINT,
+  max_fee         BIGINT,
+  memo_type       TEXT,
+  memo            TEXT,
+  successful      BOOLEAN,
+  fee_bump        BOOLEAN NOT NULL DEFAULT FALSE,
+  muxed_source    TEXT,
+  envelope_xdr    TEXT,
+  enriched_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_ledger ON transactions (ledger);
+
+-- Transactional outbox: one row per (applied event, subscriber), written in the
+-- page transaction and delivered by src/outbox/dispatcher.ts.
+CREATE TABLE IF NOT EXISTS outbox (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  idempotency_key  TEXT NOT NULL UNIQUE,
+  event_id         TEXT NOT NULL,
+  subscriber       TEXT NOT NULL,
+  payload          JSONB NOT NULL,
+  state            TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'delivered', 'dead')),
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  max_attempts     INTEGER NOT NULL DEFAULT 5,
+  next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  locked_until     TIMESTAMPTZ,
+  locked_by        TEXT,
+  last_error       TEXT,
+  delivered_at     TIMESTAMPTZ,
+  dead_at          TIMESTAMPTZ,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_pending
+  ON outbox (next_attempt_at, created_at) WHERE state = 'pending';
+
+-- Pin status of each CID the indexer has seen (src/ipfs/reconcile.ts).
+CREATE TABLE IF NOT EXISTS ipfs_cid_status (
+  cid              TEXT PRIMARY KEY,
+  status           TEXT NOT NULL CHECK (status IN ('pinned', 'unavailable')),
+  last_checked_at  TIMESTAMPTZ,
+  last_error       TEXT,
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  next_check_at    TIMESTAMPTZ
+);
+
+-- Abuse control: per-client daily upload usage and blocked content hashes
+-- (src/middleware/uploadQuota.ts, src/cli/abuse.ts).
+CREATE TABLE IF NOT EXISTS upload_usage (
+  client_hash     TEXT NOT NULL,
+  day             DATE NOT NULL,
+  bytes_uploaded  BIGINT NOT NULL DEFAULT 0,
+  file_count      INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (client_hash, day)
+);
+
+CREATE TABLE IF NOT EXISTS content_blocklist (
+  content_hash  TEXT PRIMARY KEY,
+  reason        TEXT,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Runtime feature flags for incident response. Read by the API and indexer

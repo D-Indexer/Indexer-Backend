@@ -1,12 +1,10 @@
-import { Request, Response, NextFunction } from 'express';
+import type { ErrorRequestHandler, Request } from 'express';
 import { HttpError } from '../http/errors';
 import { logger } from '../utils/logger';
-import { errorReporter } from '../utils/errorReporter';
-import { recordDbTimeoutMetric } from './routeTimeout';
-import { getContext } from '../utils/context';
+import { noopErrorReporter, type ErrorReporter } from '../utils/errorReporter';
 
 function getRouteTemplate(req: Request): string | undefined {
-  const routePath = (req as Request & { route?: { path?: string } }).route?.path;
+  const routePath = (req.route as { path?: unknown } | undefined)?.path;
   if (typeof routePath === 'string' && routePath.length > 0) {
     return routePath;
   }
@@ -48,65 +46,64 @@ export function isDbStatementTimeoutError(err: unknown): boolean {
 /** SQLSTATEs raised by statement_timeout (query_canceled) and lock_timeout (lock_not_available). */
 const QUERY_TIMEOUT_CODES = ['57014', '55P03'];
 
-export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
-  // #187 – Map pg pool acquisition timeouts to 503 instead of 500.
-  const isPoolTimeout = err instanceof Error && err.message.toLowerCase().includes(POOL_TIMEOUT_MSG);
-  // #367 – Map per-route DB statement timeouts (57014 / query_timeout) to 503 with Retry-After.
-  const isStatementTimeout = isDbStatementTimeoutError(err);
+/** Final error middleware. Unexpected errors go to `reporter`. */
+export function createErrorHandler(reporter: ErrorReporter = noopErrorReporter): ErrorRequestHandler {
+  return (err: unknown, req, res, next) => {
+    // #187 – Map pg pool acquisition timeouts to 503 instead of 500.
+    const isPoolTimeout = err instanceof Error && err.message.toLowerCase().includes(POOL_TIMEOUT_MSG);
 
-  if (isStatementTimeout) {
-    const routeLabel = getContext()?.routeLabel ?? getRouteTemplate(_req) ?? 'unknown';
-    recordDbTimeoutMetric(routeLabel);
-    res.setHeader('Retry-After', DB_TIMEOUT_RETRY_AFTER_SECONDS);
-  }
-
-  const statusCode =
-    isPoolTimeout || isStatementTimeout ? 503 : err instanceof HttpError ? err.statusCode : 500;
-  const expose =
-    isPoolTimeout || isStatementTimeout ? true : err instanceof HttpError ? err.expose : false;
-  const message = isStatementTimeout
-    ? 'Service temporarily unavailable — database statement timeout exceeded. Please retry shortly.'
-    : isPoolTimeout
+    const statusCode = isPoolTimeout
+      ? 503
+      : err instanceof HttpError
+        ? err.statusCode
+        : clientErrorStatus(err);
+    const expose = isPoolTimeout || (err instanceof HttpError ? err.expose : statusCode < 500);
+    const message = isPoolTimeout
       ? 'Service temporarily overloaded — database pool exhausted. Please retry shortly.'
       : expose && err instanceof Error
         ? err.message
         : 'Internal server error';
 
-  logger.error('Request failed', {
-    statusCode,
-    requestId: _req.id,
-    method: _req.method,
-    path: _req.originalUrl,
-    error: err instanceof Error ? err.message : err,
-  });
+    logger.error('Request failed', {
+      statusCode,
+      requestId: req.id,
+      method: req.method,
+      path: req.originalUrl,
+      error: err instanceof Error ? err.message : err,
+    });
 
-  const isUnexpected = !(err instanceof HttpError) || statusCode >= 500;
-  if (isUnexpected) {
-    try {
-      errorReporter.captureException(err, {
-        requestId: _req.id,
-        method: _req.method,
-        route: getRouteTemplate(_req),
-        statusCode,
-      });
-    } catch (reportErr) {
-      logger.warn('Failed to report error', {
-        requestId: _req.id,
-        error: reportErr instanceof Error ? reportErr.message : reportErr,
+    if (statusCode >= 500) {
+      const route = getRouteTemplate(req);
+      reporter.captureError(err, {
+        requestId: req.id,
+        ...(route === undefined ? {} : { route }),
+        process: 'server',
+        extra: { method: req.method, statusCode },
       });
     }
-  }
 
-  if (err instanceof HttpError && err.headers) {
-    for (const [key, value] of Object.entries(err.headers)) {
-      res.setHeader(key, value);
+    // Too late for an error body: let Express destroy the connection.
+    if (res.headersSent) {
+      next(err);
+      return;
     }
-  }
 
-  res.status(statusCode).json({
-    error: message,
-    ...(err instanceof HttpError && err.code !== undefined ? { code: err.code } : {}),
-    ...(err instanceof HttpError && err.details !== undefined ? { details: err.details } : {}),
-    requestId: _req.id,
-  });
+    if (err instanceof HttpError) {
+      for (const [name, value] of Object.entries(err.headers)) res.setHeader(name, value);
+    }
+    res.status(statusCode).json({
+      error: message,
+      ...(err instanceof HttpError && err.details !== undefined ? { details: err.details } : {}),
+      requestId: req.id,
+    });
+  };
 }
+
+/** body-parser and Express errors carry their own 4xx status; everything else is a 500. */
+function clientErrorStatus(err: unknown): number {
+  if (!(err instanceof Error)) return 500;
+  const { status, expose } = err as Error & { status?: unknown; expose?: unknown };
+  return expose === true && typeof status === 'number' && status >= 400 && status < 500 ? status : 500;
+}
+
+export const errorHandler = createErrorHandler();

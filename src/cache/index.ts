@@ -1,4 +1,5 @@
 // src/cache/index.ts
+import { getEnv } from '../config/env';
 //
 // Small in-process LRU cache with per-key TTL, tag-based invalidation and
 // hit/miss counters. Designed to be used by API replicas together with a
@@ -40,10 +41,7 @@ interface CacheEntry<T = unknown> {
   tags: Set<string>;
 }
 
-export type InvalidationListener = (event: {
-  type: 'tag' | 'flush';
-  tag?: string;
-}) => void;
+export type InvalidationListener = (event: { type: 'tag' | 'flush'; tag?: string }) => void;
 
 export class LruCache {
   private readonly map = new Map<string, CacheEntry>();
@@ -227,19 +225,15 @@ export class LruCache {
 // ---------------------------------------------------------------------------
 
 export const cache = new LruCache({
-  maxSize: Number(process.env.CACHE_MAX_SIZE ?? 1000),
-  defaultTtlMs: Number(process.env.CACHE_DEFAULT_TTL_MS ?? 30_000),
+  maxSize: getEnv().CACHE_MAX_SIZE,
+  defaultTtlMs: getEnv().CACHE_DEFAULT_TTL_MS,
 });
 
 export function get<T = unknown>(key: string): T | undefined {
   return cache.get<T>(key);
 }
 
-export function set<T = unknown>(
-  key: string,
-  value: T,
-  options?: CacheEntryOptions,
-): void {
+export function set<T = unknown>(key: string, value: T, options?: CacheEntryOptions): void {
   cache.set(key, value, options);
 }
 
@@ -265,7 +259,7 @@ export function onInvalidate(listener: InvalidationListener): () => void {
 export async function getOrSet<T>(
   key: string,
   factory: () => Promise<T> | T,
-  options?: CacheEntryOptions,
+  options?: CacheEntryOptions
 ): Promise<T> {
   const cached = cache.get<T>(key);
   if (cached !== undefined) return cached;

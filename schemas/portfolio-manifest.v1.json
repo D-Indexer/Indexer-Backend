@@ -5,11 +5,7 @@
   "description": "Versioned schema for portfolio manifests stored on IPFS and rendered by templates. The schemaVersion field is a const of '1'; future versions will be published as separate files (e.g. portfolio-manifest.v2.json) and consumers should dispatch on schemaVersion.",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "schemaVersion",
-    "name",
-    "items"
-  ],
+  "required": ["schemaVersion", "name", "items"],
   "properties": {
     "schemaVersion": {
       "description": "Manifest schema version. Must be the string '1' for this schema.",
@@ -46,22 +42,12 @@
     "item": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "type",
-        "uri"
-      ],
+      "required": ["type", "uri"],
       "properties": {
         "type": {
           "description": "Kind of portfolio item.",
           "type": "string",
-          "enum": [
-            "image",
-            "video",
-            "audio",
-            "document",
-            "link",
-            "text"
-          ]
+          "enum": ["image", "video", "audio", "document", "link", "text"]
         },
         "uri": {
           "description": "Location of the item content (e.g. ipfs:// URI or https URL).",

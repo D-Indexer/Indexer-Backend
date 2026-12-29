@@ -1,7 +1,4 @@
-import type { Pool } from 'pg';
 import { Address, Keypair, StrKey, xdr } from '@stellar/stellar-base';
-import { registerJob } from '../jobs/runner';
-import type { EventSource } from './rpc';
 
 /**
  * Contract storage TTL tracking.
@@ -286,8 +283,9 @@ export async function refreshTtls(options: RefreshTtlOptions): Promise<RefreshTt
       await sleepFn(config.minDelayMs);
     }
 
-    const keys = batch.map(([ledgerKey]) => ledgerKey);
-    const keyed = batch.flatMap(([ledgerKey, entities]) => entities.map((entity) => ({ entity, ledgerKey })));
+    const batch = batches[i] ?? [];
+    const keyed = buildLedgerKeys(options.contractId, batch);
+    const keys = keyed.map((k) => k.ledgerKey);
 
     const fetched = await options.fetchLedgerEntries(keys);
     batchesFetched++;

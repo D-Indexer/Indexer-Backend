@@ -1,81 +1,51 @@
 import 'dotenv/config';
 import { getEnv } from '../config/env';
-import pool from '../db/client';
-import { readDigest } from './digest';
-import { listGaps, markGapFilled, readState, retryRejected, STATE, writeState } from './stellar';
-import { rebuildReadModel, rollbackReadModel } from './rebuild';
+import pool, { closeDefaultPool } from '../db/client';
+import {
+  listGaps,
+  markGapFilled,
+  readStaleness,
+  readState,
+  retryRejected,
+  STATE,
+  writeState,
+} from './stellar';
 
 const USAGE = `Usage:
   npm run indexer -- status                 Print indexer state as JSON
   npm run indexer -- reset-cursor <ledger>  Re-index from <ledger> (already-stored events are skipped)
-  npm run indexer -- rebuild --into <schema> [--batch-size <n>] [--catch-up-ledgers <k>] [--rollback-ttl-hours <h>] [--no-swap]
-                                            Replay stored events into <schema> and swap atomically
-  npm run indexer -- rebuild --rollback <schema>
-                                            Atomically roll back to a previously swapped schema
   npm run indexer -- healthcheck            Exit 1 if the indexer has not succeeded recently
                                             (manual use only; containers probe the embedded
-                                            /healthz and /readyz HTTP endpoints instead)`;
+                                            /healthz and /readyz HTTP endpoints instead)
+  npm run indexer -- retry-rejected [--topic <t>] [--since-ledger <n>] [--dry-run]
+                                            Re-decode stored rejected events and apply the ones that now decode
+  npm run indexer -- orphans                Print events whose parent row was never indexed
+  npm run indexer -- gaps [--open]          Print skipped ledger ranges
+  npm run indexer -- fill-gap <id>          Mark a skipped range as backfilled`;
 
-export type ParsedRebuildArgs =
-  | { mode: 'rebuild'; targetSchema: string; batchSize?: number; catchUpThresholdLedgers?: number; rollbackTtlHours?: number; swap: boolean }
-  | { mode: 'rollback'; fromSchema: string };
+type RetryArgs = { topic?: string; sinceLedger?: number; dryRun: boolean };
 
-export function parseRebuildArgs(args: string[]): ParsedRebuildArgs | null {
-  let targetSchema: string | undefined;
-  let rollbackSchema: string | undefined;
-  let batchSize: number | undefined;
-  let catchUpThresholdLedgers: number | undefined;
-  let rollbackTtlHours: number | undefined;
-  let swap = true;
-
+function parseRetryArgs(args: string[]): RetryArgs | null {
+  const parsed: RetryArgs = { dryRun: false };
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
-    switch (flag) {
-      case '--into':
-        targetSchema = args[++i];
-        break;
-      case '--rollback':
-        rollbackSchema = args[++i];
-        break;
-      case '--batch-size': {
-        const val = Number(args[++i]);
-        if (!Number.isInteger(val) || val <= 0) return null;
-        batchSize = val;
-        break;
+    if (flag === '--dry-run') {
+      parsed.dryRun = true;
+    } else if (flag === '--topic' || flag === '--since-ledger') {
+      const value = args[++i];
+      if (value === undefined) return null;
+      if (flag === '--topic') {
+        parsed.topic = value;
+      } else {
+        const ledger = Number(value);
+        if (!Number.isInteger(ledger) || ledger <= 0) return null;
+        parsed.sinceLedger = ledger;
       }
-      case '--catch-up-ledgers': {
-        const val = Number(args[++i]);
-        if (!Number.isInteger(val) || val < 0) return null;
-        catchUpThresholdLedgers = val;
-        break;
-      }
-      case '--rollback-ttl-hours': {
-        const val = Number(args[++i]);
-        if (!Number.isInteger(val) || val <= 0) return null;
-        rollbackTtlHours = val;
-        break;
-      }
-      case '--no-swap':
-        swap = false;
-        break;
-      default:
-        return null;
+    } else {
+      return null;
     }
   }
-
-  if (rollbackSchema && targetSchema) return null;
-  if (rollbackSchema) return { mode: 'rollback', fromSchema: rollbackSchema };
-  if (targetSchema) {
-    return {
-      mode: 'rebuild',
-      targetSchema,
-      batchSize,
-      catchUpThresholdLedgers,
-      rollbackTtlHours,
-      swap,
-    };
-  }
-  return null;
+  return parsed;
 }
 
 export async function run(args: string[]): Promise<number> {
@@ -83,11 +53,10 @@ export async function run(args: string[]): Promise<number> {
   switch (command) {
     case 'status': {
       const state = await readState(pool);
-      const ipfs = await pool.query(
+      const { rows } = await pool.query<{ status: string; count: number }>(
         `SELECT status, COUNT(*)::int AS count FROM ipfs_cid_status GROUP BY status`
       );
-      const counts: Record<string, number> = {};
-      for (const row of ipfs.rows as Array<{ status: string; count: number }>) counts[row.status] = row.count;
+      const ipfs = Object.fromEntries(rows.map((row) => [row.status, row.count]));
       console.log(JSON.stringify({ ...state, ipfs }, null, 2));
       return 0;
     }
@@ -99,7 +68,6 @@ export async function run(args: string[]): Promise<number> {
       }
       await writeState(pool, {
         [STATE.cursor]: null,
-        [STATE.lastEventId]: null,
         [STATE.startLedger]: String(ledger),
         [STATE.status]: 'ok',
         [STATE.lastError]: null,
@@ -144,44 +112,11 @@ export async function run(args: string[]): Promise<number> {
       console.log(`Gap ${id} marked filled.`);
       return 0;
     }
-    case 'digest': {
-      const atLedger = arg === undefined ? undefined : Number(args[2]);
-      const validLedger = atLedger === undefined || (Number.isInteger(atLedger) && atLedger > 0);
-      if ((arg !== undefined && arg !== '--at-ledger') || !validLedger || args.length > 3) {
-        console.error('digest: invalid arguments');
-        console.error(USAGE);
-        return 2;
-      }
-      console.log(JSON.stringify(await readDigest(pool, atLedger), null, 2));
-      return 0;
-    }
     case 'healthcheck': {
       const state = await readState(pool);
       const { stale } = await readStaleness(pool, getEnv().INDEXER_STALE_AFTER_MS);
       if (stale) console.error(`indexer unhealthy: ${JSON.stringify(state)}`);
       return stale ? 1 : 0;
-    }
-    case 'rebuild': {
-      const parsed = parseRebuildArgs(args.slice(1));
-      if (!parsed) {
-        console.error('rebuild: invalid arguments');
-        console.error(USAGE);
-        return 2;
-      }
-      if (parsed.mode === 'rollback') {
-        const result = await rollbackReadModel(pool, { fromSchema: parsed.fromSchema });
-        console.log(JSON.stringify(result, null, 2));
-        return 0;
-      }
-      const result = await rebuildReadModel(pool, {
-        targetSchema: parsed.targetSchema,
-        batchSize: parsed.batchSize,
-        catchUpThresholdLedgers: parsed.catchUpThresholdLedgers,
-        rollbackTtlHours: parsed.rollbackTtlHours,
-        swap: parsed.swap,
-      });
-      console.log(JSON.stringify(result, null, 2));
-      return 0;
     }
     case 'orphans': {
       const { rows } = await pool.query(
@@ -191,6 +126,10 @@ export async function run(args: string[]): Promise<number> {
       console.log(JSON.stringify(rows, null, 2));
       return 0;
     }
+    case 'help':
+    case '--help':
+      console.log(USAGE);
+      return 0;
     default:
       console.error(USAGE);
       return 2;
@@ -206,5 +145,5 @@ if (require.main === module) {
       console.error(err instanceof Error ? err.message : err);
       process.exitCode = 1;
     })
-    .finally(() => pool.end());
+    .finally(closeDefaultPool);
 }

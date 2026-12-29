@@ -179,7 +179,7 @@ async function enqueueDueCronRuns(pool: Pool): Promise<void> {
     await pool.query(
       `INSERT INTO job_runs (job_name, scheduled_for, status, attempt, run_at)
        VALUES ($1, $2, 'pending', 0, $2)
-       ON CONFLICT (job_name, scheduled_for) DO NOTHING`,
+       ON CONFLICT (job_name, scheduled_for) WHERE scheduled_for IS NOT NULL DO NOTHING`,
       [def.name, scheduledFor]
     );
   }
@@ -234,12 +234,12 @@ async function claimOne(pool: Pool): Promise<ClaimedRun | null> {
         LIMIT 1`
     );
 
-    if (rows.length === 0) {
+    const run = rows[0];
+    if (!run) {
       await client.query('COMMIT');
       return null;
     }
 
-    const run = rows[0];
     const def = registry.get(run.job_name);
     const leaseMs = def?.leaseMs ?? 60_000;
 
@@ -445,14 +445,6 @@ interface ParsedCron {
   dow: CronField;
 }
 
-const CRON_RANGES: Array<[number, number]> = [
-  [0, 59], // minute
-  [0, 23], // hour
-  [1, 31], // dom
-  [1, 12], // month
-  [0, 6], // dow (0 = Sunday)
-];
-
 export function isValidCron(expr: string): boolean {
   try {
     parseCron(expr);
@@ -463,15 +455,16 @@ export function isValidCron(expr: string): boolean {
 }
 
 function parseCron(expr: string): ParsedCron {
-  const parts = expr.trim().split(/\s+/);
-  if (parts.length !== 5) throw new Error('cron must have 5 fields');
-  const fields = parts.map((p, i) => parseField(p, CRON_RANGES[i][0], CRON_RANGES[i][1]));
+  const [minute, hour, dom, month, dow, ...rest] = expr.trim().split(/\s+/);
+  if (!minute || !hour || !dom || !month || !dow || rest.length > 0) {
+    throw new Error('cron must have 5 fields');
+  }
   return {
-    minute: fields[0],
-    hour: fields[1],
-    dom: fields[2],
-    month: fields[3],
-    dow: fields[4],
+    minute: parseField(minute, 0, 59),
+    hour: parseField(hour, 0, 23),
+    dom: parseField(dom, 1, 31),
+    month: parseField(month, 1, 12),
+    dow: parseField(dow, 0, 6), // 0 = Sunday
   };
 }
 
@@ -484,24 +477,24 @@ function parseField(field: string, min: number, max: number): CronField {
       for (let v = min; v <= max; v++) values.add(v);
       continue;
     }
-    const stepMatch = part.match(/^(\*|\d+(?:-\d+)?)\/(\d+)$/);
-    if (stepMatch) {
-      const step = parseInt(stepMatch[2], 10);
+    const [, range, every] = part.match(/^(\*|\d+(?:-\d+)?)\/(\d+)$/) ?? [];
+    if (range && every) {
+      const step = parseInt(every, 10);
       if (step <= 0) throw new Error(`invalid step in "${part}"`);
       let lo = min;
       let hi = max;
-      if (stepMatch[1] !== '*') {
-        const [a, b] = stepMatch[1].split('-').map((n) => parseInt(n, 10));
-        lo = a;
-        hi = b ?? max;
+      if (range !== '*') {
+        const [a = '', b] = range.split('-');
+        lo = parseInt(a, 10);
+        hi = b === undefined ? max : parseInt(b, 10);
       }
       for (let v = lo; v <= hi; v += step) values.add(v);
       continue;
     }
-    const rangeMatch = part.match(/^(\d+)-(\d+)$/);
-    if (rangeMatch) {
-      const a = parseInt(rangeMatch[1], 10);
-      const b = parseInt(rangeMatch[2], 10);
+    const [, from, to] = part.match(/^(\d+)-(\d+)$/) ?? [];
+    if (from && to) {
+      const a = parseInt(from, 10);
+      const b = parseInt(to, 10);
       if (a < min || b > max || a > b) throw new Error(`invalid range "${part}"`);
       for (let v = a; v <= b; v++) values.add(v);
       continue;

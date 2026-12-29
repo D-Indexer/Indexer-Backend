@@ -638,8 +638,10 @@ starting the profile to confirm the proxies route traffic.
 
 =======
 
-Both processes handle SIGTERM/SIGINT. The API stops accepting connections and closes the
-pool. The indexer finishes the in-flight page (one transaction) and stops. Either exits
+Both processes handle SIGTERM/SIGINT. The API stops accepting connections,
+closes idle keep-alive sockets, answers the requests still in flight with `Connection: close`
+and closes the pool. Connections still open after `SHUTDOWN_FORCE_CLOSE_MS` are destroyed and
+the exit code is 1. The indexer finishes the in-flight page (one transaction) and stops. Either exits
 non-zero after `SHUTDOWN_TIMEOUT_MS`. An interrupted page is rolled back and re-read on the
 next start.
 

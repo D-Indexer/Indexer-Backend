@@ -1,10 +1,15 @@
-import { Router, Request, Response } from 'express';
-import { Readable } from 'stream';
-import { pipeline } from 'stream/promises';
+import { Router, type Request, type Response } from 'express';
+import type { Pool } from 'pg';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { logger } from '../utils/logger';
 import type { Dependencies } from './collections';
 
-const IPFS_API = process.env.IPFS_API || 'http://127.0.0.1:5001';
+export interface IpfsRoutesDeps {
+  db: Pick<Pool, 'query'>;
+  /** Kubo RPC API base URL. */
+  apiUrl: string;
+}
 
 // CIDv0: Qm... (base58btc, 46 chars)
 // CIDv1: b... (base32) or other multibase prefixes; keep it permissive but safe.
@@ -52,9 +57,8 @@ const CONTENT_TYPE_BY_EXT: Record<string, string> = {
 
 function sniffContentType(path: string, upstreamType?: string | null): string {
   const ext = path.split('.').pop()?.toLowerCase() ?? '';
-  if (ext && CONTENT_TYPE_BY_EXT[ext]) {
-    return CONTENT_TYPE_BY_EXT[ext];
-  }
+  const known = CONTENT_TYPE_BY_EXT[ext];
+  if (known) return known;
   if (upstreamType && upstreamType !== 'application/octet-stream') {
     return upstreamType;
   }
@@ -71,18 +75,24 @@ function setSecurityHeaders(res: Response, cid: string): void {
   );
 }
 
-function buildUpstreamUrl(cid: string, subPath: string): string {
+function buildUpstreamUrl(apiUrl: string, cid: string, subPath: string): string {
   const encodedPath = subPath
     .split('/')
     .filter((seg) => seg.length > 0)
     .map((seg) => encodeURIComponent(seg))
     .join('/');
-  const base = `${IPFS_API}/api/v0/cat?arg=${encodeURIComponent(`/ipfs/${cid}`)}`;
+  const base = `${apiUrl}/api/v0/cat?arg=${encodeURIComponent(`/ipfs/${cid}`)}`;
   return encodedPath ? `${base}/${encodedPath}` : base;
 }
 
-async function streamFromKubo(req: Request, res: Response, cid: string, subPath: string): Promise<void> {
-  const url = buildUpstreamUrl(cid, subPath);
+async function streamFromKubo(
+  req: Request,
+  res: Response,
+  apiUrl: string,
+  cid: string,
+  subPath: string
+): Promise<void> {
+  const url = buildUpstreamUrl(apiUrl, cid, subPath);
 
   const headers: Record<string, string> = {};
   if (req.headers.range) {
@@ -93,7 +103,10 @@ async function streamFromKubo(req: Request, res: Response, cid: string, subPath:
   try {
     upstream = await fetch(url, { method: 'POST', headers });
   } catch (err) {
-    logger.error('Failed to contact Kubo for IPFS content', { err, cid });
+    logger.error('Failed to contact Kubo for IPFS content', {
+      cid,
+      error: err instanceof Error ? err.message : err,
+    });
     if (!res.headersSent) {
       res.status(502).json({ error: 'IPFS gateway unavailable' });
     }
@@ -146,83 +159,39 @@ async function streamFromKubo(req: Request, res: Response, cid: string, subPath:
     await pipeline(nodeStream, res);
   } catch (err) {
     // Client disconnects / aborted streams are expected; log at debug level.
-    logger.debug('IPFS stream terminated', { err, cid });
+    logger.debug('IPFS stream terminated', { cid, error: err instanceof Error ? err.message : err });
     if (!res.writableEnded) {
       res.destroy();
     }
   }
 }
 
-export function createIpfsRoutes({ db }: Dependencies): Router {
+export function createIpfsRoutes({ db, apiUrl }: IpfsRoutesDeps): Router {
   const router = Router();
-  async function isCidReferenced(cid: string) {
-    const result = await db.query(
-      'SELECT 1 FROM portfolios WHERE ipfs_cid=$1 AND NOT EXISTS (SELECT 1 FROM hidden_portfolios h WHERE h.owner=portfolios.owner) LIMIT 1',
-      [cid]
-    );
-    return result.rowCount === 1;
-  }
-  router.get('/:cid/*path', async (req: Request, res: Response) => {
-    const rawCid = req.params.cid;
-    const subPath = (req.params as { path?: string[] }).path?.join('/');
 
-    if (typeof rawCid !== 'string' || !isValidCid(rawCid)) {
+  const serve = async (req: Request, res: Response, cid: string, subPath: string): Promise<void> => {
+    if (!isValidCid(cid)) {
       res.status(400).json({ error: 'Invalid CID' });
       return;
     }
-
-    const cid = rawCid;
-
-    let referenced: boolean;
-    try {
-      referenced = await isCidReferenced(cid);
-    } catch (err) {
-      logger.error('Failed to check IPFS allow-list', { err, cid });
-      res.status(500).json({ error: 'Internal error' });
-      return;
-    }
-
-    if (!referenced) {
-      // Do not contact Kubo for unreferenced CIDs.
-      res.status(404).json({ error: 'Not found' });
-      return;
-    }
-
-    const safeSubPath = (subPath ?? '').replace(/^\/+/, '');
-    if (safeSubPath.split('/').some((seg) => seg === '..' || seg === '.')) {
+    if (subPath.split('/').some((seg) => seg === '..' || seg === '.')) {
       res.status(400).json({ error: 'Invalid path' });
       return;
     }
-
-    await streamFromKubo(req, res, cid, safeSubPath);
-  });
-
-  // Also support the bare CID (no sub-path) case.
-  router.get('/:cid', async (req: Request, res: Response) => {
-    const rawCid = req.params.cid;
-
-    if (typeof rawCid !== 'string' || !isValidCid(rawCid)) {
-      res.status(400).json({ error: 'Invalid CID' });
-      return;
-    }
-
-    let referenced: boolean;
-    try {
-      referenced = await isCidReferenced(rawCid);
-    } catch (err) {
-      logger.error('Failed to check IPFS allow-list', { err, cid: rawCid });
-      res.status(500).json({ error: 'Internal error' });
-      return;
-    }
-
-    if (!referenced) {
+    // Do not contact Kubo for unreferenced CIDs.
+    if (!(await isCidReferenced(db, cid))) {
       res.status(404).json({ error: 'Not found' });
       return;
     }
+    await streamFromKubo(req, res, apiUrl, cid, subPath);
+  };
 
-    await streamFromKubo(req, res, rawCid, '');
+  router.get('/:cid', (req, res) => serve(req, res, req.params.cid, ''));
+  // Express 5: a named wildcard is an array of path segments.
+  router.get('/:cid/*splat', (req, res) => {
+    const { cid, splat } = req.params as unknown as { cid: string; splat: string[] };
+    return serve(req, res, cid, splat.join('/'));
   });
 
   return router;
 }
-export default createIpfsRoutes;

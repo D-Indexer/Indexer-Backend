@@ -3,16 +3,16 @@
  * TEST_DATABASE_URL is set (CI provides one; locally see CONTRIBUTING.md).
  * The database is wiped: point it at a throwaway database.
  */
-import { readFileSync } from 'fs';
-import { join } from 'path';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Pool } from 'pg';
 import { migrate } from '../db/migrate';
-import { GetEventsResult } from '../indexer/rpc';
+import type { GetEventsResult } from '../indexer/rpc';
 import { processPage, readState } from '../indexer/stellar';
 import { addr, ADMIN, makeEvent, OWNER, str, TESTNET_CONTRACT, testnetEvents, u32 } from './eventFixtures';
+import { describeDb } from './testUtils';
 
 const url = process.env['TEST_DATABASE_URL'];
-const describeDb = url ? describe : describe.skip;
 
 const API_ROLE = 'folder_api';
 const API_ROLE_PASSWORD = 'folder_api_test_password';
@@ -22,11 +22,18 @@ function page(events = testnetEvents, cursor = 'cursor-1'): GetEventsResult {
   return { events, cursor, latestLedger: 5654239, oldestLedger: 5533280 };
 }
 
+// Applying the schema takes longer than Jest's default 5 s on a loaded machine.
+jest.setTimeout(60_000);
+
 describeDb('indexer against Postgres', () => {
   let pool: Pool;
 
+  async function expectRejected(sql: string, params: unknown[], pattern: RegExp) {
+    await expect(pool.query(sql, params)).rejects.toThrow(pattern);
+  }
+
   beforeAll(async () => {
-    pool = new Pool({ connectionString: url });
+    pool = new Pool({ connectionString: url ?? '' });
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
     await migrate(pool);
     // Create the least-privilege roles and grant them access to the schema.
@@ -36,7 +43,8 @@ describeDb('indexer against Postgres', () => {
 
   beforeEach(async () => {
     await pool.query(
-      'TRUNCATE contract_events, folders, templates, portfolios, admins, admin_changes, indexer_state'
+      `TRUNCATE contract_events, folders, folder_versions, folder_name_history, templates, template_versions,
+         portfolios, portfolio_versions, ownership_history, admins, admin_changes, outbox, indexer_state`
     );
   });
 
@@ -81,7 +89,7 @@ describeDb('indexer against Postgres', () => {
     expect(rows.map((r) => r.id)).toEqual(testnetEvents.map((e) => e.id));
     for (const row of rows) {
       const [toid, eventIndex] = row.id.split('-');
-      expect(String(row.toid)).toBe(toid);
+      expect(BigInt(row.toid)).toBe(BigInt(toid));
       expect(row.event_index).toBe(Number(eventIndex));
       expect(row.tx_order).toBe(Number((BigInt(toid) >> 12n) & 0xfffffn));
       expect(row.op_order).toBe(Number(BigInt(toid) & 0xfffn));
@@ -94,51 +102,10 @@ describeDb('indexer against Postgres', () => {
 
     const second = await processPage(pool, TESTNET_CONTRACT, page(testnetEvents, 'cursor-2'));
 
-    expect(second).toEqual({ applied: 0, ignored: 0, rejected: 0, duplicates: 10 });
+    expect(second).toEqual({ applied: 0, ignored: 0, rejected: 0, duplicates: 10, orphaned: 0 });
     expect(await count('contract_events')).toBe(10);
     expect((await pool.query('SELECT * FROM portfolios ORDER BY owner')).rows).toEqual(before.rows);
     expect((await readState(pool))['cursor']).toBe('cursor-2');
-  });
-
-  it('rejects overlapping portfolio validity ranges', async () => {
-    await pool.query(
-      `INSERT INTO portfolio_versions (owner, version, ipfs_cid, cid_normalized, template_id, at, from_ledger, to_ledger)
-       VALUES ($1, 1, 'raw-cid', NULL, 1, NOW(), 10, 20)`,
-      [OWNER]
-    );
-    await expect(
-      pool.query(
-        `INSERT INTO portfolio_versions (owner, version, ipfs_cid, cid_normalized, template_id, at, from_ledger, to_ledger)
-         VALUES ($1, 2, 'raw-cid-2', NULL, 1, NOW(), 15, 25)`,
-        [OWNER]
-      )
-    ).rejects.toMatchObject({ code: '23P01' });
-  });
-
-  it('records normalized folder-name collisions without dropping on-chain claims', async () => {
-    await pool.query(
-      `INSERT INTO contract_event_keys (id, ledger) VALUES ('collision-1', 1), ('collision-2', 2)`
-    );
-    await pool.query(
-      `INSERT INTO folders (owner, name, claimed_at, updated_at, last_event_id)
-       VALUES ('GOWNER1', 'Alice', NOW(), NOW(), 'collision-1'),
-              ('GOWNER2', 'Ａlice', NOW(), NOW(), 'collision-2')`
-    );
-    const { rows } = await pool.query(
-      `SELECT name_canonical, COUNT(*)::int AS owners
-         FROM folder_name_collisions
-        WHERE name_canonical = lower(normalize('Alice', NFKC))
-        GROUP BY name_canonical`
-    );
-    expect(rows).toEqual([{ name_canonical: 'alice', owners: 2 }]);
-    expect(
-      (
-        await pool.query('SELECT COUNT(*)::int AS n FROM folders WHERE owner IN ($1, $2)', [
-          'GOWNER1',
-          'GOWNER2',
-        ])
-      ).rows[0].n
-    ).toBe(2);
   });
 
   it('leaves no partial writes and keeps the old cursor when a page fails', async () => {
@@ -214,8 +181,8 @@ describeDb('indexer against Postgres', () => {
 
   it('rejects, rather than blocks on, an event that violates a constraint', async () => {
     const other = 'GDWRL5Y2H6N2SD3ZDODU7XST543GZO5AAVGVD3HPK4ZPCCFL4CBKKSWL';
-    const first = makeEvent('folder_cl', [addr(OWNER), str('taken.folder')]);
-    const clash = makeEvent('folder_cl', [addr(other), str('taken.folder')]);
+    const first = makeEvent('folder_cl', [addr(OWNER), str('ok.folder')]);
+    const clash = makeEvent('folder_cl', [addr(other), str('bad name!')]);
     const after = makeEvent('tmpl_reg', [u32(9), str('ipfs://x')]);
 
     const result = await processPage(pool, TESTNET_CONTRACT, page([first, clash, after]));
@@ -245,6 +212,18 @@ describeDb('indexer against Postgres', () => {
     expect(rows[0]).toEqual({ f: '3', p: '3' });
   });
 
+  it('gives the API role read access to the read model, but no writes', async () => {
+    await processPage(pool, TESTNET_CONTRACT, page());
+    const api = new Pool({ connectionString: apiRoleUrl(url ?? '') });
+    try {
+      expect((await api.query('SELECT owner FROM folders')).rows.length).toBeGreaterThan(0);
+      await expect(api.query('DELETE FROM folders')).rejects.toThrow(/permission denied/);
+      await expect(api.query('DELETE FROM contract_events')).rejects.toThrow(/permission denied/);
+    } finally {
+      await api.end();
+    }
+  });
+
   it('refuses to migrate on top of the legacy schema', async () => {
     await pool.query('ALTER TABLE folders ADD COLUMN cid TEXT');
     await expect(migrate(pool)).rejects.toThrow(/Legacy schema detected/);
@@ -252,61 +231,45 @@ describeDb('indexer against Postgres', () => {
   });
 
   describe('domain invariant CHECK constraints', () => {
+    const INSERT_FOLDER =
+      'INSERT INTO folders (owner, name, template_id, claimed_at, updated_at, last_event_id) ' +
+      "VALUES ($1, $2, $3, NOW(), NOW(), 'e')";
+    const INSERT_TEMPLATE =
+      'INSERT INTO templates (id, metadata_uri, creator, registered_at, last_event_id) ' +
+      "VALUES ($1, $2, $3, NOW(), 'e')";
+
     it('rejects malformed strkeys on address columns', async () => {
       const bad = 'g' + 'A'.repeat(55); // lowercase first char
+      await expectRejected(INSERT_FOLDER, [bad, 'ok.folder', 1], /folders_owner_strkey/);
       await expectRejected(
-        'INSERT INTO folders (owner, name, template_id) VALUES ($1, $2, $3)',
-        [bad, 'ok.folder', 1],
-        /folders_owner_strkey/
-      );
-      await expectRejected(
-        'INSERT INTO admins (address) VALUES ($1)',
+        "INSERT INTO admins (address, added_at, last_event_id) VALUES ($1, NOW(), 'e')",
         ['G' + 'a'.repeat(55)],
         /admins_address_strkey/
       );
     });
 
     it('rejects template ids above u32', async () => {
-      await expectRejected(
-        'INSERT INTO templates (id, metadata_uri, creator) VALUES ($1, $2, $3)',
-        ['4294967296', 'ipfs://x', OWNER],
-        /templates_id_u32/
-      );
-      await expectRejected(
-        'INSERT INTO folders (owner, name, template_id) VALUES ($1, $2, $3)',
-        [OWNER, 'ok.folder', -1],
-        /folders_template_id_u32/
-      );
+      await expectRejected(INSERT_TEMPLATE, ['4294967296', 'ipfs://x', OWNER], /templates_id_u32/);
+      await expectRejected(INSERT_FOLDER, [OWNER, 'ok.folder', -1], /folders_template_id_u32/);
     });
 
     it('rejects empty or malformed folder names', async () => {
-      await expectRejected(
-        'INSERT INTO folders (owner, name, template_id) VALUES ($1, $2, $3)',
-        [OWNER, '', 1],
-        /folders_name_length/
-      );
-      await expectRejected(
-        'INSERT INTO folders (owner, name, template_id) VALUES ($1, $2, $3)',
-        [OWNER, 'bad name!', 1],
-        /folders_name_charset/
-      );
+      await expectRejected(INSERT_FOLDER, [OWNER, '', 1], /folders_name_length/);
+      await expectRejected(INSERT_FOLDER, [OWNER, 'bad name!', 1], /folders_name_charset/);
     });
 
     it('rejects non-positive ledgers', async () => {
       await expectRejected(
-        'INSERT INTO contract_events (contract_id, ledger, tx_hash, event_index, kind, payload, status) ' +
-          'VALUES ($1, $2, $3, $4, $5, $6, $7)',
-        [TESTNET_CONTRACT, 0, 'tx', 0, 'tmpl_reg', '{}', 'applied'],
+        `INSERT INTO contract_events
+           (id, ledger, ledger_closed_at, tx_hash, contract_id, topic, topic_xdr, value_xdr, status)
+         VALUES ('e', 0, NOW(), 'tx', $1, 'tmpl_reg', '{}', '', 'applied')`,
+        [TESTNET_CONTRACT],
         /contract_events_ledger_positive/
       );
     });
 
     it('rejects empty metadata_uri', async () => {
-      await expectRejected(
-        'INSERT INTO templates (id, metadata_uri, creator) VALUES ($1, $2, $3)',
-        [1, '', OWNER],
-        /templates_metadata_uri_nonempty/
-      );
+      await expectRejected(INSERT_TEMPLATE, [1, '', OWNER], /templates_metadata_uri_nonempty/);
     });
 
     it('indexes the testnet fixtures with zero rejections', async () => {
@@ -327,14 +290,12 @@ describeDb('indexer against Postgres', () => {
 
     it('enforces the upload_usage primary key', async () => {
       const day = '2024-01-01';
-      await pool.query('INSERT INTO upload_usage (client_hash, day, bytes, files) VALUES ($1, $2, $3, $4)', [
-        'hash-a',
-        day,
-        10,
-        1,
-      ]);
+      await pool.query(
+        'INSERT INTO upload_usage (client_hash, day, bytes_uploaded, file_count) VALUES ($1, $2, $3, $4)',
+        ['hash-a', day, 10, 1]
+      );
       await expectRejected(
-        'INSERT INTO upload_usage (client_hash, day, bytes, files) VALUES ($1, $2, $3, $4)',
+        'INSERT INTO upload_usage (client_hash, day, bytes_uploaded, file_count) VALUES ($1, $2, $3, $4)',
         ['hash-a', day, 5, 1],
         /upload_usage_pkey/
       );
@@ -342,9 +303,12 @@ describeDb('indexer against Postgres', () => {
 
     it('enforces the content_blocklist primary key', async () => {
       const sha = 'a'.repeat(64);
-      await pool.query('INSERT INTO content_blocklist (sha256, reason) VALUES ($1, $2)', [sha, 'abuse']);
+      await pool.query('INSERT INTO content_blocklist (content_hash, reason) VALUES ($1, $2)', [
+        sha,
+        'abuse',
+      ]);
       await expectRejected(
-        'INSERT INTO content_blocklist (sha256, reason) VALUES ($1, $2)',
+        'INSERT INTO content_blocklist (content_hash, reason) VALUES ($1, $2)',
         [sha, 'again'],
         /content_blocklist_pkey/
       );

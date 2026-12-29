@@ -9,7 +9,6 @@
   "modulePathIgnorePatterns": ["<rootDir>/dist/"],
   "moduleFileExtensions": ["ts", "js"],
   "setupFiles": ["<rootDir>/src/__tests__/jest.env.ts"],
-  "transform": {
-    "^.+\\.ts$": ["ts-jest", { "isolatedModules": true }]
-  }
+  "coverageDirectory": "coverage",
+  "coverageReporters": ["json", "text-summary"]
 }

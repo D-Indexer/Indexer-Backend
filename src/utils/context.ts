@@ -53,11 +53,9 @@ export function runWithContext<T>(
   fn: () => T
 ): T {
   const context: RequestContext = {
-    requestId: seed.requestId,
-    pageId: seed.pageId,
-    cursor: seed.cursor,
-    dbTimeoutMs: seed.dbTimeoutMs,
-    routeLabel: seed.routeLabel,
+    ...(seed.requestId === undefined ? {} : { requestId: seed.requestId }),
+    ...(seed.pageId === undefined ? {} : { pageId: seed.pageId }),
+    ...(seed.cursor === undefined ? {} : { cursor: seed.cursor }),
     timings: { ...(seed.timings ?? {}) },
   };
   return storage.run(context, fn);

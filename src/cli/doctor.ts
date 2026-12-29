@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { getProcessEnv } from '../config/env';
 /**
  * `doctor` command: diagnoses configuration and dependencies end to end.
  *
@@ -15,8 +16,7 @@
  * partially masked) before being included in output.
  */
 
-import { createRequire } from 'node:module';
-import { assessReplicationSlots } from './replicationSlots';
+import { Client } from 'pg';
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -152,16 +152,6 @@ export function redactMessage(message: string, env: NodeJS.ProcessEnv): string {
 /* Default dependency implementations                                         */
 /* -------------------------------------------------------------------------- */
 
-const require = createRequire(import.meta.url);
-
-function loadOptional<T>(moduleName: string): T | undefined {
-  try {
-    return require(moduleName) as T;
-  } catch {
-    return undefined;
-  }
-}
-
 export function createDefaultDeps(env: NodeJS.ProcessEnv): DoctorDeps {
   return {
     now: () => Date.now(),
@@ -186,19 +176,19 @@ export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult 
       present.push(name);
     }
   }
-  if (env.DATABASE_URL && !/^postgres(ql)?:\/\//.test(env.DATABASE_URL)) {
+  if (env['DATABASE_URL'] && !/^postgres(ql)?:\/\//.test(env['DATABASE_URL'])) {
     problems.push('DATABASE_URL must be a postgres:// or postgresql:// URL');
   }
-  if (env.RPC_URL) {
+  if (env['RPC_URL']) {
     try {
-      new URL(env.RPC_URL);
+      new URL(env['RPC_URL']);
     } catch {
       problems.push('RPC_URL is not a valid URL');
     }
   }
-  if (env.KUBO_URL) {
+  if (env['KUBO_URL']) {
     try {
-      new URL(env.KUBO_URL);
+      new URL(env['KUBO_URL']);
     } catch {
       problems.push('KUBO_URL is not a valid URL');
     }
@@ -207,11 +197,9 @@ export function defaultValidateEnv(env: NodeJS.ProcessEnv): EnvValidationResult 
 }
 
 function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
-  const pg = loadOptional<{ Client: new (cfg: { connectionString: string }) => any }>('pg');
-  const connectionString = env.DATABASE_URL ?? '';
+  const connectionString = env['DATABASE_URL'] ?? '';
   const getClient = async () => {
-    if (!pg) throw new Error('pg module not installed');
-    const client = new pg.Client({ connectionString });
+    const client = new Client({ connectionString });
     await client.connect();
     return client;
   };
@@ -302,16 +290,16 @@ function createDefaultDbProbe(env: NodeJS.ProcessEnv): DbProbe {
 }
 
 function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
-  const rpcUrl = env.RPC_URL ?? '';
-  const contractId = env.CONTRACT_ID ?? '';
-  const call = async (method: string, params: unknown): Promise<any> => {
+  const rpcUrl = env['RPC_URL'] ?? '';
+  const contractId = env['CONTRACT_ID'] ?? '';
+  const call = async (method: string, params: unknown): Promise<Record<string, unknown> | undefined> => {
     const res = await fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     });
     if (!res.ok) throw new Error(`RPC HTTP ${res.status}`);
-    const body = (await res.json()) as any;
+    const body = (await res.json()) as { error?: { message?: string }; result?: Record<string, unknown> };
     if (body.error) throw new Error(`RPC error: ${body.error.message ?? 'unknown'}`);
     return body.result;
   };
@@ -319,8 +307,8 @@ function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
     async reachable() {
       const info = await call('getNetwork', {});
       return {
-        version: String(info?.protocolVersion ?? info?.version ?? 'unknown'),
-        networkPassphrase: String(info?.passphrase ?? info?.networkPassphrase ?? ''),
+        version: String(info?.['protocolVersion'] ?? info?.['version'] ?? 'unknown'),
+        networkPassphrase: String(info?.['passphrase'] ?? info?.['networkPassphrase'] ?? ''),
       };
     },
     async contractExists(id: string) {
@@ -328,7 +316,7 @@ function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
         const res = await call('getLedgerEntries', {
           keys: [{ contract: id || contractId }],
         });
-        return Array.isArray(res?.entries) && res.entries.length > 0;
+        return Array.isArray(res?.['entries']) && res['entries'].length > 0;
       } catch {
         return false;
       }
@@ -336,23 +324,23 @@ function createDefaultRpcProbe(env: NodeJS.ProcessEnv): RpcProbe {
     async retentionWindow() {
       const info = await call('getHealth', {});
       return {
-        oldestLedger: Number(info?.oldestLedger ?? 0),
-        latestLedger: Number(info?.latestLedger ?? 0),
+        oldestLedger: Number(info?.['oldestLedger'] ?? 0),
+        latestLedger: Number(info?.['latestLedger'] ?? 0),
       };
     },
   };
 }
 
 function createDefaultKuboProbe(env: NodeJS.ProcessEnv): KuboProbe {
-  const base = (env.KUBO_URL ?? '').replace(/\/$/, '');
+  const base = (env['KUBO_URL'] ?? '').replace(/\/$/, '');
   const headers: Record<string, string> = {};
-  if (env.KUBO_AUTH) headers.authorization = `Bearer ${env.KUBO_AUTH}`;
+  if (env['KUBO_AUTH']) headers['authorization'] = `Bearer ${env['KUBO_AUTH']}`;
   return {
     async reachable() {
       const res = await fetch(`${base}/api/v0/version`, { method: 'POST', headers });
       if (!res.ok) throw new Error(`Kubo HTTP ${res.status}`);
-      const body = (await res.json()) as any;
-      return { version: String(body?.Version ?? 'unknown') };
+      const body = (await res.json()) as Record<string, unknown>;
+      return { version: String(body?.['Version'] ?? 'unknown') };
     },
     async authOk() {
       const res = await fetch(`${base}/api/v0/id`, { method: 'POST', headers });
@@ -362,18 +350,18 @@ function createDefaultKuboProbe(env: NodeJS.ProcessEnv): KuboProbe {
 }
 
 function createDefaultIndexerProbe(env: NodeJS.ProcessEnv): IndexerProbe {
-  const base = (env.INDEXER_URL ?? '').replace(/\/$/, '');
+  const base = (env['INDEXER_URL'] ?? '').replace(/\/$/, '');
   return {
     async state() {
       const res = await fetch(`${base}/status`);
       if (!res.ok) throw new Error(`Indexer HTTP ${res.status}`);
-      const body = (await res.json()) as any;
+      const body = (await res.json()) as Record<string, unknown>;
       return {
-        status: String(body?.status ?? 'unknown'),
-        lastIndexedLedger: Number(body?.lastIndexedLedger ?? 0),
-        latestLedger: Number(body?.latestLedger ?? 0),
-        openGaps: Number(body?.openGaps ?? 0),
-        rejectedEvents: Number(body?.rejectedEvents ?? 0),
+        status: String(body?.['status'] ?? 'unknown'),
+        lastIndexedLedger: Number(body?.['lastIndexedLedger'] ?? 0),
+        latestLedger: Number(body?.['latestLedger'] ?? 0),
+        openGaps: Number(body?.['openGaps'] ?? 0),
+        rejectedEvents: Number(body?.['rejectedEvents'] ?? 0),
       };
     },
   };
@@ -400,7 +388,7 @@ async function timed(check: Check, ctx: CheckContext): Promise<CheckResult> {
       durationMs,
       ...partial,
       message: redactMessage(partial.message, ctx.env),
-      hint: partial.hint ? redactMessage(partial.hint, ctx.env) : undefined,
+      ...(partial.hint ? { hint: redactMessage(partial.hint, ctx.env) } : {}),
     };
   } catch (err) {
     const durationMs = ctx.deps.now() - start;
@@ -444,7 +432,7 @@ export const checks: Check[] = [
       await deps.db.connect();
       return {
         status: 'pass',
-        message: `connected to ${redactUrl(env.DATABASE_URL)}`,
+        message: `connected to ${redactUrl(env['DATABASE_URL'])}`,
       };
     },
   },
@@ -529,7 +517,7 @@ export const checks: Check[] = [
       const info = await deps.rpc.reachable();
       return {
         status: 'pass',
-        message: `reachable at ${redactUrl(env.RPC_URL)} (version ${info.version})`,
+        message: `reachable at ${redactUrl(env['RPC_URL'])} (version ${info.version})`,
         details: { version: info.version },
       };
     },
@@ -539,7 +527,7 @@ export const checks: Check[] = [
     name: 'RPC network passphrase',
     async run({ env, deps }) {
       const info = await deps.rpc.reachable();
-      const expected = env.NETWORK_PASSPHRASE ?? '';
+      const expected = env['NETWORK_PASSPHRASE'] ?? '';
       if (!expected) {
         return {
           status: 'fail',
@@ -561,7 +549,7 @@ export const checks: Check[] = [
     id: 'rpc.contract',
     name: 'RPC contract existence',
     async run({ env, deps }) {
-      const contractId = env.CONTRACT_ID ?? '';
+      const contractId = env['CONTRACT_ID'] ?? '';
       if (!contractId) {
         return {
           status: 'fail',
@@ -608,7 +596,7 @@ export const checks: Check[] = [
       const info = await deps.kubo.reachable();
       return {
         status: 'pass',
-        message: `reachable at ${redactUrl(env.KUBO_URL)} (version ${info.version})`,
+        message: `reachable at ${redactUrl(env['KUBO_URL'])} (version ${info.version})`,
         details: { version: info.version },
       };
     },
@@ -666,7 +654,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<{
   results: CheckResult[];
   exitCode: number;
 }> {
-  const env = options.env ?? process.env;
+  const env = options.env ?? getProcessEnv();
   const baseDeps = createDefaultDeps(env);
   const deps: DoctorDeps = { ...baseDeps, ...options.deps };
   const ctx: CheckContext = { env, deps };
@@ -699,10 +687,10 @@ const STATUS_LABEL: Record<CheckStatus, string> = {
 export function renderTable(results: CheckResult[]): string {
   const headers = ['STATUS', 'CHECK', 'TIME', 'MESSAGE'];
   const rows = results.map((r) => [STATUS_LABEL[r.status], r.name, `${r.durationMs}ms`, r.message]);
-  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((row) => (row[i] ?? '').length)));
   const fmt = (row: string[]) =>
     row
-      .map((cell, i) => cell.padEnd(widths[i]))
+      .map((cell, i) => cell.padEnd(widths[i] ?? 0))
       .join('  ')
       .trimEnd();
 
@@ -741,11 +729,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   }
 }
 
-const isDirectRun =
-  typeof process !== 'undefined' && process.argv[1] && /doctor\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
-
-if (isDirectRun) {
-  main().then((code) => {
+if (require.main === module) {
+  void main().then((code) => {
     process.exitCode = code;
   });
 }

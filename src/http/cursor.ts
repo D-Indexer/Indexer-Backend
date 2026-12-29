@@ -160,12 +160,11 @@ export function decodeCursor(
     invalidCursor();
   }
 
-  const parts = decoded.split(':');
-  if (parts.length < 4 || encodeBase64Url(decoded) !== raw) throw invalid();
+  // The timestamp itself contains colons.
+  const match = /^([^:]+):([^:]+):(.+):([^:]+)$/.exec(decoded);
+  if (!match) throw invalid();
 
-  const [version, cursorOrder] = parts;
-  const owner = parts[parts.length - 1]!;
-  const at = parts.slice(2, -1).join(':');
+  const [, version, cursorOrder, at = '', owner = ''] = match;
   if (version !== CURSOR_VERSION) throw invalid();
   if (cursorOrder !== order) throw invalid();
   if (at === undefined || owner === undefined || !OWNER_PATTERN.test(owner)) throw invalid();

@@ -1,8 +1,8 @@
-import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFObject } from 'pdf-lib';
+import { PDFDocument, PDFDict, PDFArray, PDFRawStream, PDFObject } from 'pdf-lib';
 
 export type PdfValidationResult = { ok: true } | { ok: false; message: string };
 
-const PDF_PARSE_TIMEOUT_MS = 5000;
+const DEFAULT_PARSE_TIMEOUT_MS = 5000;
 
 const ACTIVE_CONTENT_KEYS = ['JS', 'JavaScript', 'Launch', 'EmbeddedFile', 'RichMedia', 'OpenAction', 'AA'];
 
@@ -17,7 +17,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
       (err) => {
         clearTimeout(timer);
         reject(err);
-      },
+      }
     );
   });
 }
@@ -34,11 +34,7 @@ function isEncrypted(doc: PDFDocument): boolean {
   return false;
 }
 
-function collectActiveContent(
-  obj: PDFObject | undefined,
-  visited: Set<PDFObject>,
-  found: Set<string>,
-): void {
+function collectActiveContent(obj: PDFObject | undefined, visited: Set<PDFObject>, found: Set<string>): void {
   if (!obj || visited.has(obj)) {
     return;
   }
@@ -81,7 +77,10 @@ function describeReason(key: string): string {
   }
 }
 
-export async function validatePdf(buffer: Buffer): Promise<PdfValidationResult> {
+export async function validatePdf(
+  buffer: Buffer,
+  timeoutMs = DEFAULT_PARSE_TIMEOUT_MS
+): Promise<PdfValidationResult> {
   if (!buffer || buffer.length === 0) {
     return { ok: false, message: 'PDF file is empty' };
   }
@@ -89,9 +88,14 @@ export async function validatePdf(buffer: Buffer): Promise<PdfValidationResult> 
   let doc: PDFDocument;
   try {
     doc = await withTimeout(
-      PDFDocument.load(buffer, { ignoreEncryption: false, updateMetadata: false }),
-      PDF_PARSE_TIMEOUT_MS,
-      'PDF parsing timed out',
+      PDFDocument.load(buffer, {
+        ignoreEncryption: false,
+        updateMetadata: false,
+        // An object that cannot be parsed cannot be checked for active content.
+        throwOnInvalidObject: true,
+      }),
+      timeoutMs,
+      'PDF parsing timed out'
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

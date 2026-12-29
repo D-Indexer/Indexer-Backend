@@ -1,5 +1,3 @@
-import { redactUrl } from './redactUrl';
-
 /**
  * Context attached to a captured error. All fields are optional; the scrubber
  * will strip anything sensitive before the payload leaves the process.
@@ -64,14 +62,15 @@ export function stripQueryString(value: string): string {
     return value;
   } catch {
     // Not a URL; fall back to naive stripping.
-    return value.split('?')[0].split('#')[0];
+    return value.replace(/[?#].*$/s, '');
   }
 }
 
 /** Redact a connection string / URL, keeping only scheme + host. */
 export function redactConnectionString(value: string): string {
   try {
-    return redactUrl(value);
+    const { protocol, host } = new URL(value);
+    return `${protocol}//${host}`;
   } catch {
     return '[redacted-url]';
   }
@@ -142,13 +141,13 @@ export function groupingKey(err: unknown): string {
 
   if (err && typeof err === 'object') {
     const anyErr = err as Record<string, unknown>;
-    const sqlState = anyErr.code ?? anyErr.sqlState ?? anyErr.sqlstate;
+    const sqlState = anyErr['code'] ?? anyErr['sqlState'] ?? anyErr['sqlstate'];
     if (typeof sqlState === 'string' && /^[0-9A-Z]{5}$/.test(sqlState)) {
       parts.push(`sqlstate:${sqlState}`);
     } else if (typeof sqlState === 'string') {
       parts.push(`code:${sqlState}`);
     }
-    const rpcCode = anyErr.rpcCode ?? anyErr.rpc_code;
+    const rpcCode = anyErr['rpcCode'] ?? anyErr['rpc_code'];
     if (typeof rpcCode === 'number' || typeof rpcCode === 'string') {
       parts.push(`rpc:${rpcCode}`);
     }
@@ -194,10 +193,9 @@ export function scrubError(err: unknown, context: ErrorContext = {}): ScrubbedPa
   if (context.process) payload.process = context.process;
 
   if (context.request) {
-    const req: ScrubbedPayload['request'] = {};
+    const req: NonNullable<ScrubbedPayload['request']> = { headers: scrubHeaders(context.request.headers) };
     if (context.request.method) req.method = context.request.method;
     if (context.request.url) req.url = stripQueryString(context.request.url);
-    req.headers = scrubHeaders(context.request.headers);
     // Request bodies are always dropped.
     payload.request = req;
   }
@@ -239,7 +237,7 @@ export interface ErrorReporterOptions {
  * overhead), otherwise a scrubbing reporter backed by the given transport.
  */
 export function createErrorReporter(options: ErrorReporterOptions = {}): ErrorReporter {
-  const dsn = options.dsn ?? process.env.ERROR_TRACKING_DSN;
+  const dsn = options.dsn;
   if (!dsn) return noopErrorReporter;
 
   const transport: ErrorTransport =

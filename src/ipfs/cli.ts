@@ -1,6 +1,5 @@
-/* eslint-disable no-console */
 import 'dotenv/config';
-import pool from '../db/client';
+import pool, { closeDefaultPool } from '../db/client';
 import { runGc } from './gc';
 import { reconcileAll } from './reconcile';
 
@@ -44,5 +43,5 @@ if (require.main === module) {
       console.error(err instanceof Error ? err.message : err);
       process.exitCode = 1;
     })
-    .finally(() => pool.end());
+    .finally(closeDefaultPool);
 }
