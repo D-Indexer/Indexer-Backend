@@ -82,10 +82,25 @@ moderation state adds a new row rather than editing the previous one, so
 
 ## Errors
 
-Every error has the same shape:
+Every error response uses `application/problem+json` (RFC 9457). Fields:
+`type` (stable URI per error code), `title`, `status`, `detail`, `instance`
+(the request id), `code` (stable machine code), `errors[]` for validation
+failures (`{ "pointer": "/address", "detail": "..." }` with JSON Pointers),
+and `requestId`. The legacy `error` field (equal to `detail`) is kept for one
+deprecation period.
 
 ```json
-{ "error": "Invalid Stellar address", "requestId": "0b6f4c2e-5d1a-4c55-9a43-3b2a9f0e8d11" }
+{
+  "type": "https://d-indexer.example/problems/validation_failed",
+  "title": "Validation Failed",
+  "status": 400,
+  "detail": "Request validation failed",
+  "instance": "0b6f4c2e-5d1a-4c55-9a43-3b2a9f0e8d11",
+  "code": "validation_failed",
+  "error": "Request validation failed",
+  "requestId": "0b6f4c2e-5d1a-4c55-9a43-3b2a9f0e8d11",
+  "errors": [{ "pointer": "/address", "detail": "Invalid Stellar address" }]
+}
 ```
 
 | Status | When                                                                 | `error` examples                                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -564,7 +579,6 @@ garbage collection for `MANIFEST_GC_GRACE_MS` (default 24 h). The protection is 
 when validation succeeds and refreshed on each successful validation, so a mint shortly
 after validation cannot race with GC. After the grace period the CIDs are eligible for
 collection again unless they are referenced by an indexed portfolio or template.
-=======
 
 ### Schema versioning
 
@@ -832,3 +846,34 @@ v1.<base64url-payload>.<truncated-hmac-sha256>
 - Each cursor is cryptographically signed with HMAC-SHA256 using `CURSOR_SECRET` (with seamless key rotation via `CURSOR_SECRET_PREVIOUS`).
 - Each cursor is bound to its listing scope `(resource, sort, filters)` and cannot be replayed across different endpoints, sort orders, or filter combinations.
 - Any version mismatch, MAC failure, malformed payload, or scope mismatch returns `400 Bad Request` with `code: "invalid_cursor"`.
+
+
+## Error catalogue
+
+<!-- BEGIN GENERATED ERROR CATALOGUE -->
+
+All errors use `Content-Type: application/problem+json` (RFC 9457). The `type` value is a stable URI.
+
+| Code | Status | Title | Type | Meaning |
+| ---- | ------ | ----- | ---- | ------- |
+| `bad_request` | `400` | Bad Request | `https://d-indexer.example/problems/bad_request` | The request is malformed or has invalid parameters. |
+| `validation_failed` | `400` | Validation Failed | `https://d-indexer.example/problems/validation_failed` | One or more fields failed validation. |
+| `invalid_cursor` | `400` | Invalid Cursor | `https://d-indexer.example/problems/invalid_cursor` | The pagination cursor is malformed. |
+| `invalid_cid` | `400` | Invalid CID | `https://d-indexer.example/problems/invalid_cid` | The CID is not a valid IPFS content identifier. |
+| `invalid_path` | `400` | Invalid Path | `https://d-indexer.example/problems/invalid_path` | The requested IPFS sub-path is not safe. |
+| `forbidden` | `403` | Forbidden | `https://d-indexer.example/problems/forbidden` | The request is not permitted. |
+| `not_found` | `404` | Not Found | `https://d-indexer.example/problems/not_found` | The requested resource does not exist. |
+| `method_not_allowed` | `405` | Method Not Allowed | `https://d-indexer.example/problems/method_not_allowed` | The HTTP method is not allowed for this path. |
+| `conflict` | `409` | Conflict | `https://d-indexer.example/problems/conflict` | The request conflicts with the current state of the resource. |
+| `gone` | `410` | Gone | `https://d-indexer.example/problems/gone` | The resource or cursor is no longer available. |
+| `payload_too_large` | `413` | Payload Too Large | `https://d-indexer.example/problems/payload_too_large` | The request body or file exceeds the size limit. |
+| `unsupported_media_type` | `415` | Unsupported Media Type | `https://d-indexer.example/problems/unsupported_media_type` | The media type is not supported. |
+| `unprocessable_entity` | `422` | Unprocessable Entity | `https://d-indexer.example/problems/unprocessable_entity` | The request is well-formed but semantically invalid. |
+| `too_early` | `425` | Too Early | `https://d-indexer.example/problems/too_early` | The indexer has not reached the requested ledger yet. |
+| `rate_limited` | `429` | Too Many Requests | `https://d-indexer.example/problems/rate_limited` | The client has exceeded a rate or quota limit. |
+| `internal_server_error` | `500` | Internal Server Error | `https://d-indexer.example/problems/internal_server_error` | An unexpected error occurred. |
+| `bad_gateway` | `502` | Bad Gateway | `https://d-indexer.example/problems/bad_gateway` | An upstream dependency returned an invalid response. |
+| `service_unavailable` | `503` | Service Unavailable | `https://d-indexer.example/problems/service_unavailable` | The service is temporarily unavailable or overloaded. |
+| `gateway_timeout` | `504` | Gateway Timeout | `https://d-indexer.example/problems/gateway_timeout` | An upstream dependency timed out. |
+
+<!-- END GENERATED ERROR CATALOGUE -->

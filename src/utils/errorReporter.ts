@@ -1,3 +1,16 @@
+function redactUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) {
+      url.username = url.username ? '***' : '';
+      url.password = url.password ? '***' : '';
+    }
+    return url.toString();
+  } catch {
+    return '[invalid url]';
+  }
+}
+
 /**
  * Context attached to a captured error. All fields are optional; the scrubber
  * will strip anything sensitive before the payload leaves the process.
