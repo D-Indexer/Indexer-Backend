@@ -258,3 +258,14 @@ export async function pinCidOnProvider(
     throw new Error(`Pinning service failed with status ${response.status}`);
   }
 }
+export {
+  IpfsVerificationError,
+  IpfsNotFoundError,
+  fetchVerifiedFromGateway,
+  verifyCarSource,
+  parseCidString,
+  computeCid,
+  isLocalKuboUrl,
+  trustUpstreamFromEnv,
+  ipfsVerificationStats,
+} from './ipfsVerify';

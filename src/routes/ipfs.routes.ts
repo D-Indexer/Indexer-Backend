@@ -210,7 +210,7 @@ export function createIpfsRoutes({ db, apiUrl }: IpfsRoutesDeps): Router {
       res.status(404).json({ error: 'Not found' });
       return;
     }
-    await streamFromKubo(req, res, apiUrl, cid, subPath);
+    await serveContent(req, res, apiUrl, cid, subPath);
   };
 
   router.get('/:cid', (req, res) => serve(req, res, req.params.cid, ''));
@@ -221,4 +221,81 @@ export function createIpfsRoutes({ db, apiUrl }: IpfsRoutesDeps): Router {
   });
 
   return router;
+}
+import { once } from 'node:events';
+import {
+  isCidReferenced,
+  fetchVerifiedFromGateway,
+  IpfsNotFoundError,
+  IpfsVerificationError,
+  trustUpstreamFromEnv,
+} from '../services/ipfs';
+async function serveContent(req: Request, res: Response, apiUrl: string, cid: string, subPath: string): Promise<void> {
+  // Local Kubo is trusted and uses its streaming `cat` endpoint directly.
+  if (trustUpstreamFromEnv(process.env, apiUrl)) {
+    await streamFromKubo(req, res, apiUrl, cid, subPath);
+    return;
+  }
+
+  // Remote gateways must prove the bytes match the CID via a verified CAR.
+  let chunks: AsyncGenerator<Uint8Array>;
+  try {
+    const response = await fetchVerifiedFromGateway({
+      gateway: process.env.IPFS_GATEWAY || "http://127.0.0.1:8080",
+      cid,
+      subPath,
+      ...(req.headers.range ? {} : {}),
+    });
+    chunks = response.chunks;
+  } catch (err) {
+    if (err instanceof IpfsNotFoundError) {
+      if (!res.headersSent) res.status(404).json({ error: 'Content not found' });
+      return;
+    }
+    logger.error({ err, cid }, 'Failed to fetch verified IPFS content');
+    if (!res.headersSent) {
+      res.status(502).json({ error: 'IPFS gateway unavailable' });
+    }
+    return;
+  }
+
+  // Pull the first verified chunk before sending headers so a tampered root
+  // block is rejected with a clean error response.
+  let first: IteratorResult<Uint8Array> | null = null;
+  try {
+    first = await chunks.next();
+  } catch (err) {
+    if (err instanceof IpfsNotFoundError) {
+      if (!res.headersSent) res.status(404).json({ error: 'Content not found' });
+      return;
+    }
+    logger.warn({ err, cid }, 'IPFS content failed verification before first byte');
+    if (!res.headersSent) {
+      res.status(502).json({
+        error:
+          err instanceof IpfsVerificationError ? 'IPFS content verification failed' : 'IPFS gateway error',
+      });
+    }
+    return;
+  }
+
+  const contentType = sniffContentType(subPath, null);
+  setSecurityHeaders(res, cid);
+  res.setHeader('Content-Type', contentType);
+  res.status(200);
+
+  try {
+    if (!first.done) {
+      if (!res.write(first.value)) await once(res, 'drain');
+      for await (const chunk of chunks) {
+        if (!res.write(chunk)) await once(res, 'drain');
+      }
+    }
+    res.end();
+  } catch (err) {
+    // Verification failed mid-stream (or the client disconnected). Abort the
+    // transfer so the client never receives a complete tampered response.
+    logger.warn({ err, cid }, 'IPFS verified stream aborted');
+    if (!res.writableEnded) res.destroy();
+  }
 }
