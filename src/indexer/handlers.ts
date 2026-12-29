@@ -387,6 +387,7 @@ export async function applyEvent(
         'INSERT INTO admins (address, added_at, last_event_id) VALUES ($1, $2, $3) ON CONFLICT (address) DO UPDATE SET added_at = EXCLUDED.added_at, removed_at = NULL, last_event_id = EXCLUDED.last_event_id',
         [event.admin, at, metadata.eventId]
       );
+      await recordAdminChange(db, eventId, ledger, 'init', null, event.admin, at);
       return;
 
     case 'adm_add':
@@ -394,6 +395,7 @@ export async function applyEvent(
         'INSERT INTO admins (address, added_at, last_event_id) VALUES ($1, $2, $3) ON CONFLICT (address) DO UPDATE SET added_at = EXCLUDED.added_at, removed_at = NULL, last_event_id = EXCLUDED.last_event_id',
         [event.newAdmin, at, metadata.eventId]
       );
+      await recordAdminChange(db, eventId, ledger, 'add', event.admin, event.newAdmin, at);
       return;
 
     case 'adm_rm':

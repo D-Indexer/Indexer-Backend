@@ -9,6 +9,11 @@ export const multerErrorHandler: ErrorRequestHandler = (err, _req, _res, next) =
       return;
     }
 
+    if (err.code === 'LIMIT_UNEXPECTED_FILE') {
+      next(badRequest('Unexpected field in upload'));
+      return;
+    }
+
     next(badRequest(err.message));
     return;
   }

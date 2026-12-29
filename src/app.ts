@@ -170,6 +170,19 @@ export function createApp(deps: AppDependencies): Express {
     })
   );
 
+  // Event & change routes — always enabled
+  app.use('/events', eventRoutes);
+  app.use('/changes', changesRoutes);
+  app.use('/nft', nftRoutes);
+  app.use('/federation', federationRoutes);
+  app.use('/ipfs', ipfsRoutes);
+
+  // SSE stream — gated by FEATURE_SSE
+  app.use('/stream', requireFeature('sse'), streamRoutes);
+
+  // Stellar federation TOML — mounted at /.well-known/
+  app.use('/.well-known', stellarTomlRoutes);
+
   app.use(notFoundHandler);
   app.use(multerErrorHandler);
   app.use(createErrorHandler(deps.errorReporter));
