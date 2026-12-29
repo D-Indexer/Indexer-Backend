@@ -1,4 +1,5 @@
-import { PDFDocument, PDFDict, PDFArray, PDFRawStream, PDFObject } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFArray, PDFRawStream, PDFObject } from 'pdf-lib';
+import { runInSandbox, SandboxError } from '../workers/sandbox';
 
 export type PdfValidationResult = { ok: true } | { ok: false; message: string };
 
@@ -81,6 +82,27 @@ export async function validatePdf(
   buffer: Buffer,
   timeoutMs = DEFAULT_PARSE_TIMEOUT_MS
 ): Promise<PdfValidationResult> {
+  if (!buffer || buffer.length === 0) {
+    return { ok: false, message: 'PDF file is empty' };
+  }
+
+  try {
+    return await runInSandbox<PdfValidationResult>(
+      './pdfWorker.js',
+      { buffer: new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength) },
+      { timeoutMs },
+    );
+  } catch (err) {
+    if (err instanceof SandboxError) {
+      if (err.kind === 'timeout') return { ok: false, message: 'PDF parsing timed out' };
+      return { ok: false, message: 'PDF could not be parsed' };
+    }
+    return { ok: false, message: 'PDF could not be parsed' };
+  }
+}
+
+/** In-process PDF validation. Only ever called from the sandboxed worker. */
+export async function validatePdfContent(buffer: Buffer, timeoutMs = DEFAULT_PARSE_TIMEOUT_MS): Promise<PdfValidationResult> {
   if (!buffer || buffer.length === 0) {
     return { ok: false, message: 'PDF file is empty' };
   }
