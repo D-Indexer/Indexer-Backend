@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Ajv2020, { type ErrorObject, type ValidateFunction } from 'ajv/dist/2020';
 import addFormats from 'ajv-formats';
@@ -307,10 +307,11 @@ export const SCHEMA_VERSION_POLICY = {
 } as const;
 
 /** Schema versions this service can validate. */
-export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] =
-  SCHEMA_VERSION_POLICY.supported;
+export const SUPPORTED_SCHEMA_VERSIONS: readonly number[] = SCHEMA_VERSION_POLICY.supported;
 
-const SCHEMA_DIR = join(__dirname, '..', '..', 'schemas');
+/** From src/validation the schemas are two levels up; from a bundle in dist/ or dist/indexer/ one or two. */
+const SCHEMA_DIR =
+  [join(__dirname, '..', 'schemas'), join(__dirname, '..', '..', 'schemas')].find(existsSync) ?? 'schemas';
 
 const ajv = new Ajv2020({
   allErrors: true,
@@ -334,9 +335,7 @@ function loadSchema(version: number): ValidateFunction {
     schema = JSON.parse(readFileSync(schemaPath, 'utf8'));
   } catch (err) {
     throw new Error(
-      `Unable to load portfolio manifest schema v${version} from ${schemaPath}: ${
-        (err as Error).message
-      }`,
+      `Unable to load portfolio manifest schema v${version} from ${schemaPath}: ${(err as Error).message}`
     );
   }
 
@@ -372,11 +371,7 @@ function toErrors(errors: ErrorObject[] | null | undefined): ManifestValidationE
  * Returns true when the given value is a supported `schemaVersion`.
  */
 export function isSupportedSchemaVersion(value: unknown): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    SUPPORTED_SCHEMA_VERSIONS.includes(value)
-  );
+  return typeof value === 'number' && Number.isInteger(value) && SUPPORTED_SCHEMA_VERSIONS.includes(value);
 }
 
 /**
@@ -390,7 +385,7 @@ export function assertSupportedSchemaVersion(input: unknown): ManifestValidation
     return [{ path: '/', message: 'must be an object' }];
   }
 
-  const version = (input as Record<string, unknown>).schemaVersion;
+  const version = (input as Record<string, unknown>)['schemaVersion'];
 
   if (version === undefined) {
     return [{ path: '/schemaVersion', message: 'is required' }];
@@ -400,9 +395,7 @@ export function assertSupportedSchemaVersion(input: unknown): ManifestValidation
     return [
       {
         path: '/schemaVersion',
-        message: `must be one of the supported schema versions: ${SUPPORTED_SCHEMA_VERSIONS.join(
-          ', ',
-        )}`,
+        message: `must be one of the supported schema versions: ${SUPPORTED_SCHEMA_VERSIONS.join(', ')}`,
       },
     ];
   }
@@ -425,7 +418,16 @@ export function validateManifest(input: unknown): ManifestValidationResult {
 
   const version = (input as { schemaVersion: number }).schemaVersion;
   const validate = loadSchema(version);
-  const valid = validate(input) as boolean;
+  // The public HTTP format uses numeric versions and CID shorthand.
+  const body = input as { items?: unknown };
+  const valid = validate({
+    ...body, schemaVersion: String(version),
+    items: Array.isArray(body.items) ? body.items.map(entry => {
+      if (!entry || typeof entry !== 'object' || !('cid' in entry) || 'uri' in entry) return entry;
+      const {cid, ...rest} = entry;
+      return { ...rest, uri: typeof cid === 'string' && cidSchema.safeParse(cid).success ? 'ipfs://' + cid : null };
+    }) : body.items,
+  });
 
   if (valid) {
     return { valid: true, errors: [] };

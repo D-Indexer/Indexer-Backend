@@ -71,27 +71,24 @@ export function signPayload(secret: string, timestamp: string, body: string): st
 function parseIPv4(address: string): [number, number, number, number] | null {
   const parts = address.split('.');
   if (parts.length !== 4) return null;
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    const n = Number(part);
-    if (n < 0 || n > 255) return null;
-    octets.push(n);
-  }
-  return [octets[0], octets[1], octets[2], octets[3]];
+  const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : NaN));
+  if (!octets.every((n) => n <= 255)) return null;
+  return octets as [number, number, number, number];
 }
+
+type IPv6Groups = [number, number, number, number, number, number, number, number];
 
 /**
  * Expand an IPv6 address into 8 16-bit groups, or null if invalid.
  * Handles `::` compression and embedded IPv4 (e.g. ::ffff:127.0.0.1).
  */
-function parseIPv6(address: string): number[] | null {
+function parseIPv6(address: string): IPv6Groups | null {
   let addr = address;
   const zoneIndex = addr.indexOf('%');
   if (zoneIndex !== -1) addr = addr.slice(0, zoneIndex);
 
   // Handle embedded IPv4 tail.
-  let ipv4Tail: number[] | null = null;
+  let ipv4Tail: [number, number] | null = null;
   const lastColon = addr.lastIndexOf(':');
   if (lastColon !== -1) {
     const tail = addr.slice(lastColon + 1);
@@ -110,8 +107,8 @@ function parseIPv6(address: string): number[] | null {
     }
   }
 
-  const halves = addr.split('::');
-  if (halves.length > 2) return null;
+  const [left = '', right, ...extra] = addr.split('::');
+  if (extra.length > 0) return null;
 
   const parseGroups = (s: string): number[] | null => {
     if (s === '') return [];
@@ -124,15 +121,15 @@ function parseIPv6(address: string): number[] | null {
   };
 
   let groups: number[];
-  if (halves.length === 2) {
-    const head = parseGroups(halves[0]);
-    const tail = parseGroups(halves[1]);
+  if (right !== undefined) {
+    const head = parseGroups(left);
+    const tail = parseGroups(right);
     if (!head || !tail) return null;
     const missing = 8 - head.length - tail.length;
     if (missing < 0) return null;
     groups = [...head, ...new Array(missing).fill(0), ...tail];
   } else {
-    const all = parseGroups(halves[0]);
+    const all = parseGroups(left);
     if (!all) return null;
     groups = all;
   }
@@ -144,7 +141,7 @@ function parseIPv6(address: string): number[] | null {
     groups[7] = ipv4Tail[1];
   }
 
-  return groups;
+  return groups as IPv6Groups;
 }
 
 /**
@@ -208,7 +205,14 @@ export function isPrivateAddress(address: string): boolean {
       return isPrivateAddress(v4);
     }
     // IPv4-compatible ::/96 (deprecated) — treat embedded v4 conservatively.
-    if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0
+    ) {
       const v4 = `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
       if (groups[6] !== 0 || groups[7] !== 0) {
         return isPrivateAddress(v4);
@@ -240,7 +244,7 @@ interface ResolvedTarget {
  */
 export async function resolveSafeTarget(
   url: URL,
-  resolveHost: (hostname: string) => Promise<{ address: string; family: number }>,
+  resolveHost: (hostname: string) => Promise<{ address: string; family: number }>
 ): Promise<ResolvedTarget> {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error(`Unsupported protocol: ${url.protocol}`);
@@ -323,7 +327,7 @@ function sendRequest(options: SendOptions): Promise<SendResult> {
         res.resume();
         res.on('end', () => finish(() => resolve({ statusCode })));
         res.on('error', (err) => finish(() => reject(err)));
-      },
+      }
     );
 
     req.setTimeout(timeoutMs, () => {
@@ -359,10 +363,7 @@ function normalizeTopics(topics: unknown): string[] {
   return [];
 }
 
-function subscriptionMatches(
-  sub: WebhookSubscription,
-  row: OutboxRow,
-): boolean {
+function subscriptionMatches(sub: WebhookSubscription, row: OutboxRow): boolean {
   const topics = normalizeTopics(sub.topics);
   if (topics.length > 0 && !topics.includes(row.topic)) {
     return false;
@@ -378,10 +379,7 @@ function serializePayload(payload: unknown): string {
   return JSON.stringify(payload ?? null);
 }
 
-export function createWebhookSink(
-  pool: Pool,
-  options: WebhookSinkOptions = {},
-): WebhookSink {
+export function createWebhookSink(pool: Pool, options: WebhookSinkOptions = {}): WebhookSink {
   const failureThreshold = options.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const now = options.now ?? Date.now;
@@ -397,7 +395,7 @@ export function createWebhookSink(
     const { rows } = await client.query(
       `SELECT id, url, topics, owner_filter, secret, active, consecutive_failures
          FROM webhook_subscriptions
-        WHERE active = true`,
+        WHERE active = true`
     );
     return rows.map((r) => ({
       id: r.id,
@@ -420,7 +418,7 @@ export function createWebhookSink(
       statusCode: number | null;
       ok: boolean;
       error: string | null;
-    },
+    }
   ): Promise<void> {
     await client.query(
       `INSERT INTO webhook_deliveries
@@ -434,14 +432,14 @@ export function createWebhookSink(
         params.statusCode,
         params.ok,
         params.error,
-      ],
+      ]
     );
   }
 
   async function updateFailureState(
     client: PoolClient,
     subscriptionId: string | number,
-    ok: boolean,
+    ok: boolean
   ): Promise<void> {
     if (ok) {
       await client.query(
@@ -449,7 +447,7 @@ export function createWebhookSink(
             SET consecutive_failures = 0,
                 last_success_at = now()
           WHERE id = $1`,
-        [subscriptionId],
+        [subscriptionId]
       );
     } else {
       await client.query(
@@ -461,7 +459,7 @@ export function createWebhookSink(
                   ELSE active
                 END
           WHERE id = $1`,
-        [subscriptionId, failureThreshold],
+        [subscriptionId, failureThreshold]
       );
     }
   }
@@ -469,7 +467,7 @@ export function createWebhookSink(
   async function deliverOne(
     client: PoolClient,
     row: OutboxRow,
-    sub: WebhookSubscription,
+    sub: WebhookSubscription
   ): Promise<DeliveryResult> {
     const eventId = generateId();
     const timestamp = String(Math.floor(now() / 1000));
@@ -525,8 +523,8 @@ export function createWebhookSink(
       subscriptionId: sub.id,
       eventId,
       ok,
-      statusCode: statusCode ?? undefined,
-      error: error ?? undefined,
+      ...(statusCode ? { statusCode } : {}),
+      ...(error ? { error } : {}),
     };
   }
 

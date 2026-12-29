@@ -1,7 +1,7 @@
 import { getEnv } from '../config/env';
 import { logger } from '../utils/logger';
 
-type Db = { query(sql: string, params?: unknown[]): Promise<unknown> };
+type Db = { query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }> };
 
 export type GcOptions = { olderThanDays: number; dryRun?: boolean; graceHours?: number };
 export type GcResult = { eligible: number; unpinned: number; dryRun: number; protected: number };
@@ -40,12 +40,12 @@ export async function runGc(db: Db, options: GcOptions, fetchImpl: typeof fetch 
   }
 
   const referenced = await db.query(
-    `SELECT ipfs_cid AS cid FROM portfolios
+    `SELECT ipfs_cid AS cid FROM portfolio_versions WHERE ipfs_cid IS NOT NULL
      UNION
      SELECT metadata_uri AS cid FROM templates WHERE metadata_uri LIKE 'ipfs://%'`
   );
   const referencedCids = new Set(
-    ((referenced as { rows: Array<{ cid: string }> }).rows ?? []).map((row) =>
+    (referenced.rows as Array<{ cid: string }>).map((row) =>
       row.cid.startsWith('ipfs://') ? row.cid.slice(7) : row.cid
     )
   );
@@ -65,7 +65,7 @@ export async function runGc(db: Db, options: GcOptions, fetchImpl: typeof fetch 
      ORDER BY created_at`,
     [options.olderThanDays]
   );
-  for (const row of (eligible as { rows: Array<{ cid: string }> }).rows ?? []) {
+  for (const row of eligible.rows as Array<{ cid: string }>) {
     if (referencedCids.has(row.cid)) continue;
     if (protectedCids.has(row.cid)) {
       result.protected++;

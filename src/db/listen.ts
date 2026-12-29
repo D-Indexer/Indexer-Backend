@@ -1,5 +1,5 @@
 import { Client } from 'pg';
-import type { Component, ComponentHealth } from '../lifecycle';
+import { getEnv } from '../config/env';
 
 /**
  * Payload emitted on the `folder_indexed` Postgres channel after each
@@ -85,16 +85,11 @@ function parsePayload(raw: string): FolderIndexedPayload | null {
  */
 export function subscribeIndexed(
   handler: IndexedHandler,
-  options: SubscribeIndexedOptions = {},
+  options: SubscribeIndexedOptions = {}
 ): IndexedSubscription {
   // LISTEN is session state, so default to the direct (non-pooled) URL.
   // See docs/database-connections.md.
-  // See ADR-0006 (PgBouncer constraints): LISTEN/NOTIFY requires a dedicated
-  // session connection and cannot run through a transaction-pooled PgBouncer.
-  const connectionString =
-    options.connectionString ??
-    (process.env.DATABASE_DIRECT_URL || undefined) ??
-    process.env.DATABASE_URL;
+  const connectionString = options.connectionString ?? getEnv().DATABASE_DIRECT_URL ?? getEnv().DATABASE_URL;
   const baseDelay = options.reconnectBaseDelayMs ?? 1000;
   const maxDelay = options.reconnectMaxDelayMs ?? 30000;
   const logger = options.logger ?? console;
@@ -190,11 +185,7 @@ export function subscribeIndexed(
       }
       await current.query(`LISTEN ${CHANNEL}`);
       attempt = 0;
-      connected = true;
-      lastError = undefined;
-      const reason: 'connected' | 'reconnected' = hasConnectedOnce
-        ? 'reconnected'
-        : 'connected';
+      const reason: 'connected' | 'reconnected' = hasConnectedOnce ? 'reconnected' : 'connected';
       hasConnectedOnce = true;
       try {
         handler({ type: 'resync', reason });
@@ -267,17 +258,5 @@ export function subscribeIndexed(
         details: lastError ? `reconnecting: ${lastError}` : 'reconnecting',
       };
     },
-  };
-
-  // Preserve the historical behaviour of `subscribeIndexed`: it begins
-  // connecting immediately, even when not driven through a Lifecycle.
-  if (!started && !stopped) {
-    started = true;
-    void connect();
-  }
-
-  return {
-    stop,
-    component,
   };
 }

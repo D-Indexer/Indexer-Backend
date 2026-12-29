@@ -1,145 +1,117 @@
 import 'dotenv/config';
 import { Client, Pool } from 'pg';
-import { getDirectDatabaseUrl } from '../config/env';
-import { createContainer } from '../container';
+import { getDirectDatabaseUrl, getIndexerDatabaseUrl, loadEnv, rpcHeaders, rpcUrls } from '../config/env';
+import { createPool, waitForDatabase } from '../db/client';
 import { migrate } from '../db/migrate';
+import { reconcileCid } from '../ipfs/reconcile';
+import { createLifecycle, createShutdown, exitOnShutdownRequest } from '../shutdown';
 import { logger } from '../utils/logger';
-import { redactUrl } from './rpc';
-import { createIndexer } from './stellar';
-import { createHealthServer } from './httpHealth';
-import { Lifecycle, type Component } from '../lifecycle';
+import { installProcessHandlers, logStartupFailure } from '../utils/process';
+import { HealthTracker, loadHealthConfig, startHealthServer } from './httpHealth';
+import { checkRpcVersion, createFailoverEventSource, redactUrl } from './rpc';
+import { createIndexer, tryLockIndexer, validateStartup, type IndexerDependencies } from './stellar';
 
 /** Indexer process entrypoint: `npm run start:indexer` (or `dev:indexer`). */
 async function main(): Promise<void> {
-  const container = createContainer();
-  const { db, env } = container;
+  const env = loadEnv();
+  const lifecycle = createLifecycle();
+  const directUrl = getDirectDatabaseUrl(env);
 
   // Migrations are session-required: run them on a short-lived direct
   // connection, never through a transaction-mode pooler.
-  const migrationPool = new Pool({ connectionString: getDirectDatabaseUrl(env), max: 1 });
+  const migrationPool = new Pool({ connectionString: directUrl, max: 1 });
   try {
+    await waitForDatabase(migrationPool, {
+      timeoutMs: env.DB_WAIT_TIMEOUT_MS,
+      maxDelayMs: env.DB_WAIT_MAX_DELAY_MS,
+    });
     await migrate(migrationPool);
   } finally {
     await migrationPool.end();
   }
 
-  logger.info('Connecting indexer', { rpc: redactUrl(env.STELLAR_RPC_URL) });
+  const urls = rpcUrls(env);
+  logger.info('Connecting indexer', { rpc: urls.map(redactUrl) });
 
-  const indexer = createIndexer(container.deps);
+  const db = createPool(getIndexerDatabaseUrl(env), env);
+  const health = new HealthTracker(loadHealthConfig(env));
+  const contractIds = env.FOLDER_CONTRACT_IDS.length > 0 ? env.FOLDER_CONTRACT_IDS : [env.FOLDER_CONTRACT_ID];
+
+  const deps: IndexerDependencies = {
+    db,
+    rpc: createFailoverEventSource({
+      urls,
+      timeoutMs: env.STELLAR_RPC_TIMEOUT_MS,
+      headers: rpcHeaders(env),
+    }),
+    config: {
+      contractId: contractIds[0] ?? env.FOLDER_CONTRACT_ID,
+      contractIds,
+      network: env.STELLAR_NETWORK,
+      networkPassphrase: env.STELLAR_NETWORK_PASSPHRASE,
+      pollIntervalMs: env.INDEXER_POLL_INTERVAL_MS,
+      pageLimit: env.INDEXER_PAGE_LIMIT,
+      onRetentionGap: env.INDEXER_ON_RETENTION_GAP,
+      maxBackoffMs: env.INDEXER_MAX_BACKOFF_MS,
+      maxPagesPerTick: env.INDEXER_MAX_PAGES_PER_TICK,
+      maxGapResumeAttempts: env.INDEXER_MAX_GAP_RESUME_ATTEMPTS,
+      tickTimeoutMs: env.INDEXER_TICK_TIMEOUT_MS,
+      shutdownTimeoutMs: env.SHUTDOWN_TIMEOUT_MS,
+      ...(env.INDEXER_START_LEDGER === undefined ? {} : { startLedger: env.INDEXER_START_LEDGER }),
+    },
+    onCidApplied: async (cid) => {
+      await reconcileCid(db, cid);
+    },
+    observer: {
+      tickFinished: () => health.recordTick(),
+      pageIndexed: (ledger) => health.recordPage(ledger),
+      tickFailed: (backoffMs) => health.recordFailure(backoffMs),
+      halted: () => health.markHalted(),
+    },
+    signal: lifecycle.signal,
+  };
+
+  const version = await checkRpcVersion(deps.rpc, env.INDEXER_RPC_VERSION_POLICY);
+  if (!version.supported) logger.warn('Untested Soroban RPC version', { version: version.version });
+  await validateStartup(deps);
 
   // Hold the indexer lock for the life of the process so `retry-rejected`
   // refuses to write the read model concurrently. This is a session-level
   // lock, so it needs a dedicated direct connection: through PgBouncer in
   // transaction mode the lock would land on a shared server connection and
   // either leak to other clients or vanish. See docs/database-connections.md.
-  const lockClient = new Client({ connectionString: getDirectDatabaseUrl(env) });
+  const lockClient = new Client({ connectionString: directUrl });
   await lockClient.connect();
   if (!(await tryLockIndexer(lockClient))) {
     await lockClient.end();
     throw new Error('Another indexer process holds the indexer lock');
   }
 
-  const lifecycle = new Lifecycle(logger);
+  const healthServer = await startHealthServer(health, env.INDEXER_HTTP_PORT);
+  const indexer = createIndexer(deps);
 
-  // The cache LISTEN connection lets this process receive NOTIFY messages and
-  // invalidate its in-process cache. The indexer publishes NOTIFY messages
-  // after applying events (see the publish point in src/indexer/stellar.ts);
-  // if the LISTEN connection is down, cache staleness is bounded by the TTL.
-  lifecycle.register({
-    name: 'cache-listener',
-    start: async () => {
-      await startCacheListener();
-    },
-    stop: async () => {
-      await stopCacheListener();
-    },
-    health: () => ({ status: 'ok' }),
-  });
-
-  lifecycle.register({
-    name: 'ttl-job',
-    start: async () => {
-      await ttlJob.start();
-    },
-    stop: async () => {
-      await ttlJob.stop();
-    },
-    health: () => ttlJob.health(),
-  });
-
-  lifecycle.register({
-    name: 'outbox-dispatcher',
-    start: async () => {
-      await outboxDispatcher.start();
-    },
-    stop: async () => {
-      await outboxDispatcher.stop();
-    },
-    health: () => outboxDispatcher.health(),
-  });
-
-  lifecycle.register({
-    name: 'indexer',
-    start: async () => {
-      await indexer.start();
-    },
-    stop: async () => {
-      await indexer.stop();
-    },
-    health: () => indexer.health(),
-  });
-
-  lifecycle.register({
-    name: 'health-server',
-    start: async () => {
-      health.start();
-    },
-    stop: async () => {
-      await health.stop();
-    },
-    health: () => health.health(),
-  });
-
-  lifecycle.register({
-    name: 'indexer-lock',
-    start: async () => undefined,
-    stop: async () => {
-      await lockClient.end().catch(() => undefined);
-    },
-    health: () => ({ status: 'ok' }),
-  });
-
-  // The Postgres pool is the final dependency: nothing may write after it ends.
-  lifecycle.register({
-    name: 'postgres-pool',
-    start: async () => undefined,
-    stop: async () => {
-      await db.end();
-    },
-    health: () => ({ status: 'ok' }),
-  });
-
-  await lifecycle.startAll();
-
-  const shutdown = async (signal: string) => {
-    logger.info('Shutdown requested', { signal });
-    const timeout = setTimeout(() => process.exit(1), env.SHUTDOWN_TIMEOUT_MS);
-    timeout.unref();
-    await lifecycle.stopAll(Date.now() + env.SHUTDOWN_TIMEOUT_MS);
-    process.exit(0);
-  };
-
-  installProcessHandlers({
+  const shutdown = createShutdown({
+    lifecycle,
     logger,
-    shutdown,
-    isProduction: env.NODE_ENV === 'production',
+    timeoutMs: env.SHUTDOWN_TIMEOUT_MS,
+    steps: [
+      { name: 'indexer', run: () => indexer.stop() },
+      { name: 'health', run: () => healthServer.close() },
+      { name: 'database', run: () => db.end() },
+      { name: 'lock', run: () => lockClient.end() },
+    ],
+  });
+  exitOnShutdownRequest(shutdown);
+  installProcessHandlers({ logger, shutdown });
+
+  // Losing this connection releases the lock, so another writer could start.
+  lockClient.on('error', (err) => {
+    logger.error('Lost the indexer lock connection', { error: err.message });
+    void shutdown('lock connection lost').then(() => process.exit(1));
   });
 }
 
-main().catch((err) => {
-  logger.error('Indexer failed to start', {
-    error: err instanceof Error ? err.message : err,
-    stack: err instanceof Error ? err.stack : undefined,
-  });
+main().catch((err: unknown) => {
+  logStartupFailure(logger, err);
   process.exit(1);
 });

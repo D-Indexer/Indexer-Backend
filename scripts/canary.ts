@@ -35,8 +35,8 @@
  *   CANARY_NETWORK_PASSPHRASE Network passphrase (default testnet).
  */
 
-import * as fs from "fs";
-import * as path from "path";
+import * as fs from 'fs';
+import * as path from 'path';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -57,7 +57,7 @@ interface CanaryConfig {
   networkPassphrase: string;
 }
 
-const DEFAULT_NETWORK_PASSPHRASE = "Test SDF Network ; September 2015";
+const DEFAULT_NETWORK_PASSPHRASE = 'Test SDF Network ; September 2015';
 
 function parseArgs(argv: string[]): CanaryConfig {
   const args = argv.slice(2);
@@ -70,38 +70,22 @@ function parseArgs(argv: string[]): CanaryConfig {
 
   const env = process.env;
 
-  const dryRun = hasFlag("--dry-run") || env.CANARY_DRY_RUN === "1";
+  const dryRun = hasFlag('--dry-run') || env.CANARY_DRY_RUN === '1';
 
-  const apiUrl = getFlag("--api-url") ?? env.CANARY_API_URL;
-  const thresholdMs = Number(
-    getFlag("--threshold-ms") ?? env.CANARY_THRESHOLD_MS ?? 120_000,
-  );
-  const pollIntervalMs = Number(
-    getFlag("--poll-interval-ms") ?? env.CANARY_POLL_INTERVAL_MS ?? 2_000,
-  );
-  const timeoutMs = Number(
-    getFlag("--timeout-ms") ?? env.CANARY_TIMEOUT_MS ?? 180_000,
-  );
-  const metricsUrl = getFlag("--metrics-url") ?? env.CANARY_METRICS_URL;
-  const summaryDir =
-    getFlag("--summary-dir") ?? env.CANARY_SUMMARY_DIR ?? "./canary-out";
+  const apiUrl = getFlag('--api-url') ?? env.CANARY_API_URL;
+  const thresholdMs = Number(getFlag('--threshold-ms') ?? env.CANARY_THRESHOLD_MS ?? 120_000);
+  const pollIntervalMs = Number(getFlag('--poll-interval-ms') ?? env.CANARY_POLL_INTERVAL_MS ?? 2_000);
+  const timeoutMs = Number(getFlag('--timeout-ms') ?? env.CANARY_TIMEOUT_MS ?? 180_000);
+  const metricsUrl = getFlag('--metrics-url') ?? env.CANARY_METRICS_URL;
+  const summaryDir = getFlag('--summary-dir') ?? env.CANARY_SUMMARY_DIR ?? './canary-out';
   const horizonUrl =
-    getFlag("--horizon-url") ??
-    env.CANARY_HORIZON_URL ??
-    "https://horizon-testnet.stellar.org";
+    getFlag('--horizon-url') ?? env.CANARY_HORIZON_URL ?? 'https://horizon-testnet.stellar.org';
   const friendbotUrl =
-    getFlag("--friendbot-url") ??
-    env.CANARY_FRIENDBOT_URL ??
-    "https://friendbot.stellar.org";
-  const rpcUrl =
-    getFlag("--rpc-url") ??
-    env.CANARY_RPC_URL ??
-    "https://soroban-testnet.stellar.org";
-  const contractId = getFlag("--contract-id") ?? env.CANARY_CONTRACT_ID;
+    getFlag('--friendbot-url') ?? env.CANARY_FRIENDBOT_URL ?? 'https://friendbot.stellar.org';
+  const rpcUrl = getFlag('--rpc-url') ?? env.CANARY_RPC_URL ?? 'https://soroban-testnet.stellar.org';
+  const contractId = getFlag('--contract-id') ?? env.CANARY_CONTRACT_ID;
   const networkPassphrase =
-    getFlag("--network-passphrase") ??
-    env.CANARY_NETWORK_PASSPHRASE ??
-    DEFAULT_NETWORK_PASSPHRASE;
+    getFlag('--network-passphrase') ?? env.CANARY_NETWORK_PASSPHRASE ?? DEFAULT_NETWORK_PASSPHRASE;
 
   if (!Number.isFinite(thresholdMs) || thresholdMs <= 0) {
     throw new Error(`Invalid threshold: ${thresholdMs}`);
@@ -165,13 +149,10 @@ function nowMs(): number {
   return Date.now();
 }
 
-async function fetchJson<T = unknown>(
-  url: string,
-  init?: RequestInit,
-): Promise<T> {
+async function fetchJson<T = unknown>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
+    const body = await res.text().catch(() => '');
     throw new Error(`HTTP ${res.status} from ${url}: ${body.slice(0, 200)}`);
   }
   return (await res.json()) as T;
@@ -191,31 +172,26 @@ interface KeypairLike {
   sign(data: Buffer): Buffer;
 }
 
+// The SDK is an optional dependency without installed types, so it stays untyped here.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
 async function loadStellarSdk(): Promise<any | null> {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    return require("@stellar/stellar-sdk");
-  } catch {
+  for (const name of ['@stellar/stellar-sdk', 'stellar-sdk']) {
     try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      return require("stellar-sdk");
+      return await import(name);
     } catch {
-      return null;
+      // Not installed: try the next name.
     }
   }
+  return null;
 }
 
-async function fundViaFriendbot(
-  friendbotUrl: string,
-  publicKey: string,
-): Promise<void> {
+async function fundViaFriendbot(friendbotUrl: string, publicKey: string): Promise<void> {
   const url = `${friendbotUrl}?addr=${encodeURIComponent(publicKey)}`;
   const res = await fetch(url);
   if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(
-      `Friendbot funding failed (HTTP ${res.status}): ${body.slice(0, 200)}`,
-    );
+    const body = await res.text().catch(() => '');
+    throw new Error(`Friendbot funding failed (HTTP ${res.status}): ${body.slice(0, 200)}`);
   }
 }
 
@@ -233,16 +209,14 @@ interface SubmitOutcome {
 async function performContractAction(
   cfg: CanaryConfig,
   sdk: any,
-  keypair: KeypairLike,
+  keypair: KeypairLike
 ): Promise<SubmitOutcome> {
   if (!cfg.contractId) {
-    throw new Error(
-      "CANARY_CONTRACT_ID (or --contract-id) is required to perform the contract action",
-    );
+    throw new Error('CANARY_CONTRACT_ID (or --contract-id) is required to perform the contract action');
   }
 
   const server = new sdk.SorobanRpc.Server(cfg.rpcUrl, {
-    allowHttp: cfg.rpcUrl.startsWith("http://"),
+    allowHttp: cfg.rpcUrl.startsWith('http://'),
   });
   const account = await server.getAccount(keypair.publicKey());
   const contract = new sdk.Contract(cfg.contractId);
@@ -250,9 +224,9 @@ async function performContractAction(
   // set_user_template(user: Address, template: string) — cheap write.
   const templateValue = `canary-${Date.now()}`;
   const op = contract.call(
-    "set_user_template",
-    sdk.nativeToScVal(keypair.publicKey(), { type: "address" }),
-    sdk.nativeToScVal(templateValue, { type: "string" }),
+    'set_user_template',
+    sdk.nativeToScVal(keypair.publicKey(), { type: 'address' }),
+    sdk.nativeToScVal(templateValue, { type: 'string' })
   );
 
   const tx = new sdk.TransactionBuilder(account, {
@@ -268,10 +242,8 @@ async function performContractAction(
 
   const submitStart = nowMs();
   const sendResp = await server.sendTransaction(prepared);
-  if (sendResp.status === "ERROR") {
-    throw new Error(
-      `sendTransaction failed: ${JSON.stringify(sendResp.errorResult ?? sendResp)}`,
-    );
+  if (sendResp.status === 'ERROR') {
+    throw new Error(`sendTransaction failed: ${JSON.stringify(sendResp.errorResult ?? sendResp)}`);
   }
   const txHash: string = sendResp.hash;
   const submitMs = nowMs() - submitStart;
@@ -279,14 +251,13 @@ async function performContractAction(
   // Poll for inclusion to capture ledger close latency.
   const pollStart = nowMs();
   let ledger = 0;
-  // eslint-disable-next-line no-constant-condition
   while (true) {
     const status = await server.getTransaction(txHash);
-    if (status.status === "SUCCESS") {
+    if (status.status === 'SUCCESS') {
       ledger = status.ledger;
       break;
     }
-    if (status.status === "FAILED") {
+    if (status.status === 'FAILED') {
       throw new Error(`Transaction ${txHash} failed on-chain`);
     }
     if (nowMs() - pollStart > cfg.timeoutMs) {
@@ -321,13 +292,13 @@ interface ApiPollResult {
 async function pollApiForVisibility(
   cfg: CanaryConfig,
   ledger: number,
-  pollStart: number,
+  pollStart: number
 ): Promise<ApiPollResult> {
   if (!cfg.apiUrl) {
-    throw new Error("CANARY_API_URL (or --api-url) is required to poll the API");
+    throw new Error('CANARY_API_URL (or --api-url) is required to poll the API');
   }
 
-  const base = cfg.apiUrl.replace(/\/+$/, "");
+  const base = cfg.apiUrl.replace(/\/+$/, '');
   const candidates = [
     `${base}/health?minLedger=${ledger}`,
     `${base}/status?minLedger=${ledger}`,
@@ -335,7 +306,6 @@ async function pollApiForVisibility(
   ];
 
   let lastError: unknown;
-  // eslint-disable-next-line no-constant-condition
   while (true) {
     for (const url of candidates) {
       try {
@@ -344,7 +314,7 @@ async function pollApiForVisibility(
           (body.indexedLedger as number | undefined) ??
           (body.ledger as number | undefined) ??
           (body.latestLedger as number | undefined);
-        if (typeof indexed === "number" && indexed >= ledger) {
+        if (typeof indexed === 'number' && indexed >= ledger) {
           return { visible: true, apiVisibleMs: nowMs() - pollStart };
         }
       } catch (err) {
@@ -353,11 +323,8 @@ async function pollApiForVisibility(
     }
 
     if (nowMs() - pollStart > cfg.timeoutMs) {
-      const detail =
-        lastError instanceof Error ? `: ${lastError.message}` : "";
-      throw new Error(
-        `Timed out waiting for API to index ledger ${ledger}${detail}`,
-      );
+      const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
+      throw new Error(`Timed out waiting for API to index ledger ${ledger}${detail}`);
     }
     await sleep(cfg.pollIntervalMs);
   }
@@ -376,7 +343,7 @@ async function runDryRun(cfg: CanaryConfig): Promise<CanaryResult> {
   const startedAt = new Date().toISOString();
   const start = nowMs();
 
-  const apiUrl = cfg.apiUrl ?? "http://localhost:3000";
+  const apiUrl = cfg.apiUrl ?? 'http://localhost:3000';
   const simulatedLedger = Math.floor(Date.now() / 1000);
 
   // Simulate submit.
@@ -396,7 +363,7 @@ async function runDryRun(cfg: CanaryConfig): Promise<CanaryResult> {
     const result = await pollApiForVisibility(
       { ...cfg, apiUrl, timeoutMs: Math.min(cfg.timeoutMs, 5_000) },
       simulatedLedger,
-      pollStart,
+      pollStart
     );
     apiVisibleMs = result.apiVisibleMs;
   } catch {
@@ -414,8 +381,8 @@ async function runDryRun(cfg: CanaryConfig): Promise<CanaryResult> {
     dryRun: true,
     startedAt,
     finishedAt: new Date().toISOString(),
-    account: "GDRYRUN" + "0".repeat(49),
-    txHash: "dryrun-" + simulatedLedger.toString(16),
+    account: 'GDRYRUN' + '0'.repeat(49),
+    txHash: 'dryrun-' + simulatedLedger.toString(16),
     ledger: simulatedLedger,
     latency: { submitMs, ledgerCloseMs, apiVisibleMs, totalMs },
     thresholdMs: cfg.thresholdMs,
@@ -436,9 +403,7 @@ async function runCanary(cfg: CanaryConfig): Promise<CanaryResult> {
 
   const sdk = await loadStellarSdk();
   if (!sdk) {
-    throw new Error(
-      "Stellar SDK not found. Install @stellar/stellar-sdk to run the canary.",
-    );
+    throw new Error('Stellar SDK not found. Install @stellar/stellar-sdk to run the canary.');
   }
 
   // Fresh throwaway account each run — no persistent state.
@@ -483,8 +448,8 @@ async function runCanary(cfg: CanaryConfig): Promise<CanaryResult> {
 function formatSummaryMarkdown(result: CanaryResult): string {
   const lines: string[] = [];
   lines.push(`# Indexing Latency Canary`);
-  lines.push("");
-  lines.push(`- Status: **${result.ok ? "PASS" : "FAIL"}**`);
+  lines.push('');
+  lines.push(`- Status: **${result.ok ? 'PASS' : 'FAIL'}**`);
   lines.push(`- Dry run: ${result.dryRun}`);
   lines.push(`- Started: ${result.startedAt}`);
   lines.push(`- Finished: ${result.finishedAt}`);
@@ -493,9 +458,9 @@ function formatSummaryMarkdown(result: CanaryResult): string {
   if (result.txHash) lines.push(`- Tx: \`${result.txHash}\``);
   if (result.ledger !== undefined) lines.push(`- Ledger: ${result.ledger}`);
   if (result.latency) {
-    lines.push("");
+    lines.push('');
     lines.push(`## Latency`);
-    lines.push("");
+    lines.push('');
     lines.push(`| Stage | ms |`);
     lines.push(`| --- | --- |`);
     lines.push(`| Submit | ${result.latency.submitMs} |`);
@@ -504,44 +469,38 @@ function formatSummaryMarkdown(result: CanaryResult): string {
     lines.push(`| **Total** | **${result.latency.totalMs}** |`);
   }
   if (result.error) {
-    lines.push("");
+    lines.push('');
     lines.push(`## Error`);
-    lines.push("");
-    lines.push("```");
+    lines.push('');
+    lines.push('```');
     lines.push(result.error);
-    lines.push("```");
+    lines.push('```');
   }
-  lines.push("");
-  return lines.join("\n");
+  lines.push('');
+  return lines.join('\n');
 }
 
-async function writeSummary(
-  cfg: CanaryConfig,
-  result: CanaryResult,
-): Promise<void> {
+async function writeSummary(cfg: CanaryConfig, result: CanaryResult): Promise<void> {
   try {
     fs.mkdirSync(cfg.summaryDir, { recursive: true });
-    const jsonPath = path.join(cfg.summaryDir, "canary-result.json");
-    const mdPath = path.join(cfg.summaryDir, "canary-summary.md");
-    fs.writeFileSync(jsonPath, JSON.stringify(result, null, 2), "utf8");
-    fs.writeFileSync(mdPath, formatSummaryMarkdown(result), "utf8");
+    const jsonPath = path.join(cfg.summaryDir, 'canary-result.json');
+    const mdPath = path.join(cfg.summaryDir, 'canary-summary.md');
+    fs.writeFileSync(jsonPath, JSON.stringify(result, null, 2), 'utf8');
+    fs.writeFileSync(mdPath, formatSummaryMarkdown(result), 'utf8');
     console.log(`Wrote summary to ${jsonPath} and ${mdPath}`);
   } catch (err) {
     console.error(`Failed to write summary: ${(err as Error).message}`);
   }
 }
 
-async function pushMetrics(
-  cfg: CanaryConfig,
-  result: CanaryResult,
-): Promise<void> {
+async function pushMetrics(cfg: CanaryConfig, result: CanaryResult): Promise<void> {
   if (!cfg.metricsUrl) return;
   try {
     await fetch(cfg.metricsUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        metric: "indexing_latency_canary",
+        metric: 'indexing_latency_canary',
         ok: result.ok,
         dryRun: result.dryRun,
         thresholdMs: result.thresholdMs,
@@ -590,7 +549,7 @@ async function main(): Promise<void> {
   const stepSummary = process.env.GITHUB_STEP_SUMMARY;
   if (stepSummary) {
     try {
-      fs.appendFileSync(stepSummary, formatSummaryMarkdown(result), "utf8");
+      fs.appendFileSync(stepSummary, formatSummaryMarkdown(result), 'utf8');
     } catch {
       /* ignore */
     }
@@ -602,7 +561,7 @@ async function main(): Promise<void> {
         `ledgerClose=${result.latency.ledgerCloseMs}ms ` +
         `apiVisible=${result.latency.apiVisibleMs}ms ` +
         `total=${result.latency.totalMs}ms ` +
-        `(threshold=${result.thresholdMs}ms)`,
+        `(threshold=${result.thresholdMs}ms)`
     );
   }
 
@@ -612,7 +571,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  console.log("Canary passed.");
+  console.log('Canary passed.');
 }
 
 if (require.main === module) {

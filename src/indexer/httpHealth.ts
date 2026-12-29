@@ -1,5 +1,6 @@
 import http from 'http';
 import { AddressInfo } from 'net';
+import { getEnv, type AppEnv } from '../config/env';
 
 /**
  * In-memory health state for the indexer process.
@@ -21,6 +22,10 @@ export interface HealthState {
   backoffMs: number;
   /** Whether the indexer has been halted. */
   halted: boolean;
+  /** Startup decoder self-test result, or null if it has not run. */
+  selfTest?: SelfTestResult | null;
+  /** Page limit in effect; below INDEXER_PAGE_LIMIT after an oversized page. */
+  effectivePageLimit?: number | null;
 }
 
 export interface HealthConfig {
@@ -34,23 +39,28 @@ export interface HealthConfig {
 
 const DEFAULT_TICK_WINDOW_MULTIPLIER = 3;
 
-function parsePositiveInt(value: string | undefined, fallback: number): number {
+function parsePositiveInt(value: string | number | undefined, fallback: number): number {
   if (value === undefined || value === '') {
     return fallback;
   }
-  const parsed = Number.parseInt(value, 10);
+  const parsed = Number.parseInt(String(value), 10);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     return fallback;
   }
   return parsed;
 }
 
-export function loadHealthConfig(env: NodeJS.ProcessEnv = process.env): HealthConfig {
+export function loadHealthConfig(
+  env: Pick<
+    AppEnv,
+    'INDEXER_POLL_INTERVAL_MS' | 'INDEXER_TICK_WINDOW_MULTIPLIER' | 'INDEXER_STALE_AFTER_MS'
+  > = getEnv()
+): HealthConfig {
   return {
     pollIntervalMs: parsePositiveInt(env.INDEXER_POLL_INTERVAL_MS, 5000),
     tickWindowMultiplier: parsePositiveInt(
       env.INDEXER_TICK_WINDOW_MULTIPLIER,
-      DEFAULT_TICK_WINDOW_MULTIPLIER,
+      DEFAULT_TICK_WINDOW_MULTIPLIER
     ),
     staleAfterMs: parsePositiveInt(env.INDEXER_STALE_AFTER_MS, 300_000),
   };
@@ -92,7 +102,7 @@ function ageOf(timestamp: number | null, now: number): number | null {
 export function evaluateHealth(
   state: HealthState,
   config: HealthConfig,
-  now: number = Date.now(),
+  now: number = Date.now()
 ): HealthReport {
   const tickAgeMs = ageOf(state.lastTickAt, now);
   const pageAgeMs = ageOf(state.lastPageAt, now);
@@ -117,7 +127,7 @@ export function evaluateHealth(
 export function evaluateReadiness(
   state: HealthState,
   config: HealthConfig,
-  now: number = Date.now(),
+  now: number = Date.now()
 ): HealthReport {
   const tickAgeMs = ageOf(state.lastTickAt, now);
   const pageAgeMs = ageOf(state.lastPageAt, now);
@@ -151,7 +161,11 @@ export class HealthTracker {
   }
 
   getState(): HealthState {
-    return { ...this.state };
+    return {
+      ...this.state,
+      selfTest: getSelfTestResult(),
+      effectivePageLimit: getEffectivePageLimit(),
+    };
   }
 
   /** Record that a tick finished successfully. */
@@ -179,11 +193,11 @@ export class HealthTracker {
   }
 
   health(now: number = Date.now()): HealthReport {
-    return evaluateHealth(this.state, this.config, now);
+    return evaluateHealth(this.getState(), this.config, now);
   }
 
   readiness(now: number = Date.now()): HealthReport {
-    return evaluateReadiness(this.state, this.config, now);
+    return evaluateReadiness(this.getState(), this.config, now);
   }
 }
 
@@ -209,11 +223,12 @@ function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): 
  * Exposes:
  *   GET /healthz - liveness (process loop alive, not halted)
  *   GET /readyz  - readiness (recent successful page, not halted)
+ *   GET /metrics - Prometheus counters
  */
 export function startHealthServer(
   tracker: HealthTracker,
-  port: number = parsePositiveInt(process.env.INDEXER_HTTP_PORT, 8081),
-  host: string = '0.0.0.0',
+  port: number = getEnv().INDEXER_HTTP_PORT,
+  host: string = '0.0.0.0'
 ): Promise<HealthServer> {
   const server = http.createServer((req, res) => {
     const url = req.url ?? '/';
@@ -233,6 +248,12 @@ export function startHealthServer(
     if (path === '/readyz') {
       const report = tracker.readiness();
       sendJson(res, report.ok ? 200 : 503, report);
+      return;
+    }
+
+    if (path === '/metrics') {
+      res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' });
+      res.end(renderMetrics());
       return;
     }
 
@@ -260,6 +281,8 @@ export function startHealthServer(
                 resolveClose();
               }
             });
+            // Probes use keep-alive; their idle sockets would hold close() open.
+            server.closeIdleConnections();
           }),
       });
     };

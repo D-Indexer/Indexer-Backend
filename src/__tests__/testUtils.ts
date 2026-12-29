@@ -1,10 +1,11 @@
-import { NextFunction, Request, RequestHandler, Response } from 'express';
-import { readFileSync } from 'fs';
-import { join } from 'path';
-import { Pool, PoolClient, Client } from 'pg';
+import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import { Client, Pool, type PoolClient } from 'pg';
 
 export function mockResponse(): Response {
-  const res = {} as Response;
+  const res = new EventEmitter() as unknown as Response;
   res.status = jest.fn().mockReturnValue(res);
   res.json = jest.fn().mockReturnValue(res);
   res.setHeader = jest.fn().mockReturnValue(res);
@@ -17,16 +18,33 @@ export async function invokeHandler(
   res: Response = mockResponse()
 ): Promise<{ res: Response; next: jest.MockedFunction<NextFunction> }> {
   const next = jest.fn() as jest.MockedFunction<NextFunction>;
-  const result = handler(req as Request, res, next) as unknown;
+  const request = Object.assign({ query: {}, header: () => undefined }, req) as unknown as Request;
 
-  if (result && typeof (result as Promise<unknown>).then === 'function') {
-    await result;
-  }
+  // Like Express 5: a rejected handler promise goes to next().
+  await Promise.resolve(handler(request, res, next)).catch(next);
 
   await new Promise(process.nextTick);
 
   return { res, next };
 }
+
+/**
+ * Poll until `predicate` returns true. Jest has no `expect.poll`, and polling a
+ * condition is both faster and less flaky than sleeping for a fixed time.
+ */
+export async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  { timeoutMs = 5_000, intervalMs = 20 }: { timeoutMs?: number; intervalMs?: number } = {}
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) throw new Error(`Condition not met within ${timeoutMs} ms`);
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
+/** `describe` for suites that need Postgres; CI always sets TEST_DATABASE_URL. */
+export const describeDb = process.env['TEST_DATABASE_URL'] ? describe : describe.skip;
 
 // ---------------------------------------------------------------------------
 // DB-backed test helpers
@@ -39,16 +57,15 @@ const SCHEMA_SQL_PATH = join(__dirname, '..', '..', 'database', 'schema.sql');
  * Falls back to `test_0` when not running under Jest workers.
  */
 export function getWorkerSchemaName(): string {
-  const workerId = process.env.JEST_WORKER_ID ?? '0';
+  const workerId = process.env['JEST_WORKER_ID'] ?? '0';
   return `test_${workerId}`;
 }
 
+/** Never falls back to a default server: the helpers below drop schemas. */
 function getDatabaseUrl(): string {
-  return (
-    process.env.DATABASE_URL ??
-    process.env.TEST_DATABASE_URL ??
-    'postgres://postgres:postgres@localhost:5432/postgres'
-  );
+  const url = process.env['TEST_DATABASE_URL'];
+  if (!url) throw new Error('TEST_DATABASE_URL is not set; gate the suite with describeDb');
+  return url;
 }
 
 /**
@@ -56,11 +73,7 @@ function getDatabaseUrl(): string {
  * through a transaction-mode PgBouncer. Falls back to the regular URL.
  */
 function getDirectDatabaseUrl(): string {
-  return (
-    process.env.TEST_DATABASE_DIRECT_URL ||
-    process.env.DATABASE_DIRECT_URL ||
-    getDatabaseUrl()
-  );
+  return process.env['TEST_DATABASE_DIRECT_URL'] || process.env['DATABASE_DIRECT_URL'] || getDatabaseUrl();
 }
 
 function quoteIdent(ident: string): string {
@@ -159,69 +172,49 @@ export async function truncateWorkerSchema(client: Pool | PoolClient | Client): 
 // Query-plan test helpers
 // ---------------------------------------------------------------------------
 
+/** Owner of the nth seeded folder: a strkey-shaped address, digits mapped into base32. */
+export function seededOwner(n: number): string {
+  const digits = String(n).replace(/[0189]/g, (d) => ({ '0': 'W', '1': 'X', '8': 'Y', '9': 'Z' })[d] ?? d);
+  return `G${digits.padStart(55, 'A')}`;
+}
+
 export interface SeedOptions {
   folders?: number;
   events?: number;
-  templates?: number;
-  ledgerEntries?: number;
 }
 
 /**
  * Seeds large volumes of data into the worker schema using `generate_series`
  * for speed. Intended for query-plan regression tests.
- *
- * The exact table/column names are intentionally generic; adjust the INSERT
- * statements below to match the schema. Each insert is wrapped so missing
- * tables are tolerated (the plan tests only care about the tables they use).
  */
 export async function seedLargeVolumes(
   client: Pool | PoolClient | Client,
-  options: SeedOptions = {}
+  { folders = 0, events = 0 }: SeedOptions = {}
 ): Promise<void> {
-  const { folders = 0, events = 0, templates = 0, ledgerEntries = 0 } = options;
-
-  if (folders > 0) {
-    await client.query(
-      `INSERT INTO folders (id, owner_id, name, created_at)
-       SELECT g, (g % 1000) + 1, 'folder_' || g, now()
-       FROM generate_series(1, $1) AS g
-       ON CONFLICT DO NOTHING`,
-      [folders]
-    );
-  }
-
-  if (templates > 0) {
-    await client.query(
-      `INSERT INTO templates (id, owner_id, name, created_at)
-       SELECT g, (g % 1000) + 1, 'template_' || g, now()
-       FROM generate_series(1, $1) AS g
-       ON CONFLICT DO NOTHING`,
-      [templates]
-    );
-  }
-
-  if (events > 0) {
-    await client.query(
-      `INSERT INTO events (id, folder_id, template_id, created_at)
-       SELECT g, (g % GREATEST($2, 1)) + 1, (g % GREATEST($3, 1)) + 1, now()
-       FROM generate_series(1, $1) AS g
-       ON CONFLICT DO NOTHING`,
-      [events, folders, templates]
-    );
-  }
-
-  if (ledgerEntries > 0) {
-    await client.query(
-      `INSERT INTO ledger_entries (id, owner_id, amount, created_at)
-       SELECT g, (g % 1000) + 1, 1, now()
-       FROM generate_series(1, $1) AS g
-       ON CONFLICT DO NOTHING`,
-      [ledgerEntries]
-    );
-  }
+  await client.query(
+    `INSERT INTO folders (owner, name, template_id, claimed_at, updated_at, last_event_id)
+     SELECT 'G' || lpad(translate(g::text, '0189', 'WXYZ'), 55, 'A'), 'folder-' || g, g % 50, NOW() - g * INTERVAL '1 second', NOW(), 'event-' || g
+     FROM generate_series(1, $1::int) AS g`,
+    [folders]
+  );
+  await client.query(
+    `INSERT INTO contract_events
+       (id, ledger, ledger_closed_at, tx_hash, contract_id, topic, topic_xdr, value_xdr, status, toid, event_index)
+     SELECT 'event-' || g, g, NOW(), 'tx-' || g, 'contract', 'topic-' || g % 500, '{}', '',
+            CASE WHEN g % 1000 = 0 THEN 'rejected' ELSE 'applied' END, g, 0
+     FROM generate_series(1, $1::int) AS g`,
+    [events]
+  );
 
   // Refresh planner statistics so EXPLAIN reflects the seeded volume.
   await client.query('ANALYZE');
+}
+
+export interface PlanNode {
+  'Node Type': string;
+  'Relation Name'?: string;
+  'Index Name'?: string;
+  Plans?: PlanNode[];
 }
 
 /**
@@ -231,7 +224,12 @@ export async function explainJson(
   client: Pool | PoolClient | Client,
   sql: string,
   params: unknown[] = []
-): Promise<unknown> {
-  const { rows } = await client.query(`EXPLAIN (FORMAT JSON) ${sql}`, params);
-  return rows[0]['QUERY PLAN'];
+): Promise<PlanNode> {
+  const { rows } = await client.query<{ 'QUERY PLAN': [{ Plan: PlanNode }] }>(
+    `EXPLAIN (FORMAT JSON) ${sql}`,
+    params
+  );
+  const [row] = rows;
+  if (!row) throw new Error('EXPLAIN returned no plan');
+  return row['QUERY PLAN'][0].Plan;
 }

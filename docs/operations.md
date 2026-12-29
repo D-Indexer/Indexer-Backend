@@ -14,6 +14,28 @@ Run exactly **one** indexer per database. Two would not corrupt data, since even
 deduplicate, but they would race on the cursor and waste RPC calls. The API can scale
 horizontally.
 
+## Database maintenance and analytics
+
+The schema applies lower autovacuum and auto-analyze thresholds to the frequently
+updated indexer state and read-model tables. Each new `contract_events` range is
+analyzed immediately after creation so the planner has statistics before the
+first large batch lands. Existing partitions keep per-table settings assigned
+at creation.
+
+On PostgreSQL 15 and later, schema setup creates the `folder_read_model`
+publication for `folders`, `portfolios`, and `templates`. Hidden folders and
+portfolios are excluded by publication row filters; visibility columns are
+maintained by triggers on the moderation tables. Grant the migration role
+`CREATE` on the database if automatic publication creation reports a permission
+warning. A subscriber can use `CREATE SUBSCRIPTION ... PUBLICATION
+folder_read_model` in a separate analytics database. Monitor its replication
+slot: inactive slots retain WAL on the publisher. PostgreSQL 14 and earlier need
+an upgrade for the filtered publication behavior.
+
+For a quick maintenance inspection, query `pg_stat_user_tables` for
+`n_dead_tup`, `n_live_tup`, `last_autovacuum`, and `last_autoanalyze`. Treat a
+dead tuple ratio above 20% as an alert and run `ANALYZE` after bulk imports.
+
 ### Composition root
 
 Configuration and I/O are wired up explicitly in `src/container.ts`, the composition root.
@@ -55,9 +77,10 @@ composition root and entrypoints.
 }
 ```
 
-  docker-compose and the Dockerfile `HEALTHCHECK` for the indexer service probe `/healthz`
-  on this port. Set `INDEXER_HTTP_PORT=0` to disable the server (e.g. when running the
-  indexer as a library).
+docker-compose and the Dockerfile `HEALTHCHECK` for the indexer service probe `/healthz`
+on this port. Set `INDEXER_HTTP_PORT=0` to disable the server (e.g. when running the
+indexer as a library).
+
 - **CLI**: `npm run indexer -- healthcheck` (or `node dist/indexer/cli.js healthcheck` in
   the image) is kept for manual use. It exits `1` if the indexer hasn't completed a poll
   within `INDEXER_STALE_AFTER_MS`. It is expensive (starts a process and opens a DB
@@ -87,9 +110,7 @@ archival, so the indexer tracks it separately:
   "status": "ok",
   "archival": {
     "checked_at": "2026-11-10T07:37:31.004Z",
-    "soon_to_expire": [
-      { "entity": "folder", "id": "42", "live_until_ledger": "5655000" }
-    ],
+    "soon_to_expire": [{ "entity": "folder", "id": "42", "live_until_ledger": "5655000" }],
     "archived": [{ "entity": "portfolio", "id": "7", "live_until_ledger": "5650000" }]
   }
 }
@@ -217,11 +238,13 @@ checking with backoff but doesn't move. Choose one:
 
 1. **Accept the gap** and continue from the oldest retained ledger. Events in the gap are
    missing from the read model. The window moves forward every ledger, so leave a margin:
+
    ```bash
    npm run indexer -- reset-cursor <oldest ledger from the error + 100>
    # in the container image (no ts-node there):
    docker compose exec indexer node dist/indexer/cli.js reset-cursor <ledger>
    ```
+
    Or set `INDEXER_ON_RETENTION_GAP=skip` and restart. It does the same automatically
    now and in future, recording the gap in `index_gaps` (and `indexer_state.last_gap`).
 
@@ -251,6 +274,7 @@ checking with backoff but doesn't move. Choose one:
    npm run indexer -- fill-gap <id>
    # or: UPDATE index_gaps SET filled_at = NOW() WHERE id = <id>;
    ```
+
 2. **Rebuild from an RPC with longer retention.** Point `STELLAR_RPC_URL` at an RPC that
    still has the missing ledgers (self-hosted with a larger retention window, or a provider
    with history), run `reset-cursor` to the first missing ledger, and let it catch up. Then
@@ -283,13 +307,26 @@ npm run indexer -- reset-cursor <ledger to resume from>
 docker compose exec indexer node dist/indexer/cli.js reset-cursor <ledger>
 ```
 
+### Cursor discontinuity
+
+Before storing a page, the indexer re-reads from the ledger of the last stored event and
+checks that the page does not skip anything (one extra `getEvents` call per non-empty page).
+A skipped event increments `cursorDiscontinuities` in `/health` and triggers a re-fetch, first
+from the same RPC, then from another `STELLAR_RPC_URLS` endpoint. If the gap persists, the
+cursor stays put, the status becomes `cursor_discontinuity` and the range is recorded with
+reason `discontinuity` (`npm run indexer -- gaps --open`).
+
+The indexer keeps retrying with backoff and resumes by itself once the RPC returns the missing
+events. If it doesn't, switch to another RPC; then run `npm run indexer -- fill-gap <id>`.
+Overlapping pages are only logged, because events are deduplicated by id.
+
 ### Re-index from a ledger
 
 `reset-cursor` is safe at any time because events are deduplicated by id. Rewinding
 re-reads events and skips the ones already stored. To rebuild the read model from scratch:
 
 ```sql
-TRUNCATE contract_events, folders, templates, portfolios, admins, admin_changes, indexer_state;
+TRUNCATE contract_events, folders, templates, portfolios, admins, admin_changes, indexer_state, ledger_digests;
 ```
 
 ```bash
@@ -469,8 +506,12 @@ Fix the credentials or create the database, then restart.
 
 `contract_events` is range-partitioned by `ledger`, one partition per
 `CONTRACT_EVENTS_PARTITION_SIZE` ledgers (default 1,000,000, roughly two months). The
-primary key is `(ledger, id)`; a unique index on `id` keeps event ids unique across
-partitions, so `ON CONFLICT (id) DO NOTHING` still makes duplicate events no-ops.
+primary key is `(ledger, id)`. PostgreSQL requires every unique key on a partitioned
+table to include the partition key, so event replay uses `ON CONFLICT (ledger, id) DO
+NOTHING`. RPC event IDs encode their ledger; retaining the ledger in the key makes replay
+idempotent while keeping the partition key explicit. Read-model provenance IDs intentionally
+do not have foreign keys to `contract_events`, because `id` alone is not globally unique in
+the partitioned table.
 
 The indexer creates partitions ahead of the cursor: before each poll it ensures partitions
 exist up to `latestLedger + CONTRACT_EVENTS_PARTITION_LOOKAHEAD` ledgers. A `DEFAULT`
@@ -589,11 +630,11 @@ docker compose --profile chaos up
 With the profile enabled, the API and indexer connect through the proxies instead of the
 upstreams directly:
 
-| Proxy      | Listen (in compose network) | Upstream            | Used by                       |
-| ---------- | --------------------------- | ------------------- | ----------------------------- |
-| `postgres` | `toxiproxy:8666`            | `postgres:5432`     | API and indexer (`DATABASE_URL`) |
-| `kubo`     | `toxiproxy:8667`            | `ipfs:5001`         | API (`IPFS_API_URL`)          |
-| `rpc`      | `toxiproxy:8668`            | `STELLAR_RPC_URL`   | indexer (`STELLAR_RPC_URL`)   |
+| Proxy      | Listen (in compose network) | Upstream          | Used by                          |
+| ---------- | --------------------------- | ----------------- | -------------------------------- |
+| `postgres` | `toxiproxy:8666`            | `postgres:5432`   | API and indexer (`DATABASE_URL`) |
+| `kubo`     | `toxiproxy:8667`            | `ipfs:5001`       | API (`IPFS_API_URL`)             |
+| `rpc`      | `toxiproxy:8668`            | `STELLAR_RPC_URL` | indexer (`STELLAR_RPC_URL`)      |
 
 The Toxiproxy admin API is on `127.0.0.1:8474`. Without the profile the stack behaves as
 before and connects to the upstreams directly.
@@ -645,10 +686,13 @@ forwarding traffic, and `reset_peer` to drop connections. Run `scripts/chaos/smo
 starting the profile to confirm the proxies route traffic.
 
 ## Shutdown
+
 =======
 
-Both processes handle SIGTERM/SIGINT. The API stops accepting connections and closes the
-pool. The indexer finishes the in-flight page (one transaction) and stops. Either exits
+Both processes handle SIGTERM/SIGINT. The API stops accepting connections,
+closes idle keep-alive sockets, answers the requests still in flight with `Connection: close`
+and closes the pool. Connections still open after `SHUTDOWN_FORCE_CLOSE_MS` are destroyed and
+the exit code is 1. The indexer finishes the in-flight page (one transaction) and stops. Either exits
 non-zero after `SHUTDOWN_TIMEOUT_MS`. An interrupted page is rolled back and re-read on the
 next start.
 
@@ -673,3 +717,46 @@ asserts the exit code and duration.
   grace period.
 - Healthcheck commands run as children of the container process; `tini` reaps them, so
   repeated probes don't accumulate zombies.
+
+
+## Background Read-Model Rebuild & Atomic Schema Swap
+
+When event handlers or projection logic change, you can rebuild the read model in a
+separate PostgreSQL schema without stopping the live indexer or making RPC calls.
+
+### Running a rebuild
+
+```bash
+npm run indexer -- rebuild --into read_model_v2
+```
+
+Options:
+- `--into <schema>` — Target schema to create and populate from stored raw XDR in `public.contract_events`.
+- `--batch-size <n>` — Number of events replayed per transaction batch (default `500`).
+- `--catch-up-ledgers <k>` — Ledger lag threshold before acquiring a brief lock on `indexer_state` to drain the tail and swap (default `10`).
+- `--rollback-ttl-hours <h>` — Retention TTL recorded for the previous schema (default `24`).
+- `--no-swap` — Populate and catch up the target schema without performing the atomic `ALTER SCHEMA ... RENAME` swap.
+
+How it works:
+1. Creates `<schema>` and applies `database/schema.sql` into it.
+2. Replays `contract_events` in `(ledger, id)` order from stored `topic_xdr` and `value_xdr` (no RPC calls).
+3. Loops until the target schema is within `K` ledgers of `public.contract_events`.
+4. In a single transaction, locks `public.indexer_state`, drains any remaining tail events, copies `indexer_state`, and executes:
+   ```sql
+   ALTER SCHEMA public RENAME TO public_prev_<timestamp>;
+   ALTER SCHEMA <schema> RENAME TO public;
+   ```
+
+### Rolling back a swap
+
+The previous schema is retained as `public_prev_<timestamp>` (recorded in `indexer_state.rollback_schema` along with `rollback_expires_at`). To roll back atomically:
+
+```bash
+npm run indexer -- rebuild --rollback public_prev_<timestamp>
+```
+
+Once the rollback TTL has elapsed and the new read model is verified, drop the old schema:
+
+```sql
+DROP SCHEMA public_prev_<timestamp> CASCADE;
+```

@@ -23,10 +23,12 @@
  *   denylist check bafybeigdyrzt...
  */
 
-import { createHash } from 'node:crypto';
 import { parseArgs } from 'node:util';
 
-import { getDatabase } from '../db/index.js';
+import type { Pool, PoolClient } from 'pg';
+import pool, { closeDefaultPool } from '../db/client';
+import { normaliseCid } from '../services/cid';
+import { denylistKey } from '../services/cidDenylist';
 
 /**
  * Allowed reason categories for a denylist entry. Kept intentionally small so
@@ -62,13 +64,6 @@ export interface DenylistAuditRecord {
   createdAt: string;
 }
 
-/**
- * Compute the community double-hash format for a CID: `sha256(CID)` as hex.
- */
-export function sha256OfCid(cid: string): string {
-  return createHash('sha256').update(cid, 'utf8').digest('hex');
-}
-
 const HEX_SHA256_RE = /^[a-f0-9]{64}$/i;
 
 /**
@@ -85,14 +80,12 @@ export function normalizeIdentifier(input: string): { cid: string | null; cidSha
   if (HEX_SHA256_RE.test(trimmed)) {
     return { cid: null, cidSha256: trimmed.toLowerCase() };
   }
-  return { cid: trimmed, cidSha256: sha256OfCid(trimmed) };
+  return { cid: normaliseCid(trimmed).cid ?? trimmed, cidSha256: denylistKey(trimmed) };
 }
 
 function assertReason(value: string): DenylistReasonCategory {
   if (!(DENYLIST_REASON_CATEGORIES as readonly string[]).includes(value)) {
-    throw new Error(
-      `Invalid reason "${value}". Expected one of: ${DENYLIST_REASON_CATEGORIES.join(', ')}`,
-    );
+    throw new Error(`Invalid reason "${value}". Expected one of: ${DENYLIST_REASON_CATEGORIES.join(', ')}`);
   }
   return value as DenylistReasonCategory;
 }
@@ -104,179 +97,147 @@ function requireOption(value: string | undefined, name: string): string {
   return value.trim();
 }
 
+async function inTransaction<T>(
+  db: Pick<Pool, 'connect'>,
+  fn: (client: PoolClient) => Promise<T>
+): Promise<T> {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+const INSERT_AUDIT = `INSERT INTO cid_denylist_audit (action, cid, cid_sha256, reason, reference, actor)
+       VALUES ($1, $2, $3, $4, $5, $6)`;
+
+const ENTRY_COLUMNS = `cid, cid_sha256 AS "cidSha256", reason, reference, created_by AS "createdBy",
+            created_at::text AS "createdAt"`;
+
 /**
  * Add a denylist entry. Idempotent: re-adding an existing CID updates the
  * reason/reference and records a fresh audit row so the change is traceable.
  */
-export async function addEntry(params: {
-  identifier: string;
-  reason: string;
-  reference: string;
-  actor: string;
-}): Promise<DenylistEntry> {
+export async function addEntry(
+  params: { identifier: string; reason: string; reference: string; actor: string },
+  db: Pick<Pool, 'connect'> = pool
+): Promise<DenylistEntry> {
   const { cid, cidSha256 } = normalizeIdentifier(params.identifier);
   const reason = assertReason(params.reason);
   const reference = requireOption(params.reference, 'reference');
   const actor = requireOption(params.actor, 'by');
-
-  const db = await getDatabase();
-  const now = new Date().toISOString();
   // Store the raw CID when known; otherwise store the sha256 as the cid column
   // value so lookups by either form succeed via the cid_sha256 index.
   const storedCid = cid ?? cidSha256;
 
-  await db.transaction(async (tx) => {
-    await tx.run(
-      `INSERT INTO cid_denylist (cid, cid_sha256, reason, reference, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+  return inTransaction(db, async (client) => {
+    const { rows } = await client.query<DenylistEntry>(
+      `INSERT INTO cid_denylist (cid, cid_sha256, reason, reference, created_by)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (cid_sha256) DO UPDATE SET
-         reason = excluded.reason,
-         reference = excluded.reference,
-         created_by = excluded.created_by,
-         created_at = excluded.created_at`,
-      [storedCid, cidSha256, reason, reference, actor, now],
+         reason = EXCLUDED.reason,
+         reference = EXCLUDED.reference,
+         created_by = EXCLUDED.created_by,
+         created_at = NOW()
+       RETURNING ${ENTRY_COLUMNS}`,
+      [storedCid, cidSha256, reason, reference, actor]
     );
-
-    await tx.run(
-      `INSERT INTO cid_denylist_audit
-         (action, cid, cid_sha256, reason, reference, actor, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ['add', storedCid, cidSha256, reason, reference, actor, now],
-    );
+    await client.query(INSERT_AUDIT, ['add', storedCid, cidSha256, reason, reference, actor]);
+    const [entry] = rows;
+    if (!entry) throw new Error('Denylist entry was not stored');
+    return entry;
   });
-
-  return {
-    cid: storedCid,
-    cidSha256,
-    reason,
-    reference,
-    createdBy: actor,
-    createdAt: now,
-  };
 }
 
 /**
  * Remove a denylist entry. Returns true if an entry was removed, false if the
  * identifier was not present. Either way an audit row is recorded.
  */
-export async function removeEntry(params: {
-  identifier: string;
-  actor: string;
-  reference?: string;
-}): Promise<boolean> {
+export async function removeEntry(
+  params: { identifier: string; actor: string; reference?: string | undefined },
+  db: Pick<Pool, 'connect'> = pool
+): Promise<boolean> {
   const { cid, cidSha256 } = normalizeIdentifier(params.identifier);
   const actor = requireOption(params.actor, 'by');
   const reference = params.reference?.trim() || null;
-  const now = new Date().toISOString();
 
-  const db = await getDatabase();
-  let removed = false;
-
-  await db.transaction(async (tx) => {
-    const existing = await tx.get<{ cid: string }>(
-      `SELECT cid FROM cid_denylist WHERE cid_sha256 = ?`,
-      [cidSha256],
+  return inTransaction(db, async (client) => {
+    const { rows } = await client.query<{ cid: string }>(
+      'DELETE FROM cid_denylist WHERE cid_sha256 = $1 RETURNING cid',
+      [cidSha256]
     );
-
-    if (existing) {
-      await tx.run(`DELETE FROM cid_denylist WHERE cid_sha256 = ?`, [cidSha256]);
-      removed = true;
-    }
-
-    await tx.run(
-      `INSERT INTO cid_denylist_audit
-         (action, cid, cid_sha256, reason, reference, actor, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      ['remove', existing?.cid ?? cid ?? cidSha256, cidSha256, null, reference, actor, now],
-    );
+    const removed = rows[0];
+    await client.query(INSERT_AUDIT, [
+      'remove',
+      removed?.cid ?? cid ?? cidSha256,
+      cidSha256,
+      null,
+      reference,
+      actor,
+    ]);
+    return removed !== undefined;
   });
-
-  return removed;
 }
 
 /**
  * Check whether an identifier is currently denylisted.
  */
-export async function isDenylisted(identifier: string): Promise<boolean> {
+export async function isDenylisted(identifier: string, db: Pick<Pool, 'query'> = pool): Promise<boolean> {
   const { cidSha256 } = normalizeIdentifier(identifier);
-  const db = await getDatabase();
-  const row = await db.get<{ cid: string }>(
-    `SELECT cid FROM cid_denylist WHERE cid_sha256 = ?`,
-    [cidSha256],
-  );
-  return Boolean(row);
+  const { rows } = await db.query('SELECT 1 FROM cid_denylist WHERE cid_sha256 = $1', [cidSha256]);
+  return rows.length > 0;
 }
+
+interface PageParams {
+  limit?: number | undefined;
+  offset?: number | undefined;
+}
+
+const pageValues = ({ limit = 100, offset = 0 }: PageParams): [number, number] => [
+  Math.max(1, Math.min(limit, 1000)),
+  Math.max(0, offset),
+];
 
 /**
  * List current denylist entries, newest first.
  */
-export async function listEntries(params: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<DenylistEntry[]> {
-  const limit = Math.max(1, Math.min(params.limit ?? 100, 1000));
-  const offset = Math.max(0, params.offset ?? 0);
-  const db = await getDatabase();
-  const rows = await db.all<{
-    cid: string;
-    cid_sha256: string;
-    reason: DenylistReasonCategory;
-    reference: string;
-    created_by: string;
-    created_at: string;
-  }>(
-    `SELECT cid, cid_sha256, reason, reference, created_by, created_at
+export async function listEntries(
+  params: PageParams = {},
+  db: Pick<Pool, 'query'> = pool
+): Promise<DenylistEntry[]> {
+  const { rows } = await db.query<DenylistEntry>(
+    `SELECT ${ENTRY_COLUMNS}
        FROM cid_denylist
-      ORDER BY created_at DESC
-      LIMIT ? OFFSET ?`,
-    [limit, offset],
+      ORDER BY created_at DESC, cid_sha256
+      LIMIT $1 OFFSET $2`,
+    pageValues(params)
   );
-  return rows.map((r) => ({
-    cid: r.cid,
-    cidSha256: r.cid_sha256,
-    reason: r.reason,
-    reference: r.reference,
-    createdBy: r.created_by,
-    createdAt: r.created_at,
-  }));
+  return rows;
 }
 
 /**
  * List audit records for the denylist, newest first.
  */
-export async function listAudit(params: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<DenylistAuditRecord[]> {
-  const limit = Math.max(1, Math.min(params.limit ?? 100, 1000));
-  const offset = Math.max(0, params.offset ?? 0);
-  const db = await getDatabase();
-  const rows = await db.all<{
-    id: number;
-    action: 'add' | 'remove';
-    cid: string;
-    cid_sha256: string;
-    reason: DenylistReasonCategory | null;
-    reference: string | null;
-    actor: string;
-    created_at: string;
-  }>(
-    `SELECT id, action, cid, cid_sha256, reason, reference, actor, created_at
+export async function listAudit(
+  params: PageParams = {},
+  db: Pick<Pool, 'query'> = pool
+): Promise<DenylistAuditRecord[]> {
+  const { rows } = await db.query<DenylistAuditRecord>(
+    `SELECT id::int, action, cid, cid_sha256 AS "cidSha256", reason, reference, actor,
+            created_at::text AS "createdAt"
        FROM cid_denylist_audit
       ORDER BY id DESC
-      LIMIT ? OFFSET ?`,
-    [limit, offset],
+      LIMIT $1 OFFSET $2`,
+    pageValues(params)
   );
-  return rows.map((r) => ({
-    id: r.id,
-    action: r.action,
-    cid: r.cid,
-    cidSha256: r.cid_sha256,
-    reason: r.reason,
-    reference: r.reference,
-    actor: r.actor,
-    createdAt: r.created_at,
-  }));
+  return rows;
 }
 
 function printUsage(): void {
@@ -291,7 +252,7 @@ function printUsage(): void {
       '',
       `Reason categories: ${DENYLIST_REASON_CATEGORIES.join(', ')}`,
       '',
-    ].join('\n'),
+    ].join('\n')
   );
 }
 
@@ -325,7 +286,7 @@ async function main(argv: string[]): Promise<number> {
         actor: requireOption(values.by, 'by'),
       });
       process.stdout.write(
-        `Added denylist entry: cid=${entry.cid} sha256=${entry.cidSha256} reason=${entry.reason} reference=${entry.reference}\n`,
+        `Added denylist entry: cid=${entry.cid} sha256=${entry.cidSha256} reason=${entry.reason} reference=${entry.reference}\n`
       );
       return 0;
     }
@@ -349,9 +310,7 @@ async function main(argv: string[]): Promise<number> {
         reference: values.reference,
       });
       process.stdout.write(
-        removed
-          ? `Removed denylist entry for ${identifier}\n`
-          : `No denylist entry found for ${identifier}\n`,
+        removed ? `Removed denylist entry for ${identifier}\n` : `No denylist entry found for ${identifier}\n`
       );
       return removed ? 0 : 2;
     }
@@ -374,7 +333,7 @@ async function main(argv: string[]): Promise<number> {
       }
       for (const e of entries) {
         process.stdout.write(
-          `${e.createdAt}\t${e.reason}\t${e.cid}\t${e.cidSha256}\t${e.reference}\t${e.createdBy}\n`,
+          `${e.createdAt}\t${e.reason}\t${e.cid}\t${e.cidSha256}\t${e.reference}\t${e.createdBy}\n`
         );
       }
       return 0;
@@ -398,7 +357,7 @@ async function main(argv: string[]): Promise<number> {
       }
       for (const r of records) {
         process.stdout.write(
-          `${r.createdAt}\t${r.action}\t${r.cid}\t${r.cidSha256}\t${r.reason ?? '-'}\t${r.reference ?? '-'}\t${r.actor}\n`,
+          `${r.createdAt}\t${r.action}\t${r.cid}\t${r.cidSha256}\t${r.reason ?? '-'}\t${r.reference ?? '-'}\t${r.actor}\n`
         );
       }
       return 0;
@@ -426,14 +385,7 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
-// Only run when invoked directly (not when imported by tests).
-const isDirectInvocation =
-  typeof process !== 'undefined' &&
-  Array.isArray(process.argv) &&
-  process.argv[1] !== undefined &&
-  /denylist\.(ts|js|mjs|cjs)$/.test(process.argv[1]);
-
-if (isDirectInvocation) {
+if (require.main === module) {
   main(process.argv.slice(2))
     .then((code) => {
       process.exitCode = code;
@@ -442,7 +394,8 @@ if (isDirectInvocation) {
       const message = err instanceof Error ? err.message : String(err);
       process.stderr.write(`Error: ${message}\n`);
       process.exitCode = 1;
-    });
+    })
+    .finally(closeDefaultPool);
 }
 
 export { main };

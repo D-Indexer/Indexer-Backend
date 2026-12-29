@@ -20,6 +20,39 @@ export default tseslint.config(
       '@typescript-eslint/no-non-null-assertion': 'error',
       eqeqeq: ['error', 'always'],
       'no-console': 'error',
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: 'ImportDeclaration[source.value=/\\.js$/]',
+          message: 'Use extensionless relative TypeScript imports with CommonJS resolution.',
+        },
+        {
+          selector: 'ExportNamedDeclaration[source.value=/\\.js$/]',
+          message: 'Use extensionless relative TypeScript exports with CommonJS resolution.',
+        },
+        {
+          selector: 'ExportAllDeclaration[source.value=/\\.js$/]',
+          message: 'Use extensionless relative TypeScript exports with CommonJS resolution.',
+        },
+      ],
+    },
+  },
+  {
+    // Test frameworks are devDependencies: a runtime import crashes the production image (#312).
+    files: ['src/**/*.ts'],
+    ignores: ['src/__tests__/**'],
+    rules: {
+      'no-restricted-imports': [
+        'error',
+        {
+          patterns: [
+            {
+              group: ['vitest', 'vitest/*', '@vitest/*', 'jest', 'jest/*', '@jest/*'],
+              message: 'Test frameworks may only be imported under src/__tests__/.',
+            },
+          ],
+        },
+      ],
     },
   },
   {
@@ -32,7 +65,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['src/utils/logger.ts', 'src/indexer/cli.ts'],
+    files: ['src/utils/logger.ts', 'src/indexer/cli.ts', 'src/ipfs/cli.ts', 'src/cli/**/*.ts'],
     rules: { 'no-console': 'off' },
   },
   prettier

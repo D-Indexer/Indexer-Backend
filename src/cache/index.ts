@@ -1,4 +1,5 @@
 // src/cache/index.ts
+import { getEnv } from '../config/env';
 //
 // Small in-process LRU cache with per-key TTL, tag-based invalidation and
 // hit/miss counters. Designed to be used by API replicas together with a
@@ -40,10 +41,7 @@ interface CacheEntry<T = unknown> {
   tags: Set<string>;
 }
 
-export type InvalidationListener = (event: {
-  type: 'tag' | 'flush';
-  tag?: string;
-}) => void;
+export type InvalidationListener = (event: { type: 'tag' | 'flush'; tag?: string }) => void;
 
 export class LruCache {
   private readonly map = new Map<string, CacheEntry>();
@@ -227,19 +225,15 @@ export class LruCache {
 // ---------------------------------------------------------------------------
 
 export const cache = new LruCache({
-  maxSize: Number(process.env.CACHE_MAX_SIZE ?? 1000),
-  defaultTtlMs: Number(process.env.CACHE_DEFAULT_TTL_MS ?? 30_000),
+  maxSize: getEnv().CACHE_MAX_SIZE,
+  defaultTtlMs: getEnv().CACHE_DEFAULT_TTL_MS,
 });
 
 export function get<T = unknown>(key: string): T | undefined {
   return cache.get<T>(key);
 }
 
-export function set<T = unknown>(
-  key: string,
-  value: T,
-  options?: CacheEntryOptions,
-): void {
+export function set<T = unknown>(key: string, value: T, options?: CacheEntryOptions): void {
   cache.set(key, value, options);
 }
 
@@ -265,7 +259,7 @@ export function onInvalidate(listener: InvalidationListener): () => void {
 export async function getOrSet<T>(
   key: string,
   factory: () => Promise<T> | T,
-  options?: CacheEntryOptions,
+  options?: CacheEntryOptions
 ): Promise<T> {
   const cached = cache.get<T>(key);
   if (cached !== undefined) return cached;
@@ -285,91 +279,3 @@ export const CacheTags = {
 } as const;
 
 export type CacheTag = (typeof CacheTags)[keyof typeof CacheTags];
-
-// ---------------------------------------------------------------------------
-// Cache invalidation listener component (issue #425)
-// ---------------------------------------------------------------------------
-
-import type { Component, ComponentHealth } from '../lifecycle.js';
-import { subscribeIndexed, type IndexedEvent } from '../db/listen.js';
-
-export interface CacheListenerOptions {
-  /** Override the cache instance (defaults to the singleton). */
-  cache?: LruCache;
-  /** Override the event subscription (defaults to `subscribeIndexed`). */
-  subscribe?: typeof subscribeIndexed;
-}
-
-/**
- * Wraps the Postgres LISTEN subscription that keeps the in-process cache fresh.
- * Implements the shared `Component` lifecycle so the API entrypoint can start
- * and stop it in dependency order.
- */
-export function createCacheListenerComponent(
-  options: CacheListenerOptions = {},
-): Component {
-  const target = options.cache ?? cache;
-  const subscribe = options.subscribe ?? subscribeIndexed;
-
-  let unsubscribe: (() => void) | undefined;
-  let connected = false;
-  let lastError: string | undefined;
-  let started = false;
-
-  const handleEvent = (event: IndexedEvent): void => {
-    connected = true;
-    lastError = undefined;
-    if (event.type === 'flush') {
-      target.flush();
-      return;
-    }
-    if (event.tag) {
-      target.invalidateTag(event.tag);
-    }
-  };
-
-  return {
-    name: 'cache-listener',
-
-    start(signal: AbortSignal): void {
-      if (started) return;
-      started = true;
-      unsubscribe = subscribe(handleEvent);
-      connected = true;
-      signal.addEventListener(
-        'abort',
-        () => {
-          this.stop(new Date(Date.now() + 5_000));
-        },
-        { once: true },
-      );
-    },
-
-    async stop(deadline: Date): Promise<void> {
-      if (!started) return;
-      started = false;
-      const remaining = Math.max(0, deadline.getTime() - Date.now());
-      const unsub = unsubscribe;
-      unsubscribe = undefined;
-      connected = false;
-      if (!unsub) return;
-      await Promise.race([
-        Promise.resolve().then(() => unsub()),
-        new Promise<void>((resolve) => setTimeout(resolve, remaining)),
-      ]);
-    },
-
-    health(): ComponentHealth {
-      if (!started) {
-        return { status: 'degraded', details: { reason: 'not started' } };
-      }
-      if (!connected) {
-        return {
-          status: 'degraded',
-          details: { reason: lastError ?? 'listener disconnected' },
-        };
-      }
-      return { status: 'ok' };
-    },
-  };
-}

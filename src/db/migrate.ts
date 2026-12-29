@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'fs';
 import path from 'path';
 import type { Pool } from 'pg';
 import { logger } from '../utils/logger';
+import { getEnv } from '../config/env';
 
 /**
  * database/schema.sql is the single source of truth for the schema.
@@ -15,15 +16,13 @@ import { logger } from '../utils/logger';
  *    a single file at the project root (e.g. `dist/indexer.js`).
  */
 function resolveSchemaPath(): string {
-  const override = process.env.SCHEMA_PATH;
+  const override = getEnv().SCHEMA_PATH;
   if (override) {
     return path.resolve(override);
   }
-  const candidates = [
-    path.resolve(__dirname, '../../database/schema.sql'),
-    path.resolve(__dirname, '../database/schema.sql'),
-  ];
-  return candidates.find((candidate) => existsSync(candidate)) ?? candidates[0];
+  const fromSource = path.resolve(__dirname, '../../database/schema.sql');
+  const candidates = [fromSource, path.resolve(__dirname, '../database/schema.sql')];
+  return candidates.find((candidate) => existsSync(candidate)) ?? fromSource;
 }
 
 export const SCHEMA_PATH = resolveSchemaPath();
@@ -75,7 +74,7 @@ if (require.main === module) {
   })
     .then(() => migrate(pool))
     .then(() => logger.info('Migrations applied'))
-    .catch((err) => {
+    .catch((err: unknown) => {
       logger.error('Migration failed', { error: err instanceof Error ? err.message : err });
       process.exitCode = 1;
     })

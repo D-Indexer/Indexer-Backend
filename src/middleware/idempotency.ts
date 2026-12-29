@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { Request, Response, NextFunction, RequestHandler } from 'express';
-import pool from '../db/client';
+import type { Pool } from 'pg';
 import { logger } from '../utils/logger';
 
 /** Max key length mirrors x-request-id constraints. */
@@ -31,7 +31,7 @@ function fingerprintBuffer(buf: Buffer): string {
  * - Concurrent duplicate key → 409 Conflict until first completes.
  * - Keys expire after TTL_HOURS (default 24 h).
  */
-export function idempotency(ttlHours = 24): RequestHandler {
+export function idempotency(pool: Pick<Pool, 'query'>, ttlHours = 24): RequestHandler {
   return async (req: Request, res: Response, next: NextFunction) => {
     const keyHeader = req.header('idempotency-key')?.trim();
 
@@ -57,9 +57,8 @@ export function idempotency(ttlHours = 24): RequestHandler {
         [keyHeader, ttlHours]
       );
 
-      if (rows.length > 0) {
-        const row = rows[0];
-
+      const row = rows[0];
+      if (row) {
         // Concurrent duplicate: first request still in progress
         if (row.in_progress) {
           res.status(409).json({
@@ -104,13 +103,15 @@ export function idempotency(ttlHours = 24): RequestHandler {
               WHERE idempotency_key = $3`,
             [statusCode, JSON.stringify(body), keyHeader]
           )
-          .catch((err) => logger.error('Failed to persist idempotency response', { err, key: keyHeader }));
+          .catch((err) =>
+            logger.error('Failed to persist idempotency response', { error: String(err), key: keyHeader })
+          );
         return originalJson(body);
       };
 
       next();
     } catch (err) {
-      logger.error('Idempotency middleware error', { err, key: keyHeader });
+      logger.error('Idempotency middleware error', { error: String(err), key: keyHeader });
       next(err);
     }
   };

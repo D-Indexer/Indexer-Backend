@@ -30,17 +30,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
-  Address,
-  Contract,
-  Keypair,
-  Networks,
-  SorobanRpc,
-  StrKey,
-  TransactionBuilder,
-  xdr,
-  contract,
-} from '@stellar/stellar-sdk';
+import { Address, Networks, SorobanRpc, StrKey, xdr, contract } from '@stellar/stellar-sdk';
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -67,8 +57,7 @@ interface PinnedConfig {
 
 const DEFAULT_PINNED: PinnedConfig = {
   // Placeholder — replace with the real deployed WASM hash.
-  wasmHash:
-    '0000000000000000000000000000000000000000000000000000000000000000',
+  wasmHash: '0000000000000000000000000000000000000000000000000000000000000000',
   contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM',
   networkPassphrase: Networks.TESTNET,
   rpcUrl: 'https://soroban-testnet.stellar.org',
@@ -110,7 +99,7 @@ function printHelp(): void {
       '  --check     Regenerate and exit non-zero if committed output differs',
       '  --verbose   Print extra diagnostics',
       '  --help      Show this message',
-    ].join('\n'),
+    ].join('\n')
   );
 }
 
@@ -178,17 +167,14 @@ async function fetchWasm(config: PinnedConfig, verbose: boolean): Promise<Buffer
   if (actualHash !== config.wasmHash) {
     throw new Error(
       `WASM hash mismatch.\n  expected: ${config.wasmHash}\n  actual:   ${actualHash}\n` +
-        'Update the pin in src/indexer/generated/pinned.json if this is intentional.',
+        'Update the pin in src/indexer/generated/pinned.json if this is intentional.'
     );
   }
 
   return wasm;
 }
 
-async function fetchWasmFromRpc(
-  config: PinnedConfig,
-  verbose: boolean,
-): Promise<Buffer> {
+async function fetchWasmFromRpc(config: PinnedConfig, verbose: boolean): Promise<Buffer> {
   const server = new SorobanRpc.Server(config.rpcUrl, { allowHttp: false });
 
   // 1. Resolve the contract's instance entry to find the WASM hash it points at.
@@ -202,7 +188,7 @@ async function fetchWasmFromRpc(
       contract: new Address(contractId).toScAddress(),
       key: xdr.ScVal.scvLedgerKeyContractInstance(),
       durability: xdr.ContractDataDurability.persistent(),
-    }),
+    })
   );
 
   const instanceResp = await server.getLedgerEntries(instanceKey);
@@ -219,9 +205,7 @@ async function fetchWasmFromRpc(
   if (executable.switch() === xdr.ContractExecutableType.contractExecutableWasm()) {
     wasmHashBytes = executable.wasmHash();
   } else {
-    throw new Error(
-      `Contract ${contractId} is a Stellar Asset Contract (no WASM to inspect).`,
-    );
+    throw new Error(`Contract ${contractId} is a Stellar Asset Contract (no WASM to inspect).`);
   }
 
   if (verbose) {
@@ -229,14 +213,10 @@ async function fetchWasmFromRpc(
   }
 
   // 2. Fetch the code entry for that WASM hash.
-  const codeKey = xdr.LedgerKey.contractCode(
-    new xdr.LedgerKeyContractCode({ hash: wasmHashBytes }),
-  );
+  const codeKey = xdr.LedgerKey.contractCode(new xdr.LedgerKeyContractCode({ hash: wasmHashBytes }));
   const codeResp = await server.getLedgerEntries(codeKey);
   if (!codeResp.entries || codeResp.entries.length === 0) {
-    throw new Error(
-      `Contract code entry not found for WASM hash ${wasmHashBytes.toString('hex')}`,
-    );
+    throw new Error(`Contract code entry not found for WASM hash ${wasmHashBytes.toString('hex')}`);
   }
 
   const codeEntry = codeResp.entries[0];
@@ -281,8 +261,7 @@ function parseSpec(wasm: Buffer): ParsedSpec {
   const spec = contract.Spec.fromWasm(wasm);
 
   // `spec.entries` is the raw list of ScSpecEntry values.
-  const entries: xdr.ScSpecEntry[] = (spec as unknown as { entries: xdr.ScSpecEntry[] })
-    .entries;
+  const entries: xdr.ScSpecEntry[] = (spec as unknown as { entries: xdr.ScSpecEntry[] }).entries;
 
   const functions: xdr.ScSpecEntryFunctionV0[] = [];
   const udts: xdr.ScSpecEntryUdtStructV0[] = [];
@@ -455,13 +434,15 @@ function generateDecoders(spec: ParsedSpec, config: PinnedConfig): string {
   if (!spec.events) {
     lines.push('// No event definitions found in the contract spec.');
     lines.push('// See scripts/gen-events.ts for the documented gap.');
-    lines.push('export const EVENT_DECODERS: Record<string, (topics: xdr.ScVal[], data: xdr.ScVal) => unknown> = {};');
+    lines.push(
+      'export const EVENT_DECODERS: Record<string, (topics: xdr.ScVal[], data: xdr.ScVal) => unknown> = {};'
+    );
     lines.push('');
     return lines.join('\n');
   }
 
   lines.push(
-    'export const EVENT_DECODERS: Record<string, (topics: xdr.ScVal[], data: xdr.ScVal) => unknown> = {',
+    'export const EVENT_DECODERS: Record<string, (topics: xdr.ScVal[], data: xdr.ScVal) => unknown> = {'
   );
 
   for (const ev of spec.events) {
@@ -472,7 +453,9 @@ function generateDecoders(spec: ParsedSpec, config: PinnedConfig): string {
     lines.push(`    const out: Record<string, unknown> = {};`);
     inputs.forEach((input, idx) => {
       const inputName = input.name().toString();
-      lines.push(`    out[${JSON.stringify(inputName)}] = values[${idx}] ? scValToNative(values[${idx}]) : undefined;`);
+      lines.push(
+        `    out[${JSON.stringify(inputName)}] = values[${idx}] ? scValToNative(values[${idx}]) : undefined;`
+      );
     });
     lines.push(`    return out;`);
     lines.push(`  },`);
@@ -622,7 +605,7 @@ async function main(): Promise<void> {
         '       from the contract build (Soroban SDK >= 21 supports this).',
         '     - Until then, keep the compatibility layer in sync manually.',
         '',
-      ].join('\n'),
+      ].join('\n')
     );
   }
 
@@ -631,9 +614,7 @@ async function main(): Promise<void> {
   if (opts.check) {
     const ok = await checkFiles(files);
     if (!ok) {
-      console.error(
-        '\nGenerated files are out of date. Run `npm run gen:events` and commit the result.',
-      );
+      console.error('\nGenerated files are out of date. Run `npm run gen:events` and commit the result.');
       process.exit(1);
     }
     console.log('Generated files are up to date.');
@@ -645,6 +626,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.stack ?? err.message : err);
+  console.error(err instanceof Error ? (err.stack ?? err.message) : err);
   process.exit(1);
 });
