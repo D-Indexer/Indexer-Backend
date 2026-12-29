@@ -85,3 +85,6 @@ export const { upload, uploadBundle } = createUploadController({
   isCidDenylisted: (cid) => isCidDenylisted(cid),
   limits: getEnv,
 });
+
+// Re-export for consumers that import from this module
+export { ALLOWED_UPLOAD_TYPES };
