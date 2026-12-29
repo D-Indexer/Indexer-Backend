@@ -109,7 +109,6 @@ export function startDispatcher(
   let deadLettered = 0;
   let lastError: string | null = null;
   let lastTickAt: Date | null = null;
-=======
 
   async function leaseRows(client: PoolClient): Promise<OutboxRow[]> {
     const result = await client.query<OutboxRow>(

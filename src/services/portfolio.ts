@@ -162,6 +162,8 @@ export async function rebuildPortfolioCards(): Promise<number> {
   const result = await pool.query(REBUILD_PORTFOLIO_CARDS_SQL);
   return result.rowCount ?? 0;
 }
+const DEFAULT_LIMIT = 20;
+const MAX_LIMIT = 100;
 function normaliseLimit(limit?: number): number {
   if (limit === undefined || limit === null || Number.isNaN(limit)) {
     return DEFAULT_LIMIT;
